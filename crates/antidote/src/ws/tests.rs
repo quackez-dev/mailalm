@@ -7,6 +7,17 @@ const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 const ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 
 #[test]
+fn a_dropped_connection_ends_the_conversation() {
+    // Antidote's window closed: Windows reports error 10054 on the next read.
+    for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::ConnectionAborted] {
+        assert!(is_dropped(&io::Error::from(kind)), "{kind:?}");
+    }
+    for kind in [io::ErrorKind::ConnectionRefused, io::ErrorKind::InvalidData, io::ErrorKind::TimedOut] {
+        assert!(!is_dropped(&io::Error::from(kind)), "{kind:?}");
+    }
+}
+
+#[test]
 fn accept_value_of_the_rfc() {
     // RFC 6455 §1.3.
     assert_eq!(accept_for(KEY), ACCEPT);

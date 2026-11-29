@@ -90,6 +90,13 @@ fn is_timeout(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
+/// The server dropped the connection without a WebSocket close: Antidote does so when the user
+/// closes its window (Windows error 10054, "forcibly closed by the remote host"). For a read, it
+/// is the end of the conversation, as a close is, not a failure to report.
+fn is_dropped(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted)
+}
+
 /// Reads one server frame from the front of `buf`: the frame and the bytes it took, or `Ok(None)`
 /// while it is incomplete. A length over `max_payload` is refused from the header alone.
 pub(crate) fn parse_frame(buf: &[u8], max_payload: usize) -> Result<Option<(Frame, usize)>, Error> {
@@ -371,6 +378,10 @@ impl WebSocket {
                 Ok(0) => return Ok(Some(Incoming::Closed)),
                 Ok(n) => self.buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
                 Err(e) if is_timeout(&e) => return Ok(None),
+                Err(e) if is_dropped(&e) => {
+                    self.close_sent = true;
+                    return Ok(Some(Incoming::Closed));
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(io_error(e)),
             }
