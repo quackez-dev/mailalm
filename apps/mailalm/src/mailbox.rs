@@ -169,6 +169,8 @@ impl Mailboxes {
             Event::Later { snoozed, follow_ups, .. } => {
                 state.snoozed = snoozed;
                 state.follow_ups = follow_ups;
+                // The list shows the follow-ups that came without an answer ("No reply yet").
+                self.generation += 1;
                 Outcome::None
             }
             Event::RulePreview { id, hits, .. } => Outcome::RulePreview { account, id, hits },

@@ -122,8 +122,11 @@ impl MessageView {
         }
         let plan = pictures::plan(&self.remote);
         let mut action = None;
-        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+        // The mockup's badge: raised, its picture icon, the texts in 12 points.
+        Frame::new().fill(t::raised()).stroke(Stroke::new(1.0, t::line())).corner_radius(6).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
+                crate::icons::paint(ui.painter(), icon, crate::icons::Icon::Image, t::muted());
                 let mut notes: Vec<String> = Vec::new();
                 if plan.trackers > 0 {
                     notes.push(if plan.trackers == 1 { tr("1 tracking picture never loads").to_owned() } else { trf!("{count} tracking pictures never load", count = plan.trackers) });

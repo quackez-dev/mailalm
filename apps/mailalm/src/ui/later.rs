@@ -8,7 +8,7 @@ use mailalm_engine::{Command, LaterCommand};
 use mailalm_model::AccountId;
 use mailalm_model::later::{FollowUp, Mark};
 
-use super::{MailApp, Page, View};
+use super::{MailApp, MenuPlace, Page, View, menu_of};
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::later::{Preset, follow_up_presets, picked, snooze_presets};
@@ -30,9 +30,8 @@ pub(in crate::ui) struct LaterUi {
     hidden: bool,
 }
 
-/// What the user chose in a menu.
+/// What the user chose in the follow-up menu.
 enum Chosen {
-    Snooze(i64),
     FollowUp(i64),
 }
 
@@ -62,40 +61,47 @@ fn presets_ui(ui: &mut Ui, presets: &[Preset], date: &mut String, clock: &mut St
     chosen
 }
 
+/// The Snooze menu itself (its presets and date picker, the date kept in `later`): the time
+/// chosen. `any`: there are messages of an account to snooze. Borrows no more than `later`, so
+/// the reading pane can draw it while it shows the message.
+pub(in crate::ui) fn snooze_menu_ui(ui: &mut Ui, place: MenuPlace, later: &mut LaterUi, any: bool) -> Option<i64> {
+    let mut chosen: Option<i64> = None;
+    let LaterUi { snooze_date, snooze_clock, .. } = later;
+    menu_of(ui, place, Icon::Clock, tr("Snooze"), |ui| {
+        if !any {
+            ui.label(RichText::new(tr("Select a message of an account first.")).color(t::faint()));
+            return;
+        }
+        ui.label(RichText::new(tr("The message leaves the Inbox and comes back, unread, at the time chosen.")).size(11.0).color(t::muted()));
+        let presets = snooze_presets(time::local(time::now()));
+        if let Some(at) = presets_ui(ui, &presets, snooze_date, snooze_clock, tr("Snooze")) {
+            chosen = Some(at);
+        }
+    });
+    chosen
+}
+
 impl MailApp {
-    /// The message selected, if it is an account's (the mail on this PC has no snooze).
-    fn later_target(&self) -> Option<MessageKey> {
-        self.selected.clone().filter(|k| k.account != LOCAL)
+    /// The messages selected that are an account's (the mail on this PC has no snooze).
+    fn later_targets(&self) -> Vec<MessageKey> {
+        self.targets().into_iter().filter(|k| k.account != LOCAL).collect()
     }
 
-    /// Snooze ▾ in the command bar.
-    pub(super) fn snooze_menu(&mut self, ui: &mut Ui) {
-        let target = self.later_target();
-        let mut chosen: Option<Chosen> = None;
-        let LaterUi { snooze_date, snooze_clock, .. } = &mut self.later;
-        let _ = ui.menu_button((tr("Snooze"), icons::atom(Icon::ChevronDown)), |ui| {
-            if target.is_none() {
-                ui.label(RichText::new(tr("Select a message of an account first.")).color(t::faint()));
-                return;
-            }
-            ui.label(RichText::new(tr("The message leaves the Inbox and comes back, unread, at the time chosen.")).size(11.0).color(t::muted()));
-            let presets = snooze_presets(time::local(time::now()));
-            if let Some(at) = presets_ui(ui, &presets, snooze_date, snooze_clock, tr("Snooze")) {
-                chosen = Some(Chosen::Snooze(at));
-            }
-        });
-        if let (Some(Chosen::Snooze(until)), Some(key)) = (chosen, target) {
-            self.snooze(&key, until);
+    /// Snooze ▾: in the command bar, the reading pane, or the right-click menu (`place`).
+    pub(super) fn snooze_menu(&mut self, ui: &mut Ui, place: MenuPlace) {
+        let targets = self.later_targets();
+        if let Some(until) = snooze_menu_ui(ui, place, &mut self.later, !targets.is_empty()) {
+            self.snooze(&targets, until);
         }
     }
 
-    /// "Remind me if no reply" in Flag ▾ (a submenu).
+    /// "Remind me if no reply" in Flag ▾ and in the right-click menu (a submenu).
     pub(super) fn follow_up_menu(&mut self, ui: &mut Ui) {
-        let target = self.later_target();
+        let targets = self.later_targets();
         let mut chosen: Option<Chosen> = None;
         let LaterUi { follow_date, follow_clock, .. } = &mut self.later;
-        let _ = ui.menu_button(tr("Remind me if no reply"), |ui| {
-            if target.is_none() {
+        let _ = ui.menu_button((icons::atom_sized(Icon::Bell, 16.0), tr("Remind me if no reply")), |ui| {
+            if targets.is_empty() {
                 ui.label(RichText::new(tr("Select a message of an account first.")).color(t::faint()));
                 return;
             }
@@ -105,9 +111,16 @@ impl MailApp {
                 chosen = Some(Chosen::FollowUp(at));
             }
         });
-        if let (Some(Chosen::FollowUp(by)), Some(key)) = (chosen, target) {
-            let command = Command::Later(LaterCommand::FollowUp { folder: key.folder.clone(), uid: key.uid, by });
-            if self.engine.send(key.account, command) {
+        if let Some(Chosen::FollowUp(by)) = chosen {
+            // The engine follows one message at a time: one command for each.
+            let mut set = 0;
+            for key in &targets {
+                let command = Command::Later(LaterCommand::FollowUp { folder: key.folder.clone(), uid: key.uid, by });
+                if self.engine.send(key.account, command) {
+                    set += 1;
+                }
+            }
+            if set > 0 {
                 self.say(trf!("MailALM reminds you on {date} if no answer came in this thread by then (while it runs, or at its next start).", date = time::long(by)));
             } else {
                 self.warn(tr("The account is not running: no reminder was set."));
@@ -115,16 +128,29 @@ impl MailApp {
         }
     }
 
-    fn snooze(&mut self, key: &MessageKey, until: i64) {
-        let command = Command::Later(LaterCommand::Snooze { folder: key.folder.clone(), uid: key.uid, until });
-        if !self.engine.send(key.account, command) {
+    /// Snoozes the messages (one command for each: the engine snoozes one at a time).
+    pub(super) fn snooze(&mut self, keys: &[MessageKey], until: i64) {
+        let mut snoozed: Vec<MessageKey> = Vec::new();
+        for key in keys {
+            let command = Command::Later(LaterCommand::Snooze { folder: key.folder.clone(), uid: key.uid, until });
+            if self.engine.send(key.account, command) {
+                snoozed.push(key.clone());
+            }
+        }
+        if snoozed.is_empty() {
             self.warn(tr("The account is not running: the message was not snoozed."));
             return;
         }
-        self.select_after_removal(key);
-        self.drop_hit(key);
+        self.select_after_removal_of(&snoozed);
+        for key in &snoozed {
+            self.drop_hit(key);
+        }
         let until = time::long(until);
-        self.say(trf!("Snoozed until {date}: the message waits in MailALM/Snoozed and comes back to the Inbox, unread, then (if MailALM is closed, at its next start).", date = until));
+        if snoozed.len() == 1 {
+            self.say(trf!("Snoozed until {date}: the message waits in MailALM/Snoozed and comes back to the Inbox, unread, then (if MailALM is closed, at its next start).", date = until));
+        } else {
+            self.say(trf!("{count} messages snoozed until {date}: they wait in MailALM/Snoozed and come back to the Inbox, unread, then.", count = snoozed.len(), date = until));
+        }
     }
 
     /// Shows the snoozed messages and follow-ups, asked again of every account.
