@@ -20,6 +20,7 @@ mod calendar;
 mod compose;
 mod contacts;
 mod event_window;
+mod fonts;
 mod i18n;
 mod icons;
 mod invitation;

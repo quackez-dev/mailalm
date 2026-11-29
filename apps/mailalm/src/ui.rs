@@ -184,6 +184,7 @@ impl MailApp {
         let (settings, problem) = Settings::load();
         let (sending, schedule_problem) = sending::Sending::load();
         let problem = problem.or(schedule_problem);
+        crate::fonts::install(ctx);
         t::apply(ctx, settings.theme);
         crate::i18n::set_language(settings.language);
         mailalm_compose::set_translator(crate::i18n::tr);

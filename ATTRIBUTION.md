@@ -118,3 +118,19 @@ before use: `audits/mailalm/reprise-mcp.md` in CraftTools.
 
 The tool catalog, the arguments and answers, the app-side adapter, the journal and the tests of `apps/mailalm-mcp`
 are MailALM's own.
+
+## Inter (font)
+
+`apps/mailalm/fonts/Inter-Regular.ttf`, `Inter-Medium.ttf`, `Inter-SemiBold.ttf` and `Inter-Bold.ttf` are the
+static fonts of Inter 4.1 by The Inter Project Authors (https://github.com/rsms/inter), taken unchanged from the
+release file `Inter-4.1.zip` (folder `extras/ttf`; SHA-256 of the zip
+`9883fdd4a49d4fb66bd8177ba6625ef9a64aa45899767dde3d36aa425756b11e`). They are licensed under the SIL Open Font
+License 1.1, copied in `apps/mailalm/fonts/Inter-LICENSE.txt`. MailALM embeds them as its interface font
+(`apps/mailalm/src/fonts.rs`), the font of the validated mockups.
+
+| File | SHA-256 |
+|---|---|
+| `Inter-Regular.ttf` | `40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82` |
+| `Inter-Medium.ttf` | `97ad806f526e41546d46365bb3a393145f75b7b1568913db74549ad8b8dba872` |
+| `Inter-SemiBold.ttf` | `78a843fade9d4612a5567302fb595b56976eb5fcebf4fea5a5912d638bafcde3` |
+| `Inter-Bold.ttf` | `288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f` |
