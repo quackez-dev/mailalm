@@ -3,11 +3,13 @@
 //! IMAP account has no address book of its own yet: the people seen in its mail are offered in
 //! the recipient fields.
 
-use egui::{Button, Frame, Margin, RichText, ScrollArea, TextEdit, Ui};
+use egui::{Button, Frame, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
 use mailalm_model::{AccountId, Person};
 
-use crate::agenda::{Ctx, Pim};
+use crate::agenda::{Ctx, Pim, look};
+use crate::fonts;
 use crate::i18n::{tr, trf};
+use crate::icons::{self, Icon};
 use crate::theme as t;
 
 /// A contact line's height.
@@ -26,31 +28,36 @@ pub struct ContactsView {
 impl Pim {
     /// The search, in the command bar.
     pub fn contacts_commands(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new(tr("Contacts")).size(15.0).strong());
-        ui.separator();
-        ui.add(TextEdit::singleline(&mut self.contacts.search).desired_width(320.0).hint_text(tr("Search: a name, an address, a company, a phone")));
-        if !self.contacts.search.is_empty() && ui.small_button(tr("Clear")).clicked() {
-            self.contacts.search.clear();
-        }
+        ui.label(RichText::new(tr("Contacts")).font(fonts::bold(15.0)).color(t::text()));
+        look::separator(ui);
+        // The search box of the mockups: a magnifier, the field, on the second panel colour.
+        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin { left: 10, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Search, t::faint());
+                ui.add(TextEdit::singleline(&mut self.contacts.search).frame(Frame::NONE).margin(Margin::symmetric(4, 5)).desired_width(320.0).hint_text(tr("Search: a name, an address, a company, a phone")));
+                if !self.contacts.search.is_empty() && look::icon_button(ui, Icon::Close, 24.0, 13.0, tr("Clear")).clicked() {
+                    self.contacts.search.clear();
+                }
+            });
+        });
     }
 
     /// The accounts, in the folder pane.
     pub fn contacts_sidebar(&mut self, ui: &mut Ui, cx: &Ctx<'_>) {
         ui.add_space(6.0);
-        ui.label(RichText::new(tr("ADDRESS BOOKS")).size(11.0).strong().color(t::faint()));
+        ui.label(look::caps(tr("ADDRESS BOOKS")));
+        ui.add_space(4.0);
         let total: usize = self.data.values().map(|d| d.contacts.len()).sum();
-        if ui.add(Button::selectable(self.contacts.account.is_none(), trf!("All accounts  ({count})", count = total))).clicked() {
+        if ui.add(Button::selectable(self.contacts.account.is_none(), (look::icon(Icon::Users, 15.0, t::text()), trf!("All accounts  ({count})", count = total)))).clicked() {
             self.contacts.account = None;
         }
         for a in cx.ws.accounts() {
             let n = self.data.get(&a.id).map_or(0, |d| d.contacts.len());
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(4.0, 16.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 1.0, t::account(a.color));
-                if ui.add(Button::selectable(self.contacts.account == Some(a.id), format!("{}  ({n})", a.name))).clicked() {
-                    self.contacts.account = Some(a.id);
-                }
-            });
+            if ui.add(Button::selectable(self.contacts.account == Some(a.id), (look::dot_atom(t::account(a.color), 8.0), format!("{}  ({n})", a.name)))).clicked() {
+                self.contacts.account = Some(a.id);
+            }
         }
         ui.add_space(12.0);
         ui.label(RichText::new(tr("Read from Outlook and Google; change them there. IMAP accounts: the people you wrote to are offered when you write.")).size(11.0).color(t::faint()));
@@ -99,7 +106,7 @@ impl Pim {
                         ui.painter().rect_filled(r, 1.0, cx.color(*a));
                         ui.vertical(|ui| {
                             let name = c.display();
-                            ui.label(RichText::new(&name).strong());
+                            ui.label(RichText::new(&name).font(fonts::semibold(13.0)).color(t::text()));
                             let mut detail: Vec<String> = Vec::new();
                             if !c.organization.is_empty() {
                                 detail.push(if c.job_title.is_empty() { c.organization.clone() } else { format!("{}, {}", c.job_title, c.organization) });
@@ -111,7 +118,7 @@ impl Pim {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             for e in c.emails.iter().take(3).rev() {
-                                if ui.add(Button::new(RichText::new(e).color(t::accent_text())).frame_when_inactive(false)).on_hover_text(trf!("Write to {address} from {account}", address = e, account = cx.name(*a))).clicked() {
+                                if ui.add(Button::new((look::icon(Icon::Mail, 14.0, t::accent_text()), RichText::new(e).color(t::accent_text()))).frame_when_inactive(false)).on_hover_text(trf!("Write to {address} from {account}", address = e, account = cx.name(*a))).clicked() {
                                     write_to = Some((*a, Person { name: c.display(), address: e.clone() }));
                                 }
                             }

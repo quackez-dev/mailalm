@@ -277,3 +277,228 @@ pub fn open_link(url: &str) -> Result<(), String> {
     let url = web_link(url).ok_or(tr("This is not a secure web link: MailALM doesn't open it."))?;
     crate::accounts::open_in_browser(&url)
 }
+
+/// The look the agenda's pages and windows share, as the validated mockups draw it (Calendar,
+/// Invitation, MeetingScheduler, Tasks, AttachmentReview): their buttons, chips, check boxes,
+/// fields, labels and stripes, in the theme's colours.
+pub mod look {
+    use egui::epaint::Shape;
+    use egui::{Align2, Atom, Button, Color32, Margin, Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2};
+
+    use crate::fonts;
+    use crate::icons::{self, Icon};
+    use crate::theme as t;
+
+    /// `a` laid over `b`, `share` of it (0 to 1): the mockups' `color-mix(in srgb, a 20%, b)`.
+    pub fn mix(a: Color32, b: Color32, share: f32) -> Color32 {
+        let f = share.clamp(0.0, 1.0);
+        let m = |x: u8, y: u8| (x as f32 * f + y as f32 * (1.0 - f)).round() as u8;
+        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+    }
+
+    /// An icon in a widget's label, in a colour of its own (a label's icon otherwise takes the
+    /// theme's text colour, wrong on an accent button).
+    pub fn icon(icon: Icon, size: f32, color: Color32) -> Atom<'static> {
+        Atom::paint(Vec2::splat(size), move |ui, args| icons::paint(ui.painter(), args.rect, icon, color))
+    }
+
+    /// A button with the mockups' padding (`padding: 7px 12px` is `vec2(12.0, 7.0)`).
+    pub fn add(ui: &mut Ui, enabled: bool, padding: Vec2, button: Button<'_>) -> Response {
+        let old = ui.spacing().button_padding;
+        ui.spacing_mut().button_padding = padding;
+        let r = ui.add_enabled(enabled, button);
+        ui.spacing_mut().button_padding = old;
+        r
+    }
+
+    fn label(text: &str, size: f32, semibold: bool, color: Color32) -> RichText {
+        RichText::new(text).font(if semibold { fonts::semibold(size) } else { fonts::regular(size) }).color(color)
+    }
+
+    fn with_icon<'a>(icon: Option<Icon>, size: f32, color: Color32, text: RichText) -> Button<'a> {
+        match icon {
+            Some(i) => Button::new((self::icon(i, size, color), text)),
+            None => Button::new(text),
+        }
+    }
+
+    /// The accent button: New event, Accept, Send invitations, Dismiss.
+    pub fn primary(ui: &mut Ui, enabled: bool, icon: Option<Icon>, text: &str) -> Response {
+        let b = with_icon(icon, 16.0, t::on_accent(), label(text, 13.0, true, t::on_accent()));
+        add(ui, enabled, vec2(12.0, 7.0), b.fill(t::accent()).corner_radius(6))
+    }
+
+    /// A button outlined in the line colour, filled on hover: Today, Snooze, Save without sending.
+    pub fn outline(ui: &mut Ui, enabled: bool, icon: Option<Icon>, text: &str) -> Response {
+        let b = with_icon(icon, 15.0, t::text(), label(text, 13.0, false, t::text()));
+        add(ui, enabled, vec2(10.0, 6.0), b.stroke(Stroke::new(1.0, t::line())).frame_when_inactive(false).corner_radius(6))
+    }
+
+    /// A raised button outlined in the line colour: Tentative, Decline, Propose a new time.
+    pub fn raised(ui: &mut Ui, enabled: bool, icon: Option<Icon>, text: &str) -> Response {
+        let b = with_icon(icon, 15.0, t::text(), label(text, 13.0, false, t::text()));
+        add(ui, enabled, vec2(14.0, 8.0), b.fill(t::raised()).stroke(Stroke::new(1.0, t::line())).corner_radius(8))
+    }
+
+    /// A flat button, framed on hover only: New meeting, Close.
+    pub fn flat(ui: &mut Ui, enabled: bool, icon: Option<Icon>, text: &str) -> Response {
+        let b = with_icon(icon, 16.0, t::text(), label(text, 13.0, false, t::text()));
+        add(ui, enabled, vec2(10.0, 7.0), b.frame_when_inactive(false).corner_radius(6))
+    }
+
+    /// A choice among a few, as a chip: outlined in the accent and filled with the selection
+    /// colour when chosen (Organizer account, Online meeting, Suggested times). `dot`: a round
+    /// mark of that colour before the text.
+    pub fn choice(ui: &mut Ui, enabled: bool, on: bool, lead: Lead, text: &str, radius: u8) -> Response {
+        let color = if on { t::accent_text() } else { t::text() };
+        let text = label(text, 13.0, on, color);
+        let b = match lead {
+            Lead::None => Button::new(text),
+            Lead::Dot(c) => Button::new((dot_atom(c, 8.0), text)),
+            Lead::Icon(i) => Button::new((self::icon(i, 15.0, color), text)),
+        };
+        let b = b.fill(if on { t::sel() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { t::accent() } else { t::line() })).corner_radius(radius);
+        add(ui, enabled, vec2(12.0, 6.0), b)
+    }
+
+    /// What comes before a chip's text.
+    #[derive(Clone, Copy)]
+    pub enum Lead {
+        None,
+        Dot(Color32),
+        Icon(Icon),
+    }
+
+    /// A round mark, as an atom.
+    pub fn dot_atom(color: Color32, size: f32) -> Atom<'static> {
+        Atom::paint(Vec2::splat(size), move |ui, args| {
+            ui.painter().circle_filled(args.rect.center(), args.rect.width().min(args.rect.height()) / 2.0, color);
+        })
+    }
+
+    /// A round mark in the line of widgets.
+    pub fn dot(ui: &mut Ui, color: Color32, size: f32) {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        ui.painter().circle_filled(r.center(), size / 2.0, color);
+    }
+
+    /// The mockups' vertical separator between groups of commands.
+    pub fn separator(ui: &mut Ui) {
+        ui.add_space(6.0);
+        let (r, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
+        ui.painter().rect_filled(r, 0.0, t::line());
+        ui.add_space(6.0);
+    }
+
+    /// A small heading in capitals: CALENDARS, WHAT DO YOU WANT TO DO?
+    pub fn caps(text: &str) -> RichText {
+        RichText::new(text.to_uppercase()).font(fonts::semibold(11.0)).color(t::faint())
+    }
+
+    /// A field's label above it (12, muted).
+    pub fn field_label(ui: &mut Ui, text: &str) {
+        ui.label(RichText::new(text).size(12.0).color(t::muted()));
+    }
+
+    /// A text field as the mockups draw it: on the second panel colour, roomy.
+    pub fn field<'t>(text: &'t mut dyn egui::TextBuffer) -> TextEdit<'t> {
+        TextEdit::singleline(text).background_color(t::panel2()).margin(Margin::symmetric(10, 7))
+    }
+
+    /// A pill: a short status on a tinted ground (`1 conflict between accounts`, `Sender verified`).
+    pub fn pill(ui: &mut Ui, icon: Option<Icon>, text: &str, fg: Color32, bg: Color32) -> Response {
+        egui::Frame::new()
+            .fill(bg)
+            .corner_radius(10)
+            .inner_margin(Margin { left: 8, right: 10, top: 3, bottom: 3 })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.horizontal(|ui| {
+                    if let Some(i) = icon {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        icons::paint(ui.painter(), r, i, fg);
+                    }
+                    ui.label(RichText::new(text).size(12.0).color(fg));
+                });
+            })
+            .response
+    }
+
+    /// A check box as the mockups draw it (the accent filled with a check when ticked), with its
+    /// text. Changes `on` when clicked.
+    pub fn check(ui: &mut Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> Response {
+        let text: egui::WidgetText = text.into();
+        let galley = text.into_galley(ui, Some(egui::TextWrapMode::Truncate), ui.available_width() - 24.0, egui::TextStyle::Body);
+        let size = vec2(16.0 + 8.0 + galley.size().x, galley.size().y.max(18.0));
+        let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+        if response.clicked() {
+            *on = !*on;
+            response.mark_changed();
+        }
+        let p = ui.painter();
+        let b = Rect::from_center_size(pos2(rect.left() + 8.0, rect.center().y), Vec2::splat(15.0));
+        if *on {
+            p.rect_filled(b, 3.0, t::accent());
+            icons::paint_with(p, b.shrink(2.0), Icon::Check, t::on_accent(), 3.0);
+        } else {
+            let edge = if response.hovered() { t::muted() } else { t::faint() };
+            p.rect(b, 3.0, t::panel2(), Stroke::new(1.5, edge), StrokeKind::Inside);
+        }
+        p.galley(pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0), galley, t::text());
+        response
+    }
+
+    /// The round check of a task: a ring, filled with the accent and a check when done.
+    pub fn round_check(ui: &mut Ui, done: bool) -> Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+        let p = ui.painter();
+        let r = 9.0;
+        if done {
+            p.circle_filled(rect.center(), r + 1.0, t::accent());
+            icons::paint_with(p, Rect::from_center_size(rect.center(), Vec2::splat(12.0)), Icon::Check, t::on_accent(), 3.0);
+        } else {
+            let ring = if response.hovered() { t::accent() } else { t::faint() };
+            p.circle_stroke(rect.center(), r, Stroke::new(2.0, ring));
+        }
+        response
+    }
+
+    /// Diagonal stripes in `rect` (the mockups' "busy" and "not shared" grounds): lines `gap`
+    /// apart, `width` wide, rising to the right.
+    pub fn hatch(p: &Painter, rect: Rect, color: Color32, gap: f32, width: f32) {
+        let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        let h = rect.height();
+        let mut x = rect.left() - h;
+        while x < rect.right() {
+            p.line_segment([pos2(x, rect.bottom()), pos2(x + h, rect.top())], Stroke::new(width, color));
+            x += gap.max(2.0);
+        }
+    }
+
+    /// A dashed outline around `rect` (an invitation not in the calendar yet).
+    pub fn dashed_rect(p: &Painter, rect: Rect, color: Color32, width: f32) {
+        let r = rect.shrink(width / 2.0);
+        let points = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+        p.extend(Shape::dashed_line(&points, Stroke::new(width, color), 5.0, 3.0));
+    }
+
+    /// Text drawn at `pos`, cut with an ellipsis to `max_width`. The rect it took.
+    pub fn text_cut(p: &Painter, pos: Pos2, anchor: Align2, text: &str, font: egui::FontId, color: Color32, max_width: f32) -> Rect {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
+        let galley = p.layout_job(job);
+        let rect = anchor.anchor_size(pos, galley.size());
+        p.galley(rect.min, galley, color);
+        rect
+    }
+
+    /// A small square icon button (30 x 30 in the mockups), framed on hover.
+    pub fn icon_button(ui: &mut Ui, icon: Icon, side: f32, icon_size: f32, tooltip: &str) -> Response {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 6.0, t::raised());
+        }
+        icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(icon_size)), icon, t::text());
+        response.on_hover_text(tooltip)
+    }
+}
