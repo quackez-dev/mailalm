@@ -63,22 +63,50 @@ fn draw(painter: &Painter, rect: Rect, pieces: &[Piece], color: Color32, width: 
     let w = (width * scale).max(1.0);
     let stroke = Stroke::new(w, color);
     for piece in pieces {
-        let points: Vec<Pos2> = piece.points.iter().map(|p| place(*p)).collect();
+        let mut points: Vec<Pos2> = piece.points.iter().map(|p| place(*p)).collect();
         let span = points.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
         if span.width().max(span.height()) < 0.5 {
             // A dot ("h.01"): a round end on its own.
             painter.circle_filled(points[0], w / 2.0, color);
             continue;
         }
+        // A closed piece is drawn as a line back to its start: the corner there gets round ends,
+        // as every other sharp corner does below.
         if piece.closed {
-            painter.add(PathShape::closed_line(points, stroke));
-        } else {
-            // Round ends, as the mockups' `stroke-linecap: round`.
-            painter.circle_filled(points[0], w / 2.0, color);
-            painter.circle_filled(points[points.len() - 1], w / 2.0, color);
-            painter.add(PathShape::line(points, stroke));
+            points.push(points[0]);
+        }
+        // egui joins the segments of a line with a pointed corner: on a turn of nearly 180° (a
+        // book's spine where its bottom curve comes back up) the point becomes a long needle. The
+        // mockups' joins are round: the line is cut at sharp turns and each run has round ends.
+        for run in runs(&points) {
+            painter.circle_filled(run[0], w / 2.0, color);
+            painter.circle_filled(run[run.len() - 1], w / 2.0, color);
+            painter.add(PathShape::line(run.to_vec(), stroke));
         }
     }
+}
+
+/// `points` cut where the line turns sharply (more than 120°), each run with at least two points;
+/// repeated points are left out first.
+fn runs(points: &[Pos2]) -> Vec<&[Pos2]> {
+    // Indexes of the points kept: a point equal to the one before adds nothing but a turn of no
+    // direction.
+    let kept: Vec<usize> = (0..points.len()).filter(|&i| i == 0 || (points[i] - points[i - 1]).length_sq() > 1e-6).collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    for k in 1..kept.len().saturating_sub(1) {
+        let (a, b, c) = (points[kept[k - 1]], points[kept[k]], points[kept[k + 1]]);
+        let (d1, d2) = ((b - a).normalized(), (c - b).normalized());
+        if d1.dot(d2) < -0.5 {
+            out.push((start, k));
+            start = k;
+        }
+    }
+    if kept.len() >= 2 {
+        out.push((start, kept.len() - 1));
+    }
+    // A run of the kept points is a run of the original ones minus repeats, which draw nothing.
+    out.into_iter().filter(|(a, b)| b > a).map(|(a, b)| &points[kept[a]..=kept[b]]).collect()
 }
 
 /// The icon as a piece of a widget's label, 12 points square (a menu's chevron, e.g.
@@ -449,6 +477,33 @@ mod tests {
         assert_eq!(*points.last().unwrap(), pos2(8.0, 0.0));
         assert!(points.iter().any(|p| p.y > 2.0));
         assert!(points.iter().any(|p| p.y < -2.0));
+    }
+
+    #[test]
+    fn lines_are_cut_at_sharp_turns() {
+        // A right angle and a gentle bend stay joined.
+        let square = [pos2(0.0, 0.0), pos2(10.0, 0.0), pos2(10.0, 10.0), pos2(12.0, 14.0)];
+        assert_eq!(runs(&square), vec![&square[..]]);
+        // A turn back (the book's spine) cuts the line there; both runs share the corner.
+        let back = [pos2(0.0, 0.0), pos2(0.0, 10.0), pos2(1.0, 0.0)];
+        assert_eq!(runs(&back), vec![&back[..2], &back[1..]]);
+        // Repeated points neither cut nor make a run of their own.
+        let repeated = [pos2(0.0, 0.0), pos2(0.0, 0.0), pos2(5.0, 0.0), pos2(5.0, 0.0)];
+        assert_eq!(runs(&repeated).len(), 1);
+        assert!(runs(&[pos2(1.0, 1.0)]).is_empty());
+    }
+
+    #[test]
+    fn the_book_is_cut_where_its_bottom_turns_back_up() {
+        let pieces = parse(Icon::Book.path());
+        let mut outline = pieces[0].points.clone();
+        assert!(pieces[0].closed);
+        outline.push(outline[0]);
+        let cut = runs(&outline);
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        // The cut is at the bottom of the spine, (4, 21).
+        assert_eq!(*cut[0].last().unwrap(), pos2(4.0, 21.0));
+        assert_eq!(cut[1], &[pos2(4.0, 21.0), pos2(4.0, 5.0)][..]);
     }
 
     #[test]
