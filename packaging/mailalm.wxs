@@ -35,7 +35,7 @@
     <Icon Id="MailALM.ico" SourceFile="apps\mailalm\windows\mailalm.ico" />
     <Property Id="ARPPRODUCTICON" Value="MailALM.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/quackez-dev/mailalm" />
-    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- ARPNOMODIFY (no "Modify" in Windows' settings) is set by WixUI_InstallDir itself. -->
     <Property Id="ARPNOREPAIR" Value="1" />
 
     <!-- The folder chosen at the last installation, if any. -->
