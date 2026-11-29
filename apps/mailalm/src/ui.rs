@@ -1790,8 +1790,11 @@ fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
 fn sort_menu(ui: &mut Ui, sort: listing::Sort) -> Option<listing::Sort> {
     let galley = ui.painter().layout_no_wrap(sort.label().to_owned(), fonts::regular(12.0), Color32::PLACEHOLDER);
     let width = galley.size().x + 4.0 + 12.0;
-    // Pushed to the right when the line has room for it.
-    let room = ui.available_width() - width;
+    // Pushed to the right when the line has room for it. The space and the menu are two items,
+    // with the layout's spacing between them: counting it keeps the line inside the list. One more
+    // point keeps rounding from widening the list, which would grow by that much at every frame (a
+    // resizable panel takes the width of its content).
+    let room = ui.available_width() - width - ui.spacing().item_spacing.x - 1.0;
     if room > 0.0 {
         ui.add_space(room);
     }
