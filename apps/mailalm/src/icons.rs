@@ -43,6 +43,16 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
 /// Draws `icon` centred in `rect` with a line `width` wide in the 24 x 24 box (the mockups use 1.8 to
 /// 2.6).
 pub fn paint_with(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
+    draw(painter, rect, pieces(icon), color, width);
+}
+
+/// Draws an SVG path `d` of a 24 x 24 box that is not one of the mockups' icons (the editor's
+/// quote, heading, undo…), as [`paint_with`] does. It is read at each call: for a few small paths.
+pub fn paint_path(painter: &Painter, rect: Rect, d: &str, color: Color32, width: f32) {
+    draw(painter, rect, &parse(d), color, width);
+}
+
+fn draw(painter: &Painter, rect: Rect, pieces: &[Piece], color: Color32, width: f32) {
     let side = rect.width().min(rect.height());
     if side <= 0.0 {
         return;
@@ -52,7 +62,7 @@ pub fn paint_with(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
     let place = |p: Pos2| origin + p.to_vec2() * scale;
     let w = (width * scale).max(1.0);
     let stroke = Stroke::new(w, color);
-    for piece in pieces(icon) {
+    for piece in pieces {
         let points: Vec<Pos2> = piece.points.iter().map(|p| place(*p)).collect();
         let span = points.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
         if span.width().max(span.height()) < 0.5 {

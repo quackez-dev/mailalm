@@ -804,9 +804,128 @@ fn color_label(c: Color) -> &'static str {
     }
 }
 
+/// An icon of the formatting toolbar. The crate has no icon set of its own: the application draws
+/// them ([`set_toolbar_look`]); without it, these buttons show short texts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolbarIcon {
+    BulletList,
+    NumberedList,
+    Quote,
+    Heading,
+    Link,
+    Colour,
+    Picture,
+    ClearFormatting,
+    Undo,
+    Redo,
+}
+
+/// How the application draws a toolbar icon: centred in the square `rect`, in `color`.
+pub type IconPainter = fn(&egui::Painter, Rect, ToolbarIcon, Color32);
+
+/// The application's look for the toolbar: its icons, and the font of the "B" button.
+pub struct ToolbarLook {
+    pub icons: IconPainter,
+    /// The family of the "B" button (the application's bold font); the body's when `None`.
+    pub bold: Option<FontFamily>,
+}
+
+static LOOK: std::sync::OnceLock<ToolbarLook> = std::sync::OnceLock::new();
+
+/// Gives the toolbar the application's icons and bold font. Set once, as the app starts; later
+/// calls are ignored.
+pub fn set_toolbar_look(look: ToolbarLook) {
+    let _ = LOOK.set(look);
+}
+
+/// The side of a toolbar button (the mockups' 30 points).
+const TOOL: f32 = 30.0;
+/// The side of a toolbar icon.
+const TOOL_ICON: f32 = 16.0;
+
+/// A flat toolbar button `width` wide, its face drawn by `face` (in the rect and the text colour);
+/// filled when `selected` or pointed at.
+fn tool_button(ui: &mut Ui, selected: bool, tip: &str, width: f32, face: impl FnOnce(&egui::Painter, Rect, Color32)) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, TOOL), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let fill = if selected {
+            visuals.selection.bg_fill
+        } else if response.hovered() && ui.is_enabled() {
+            visuals.widgets.hovered.weak_bg_fill
+        } else {
+            Color32::TRANSPARENT
+        };
+        let color = if ui.is_enabled() { visuals.text_color() } else { visuals.weak_text_color() };
+        ui.painter().rect_filled(rect, 6.0, fill);
+        face(ui.painter(), rect, color);
+    }
+    response.on_hover_text(tip)
+}
+
+/// A toolbar button with an icon (the application's), or `fallback` as its text without one.
+fn icon_button(ui: &mut Ui, icon: ToolbarIcon, fallback: &str, selected: bool, tip: &str) -> Response {
+    match LOOK.get().map(|l| l.icons) {
+        Some(paint_icon) => tool_button(ui, selected, tip, TOOL, |p, r, c| paint_icon(p, Rect::from_center_size(r.center(), Vec2::splat(TOOL_ICON)), icon, c)),
+        None => {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let galley = ui.painter().layout_no_wrap(fallback.to_owned(), font, Color32::PLACEHOLDER);
+            let width = (galley.size().x + 14.0).max(TOOL);
+            tool_button(ui, selected, tip, width, move |p, r, c| {
+                let at = r.center() - galley.size() / 2.0;
+                p.galley(at, galley, c);
+            })
+        }
+    }
+}
+
+/// A mark's button: its letter in its own style (B bold, I italic, U underlined, S struck).
+fn mark_button(ui: &mut Ui, mark: Mark, selected: bool, tip: &str) -> Response {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let family = match (mark, LOOK.get().and_then(|l| l.bold.clone())) {
+        (Mark::Bold, Some(bold)) => bold,
+        _ => body.family,
+    };
+    let letter = match mark {
+        Mark::Bold => "B",
+        Mark::Italic => "I",
+        Mark::Underline => "U",
+        Mark::Strike => "S",
+    };
+    tool_button(ui, selected, tip, TOOL, |p, r, c| {
+        let line = Stroke::new(1.0, c);
+        let format = TextFormat {
+            font_id: FontId::new(14.0, family),
+            color: c,
+            italics: mark == Mark::Italic,
+            underline: if mark == Mark::Underline { line } else { Stroke::NONE },
+            strikethrough: if mark == Mark::Strike { line } else { Stroke::NONE },
+            ..TextFormat::default()
+        };
+        let galley = p.layout_job(LayoutJob::single_section(letter.to_owned(), format));
+        // Without a bold font, bold is drawn twice, a little apart (as in the editor).
+        if mark == Mark::Bold && LOOK.get().is_none_or(|l| l.bold.is_none()) {
+            p.galley(r.center() - galley.size() / 2.0 + vec2(FAUX_BOLD_OFFSET, 0.0), Arc::clone(&galley), c);
+        }
+        p.galley(r.center() - galley.size() / 2.0, galley, c);
+    })
+}
+
+/// The thin line between groups of buttons.
+fn divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(13.0, TOOL), Sense::hover());
+    let color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    ui.painter().vline(rect.center().x, rect.center().y - 10.0..=rect.center().y + 10.0, Stroke::new(1.0, color));
+}
+
 /// The formatting toolbar: bold, italic, underline, strike, lists, quote, headings, link, colour,
 /// picture, clear formatting, undo and redo. Ctrl+K in the editor opens its link prompt.
 pub fn toolbar(ui: &mut Ui, editor: &mut Editor, state: &mut ToolbarState) -> Option<ToolbarRequest> {
+    toolbar_with(ui, editor, state, |_| {})
+}
+
+/// [`toolbar`], with `trailing` drawn at the right end of its row (right to left).
+pub fn toolbar_with(ui: &mut Ui, editor: &mut Editor, state: &mut ToolbarState, trailing: impl FnOnce(&mut Ui)) -> Option<ToolbarRequest> {
     let mut request = None;
     let mut acted = false;
     if editor.take_link_request() {
@@ -817,32 +936,34 @@ pub fn toolbar(ui: &mut Ui, editor: &mut Editor, state: &mut ToolbarState) -> Op
     let kind = editor.current_kind();
     let quoted = editor.document().paragraph(editor.selection().head.para).is_some_and(|p| p.quote > 0);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
         let marks = [
-            (Mark::Bold, RichText::new("B").strong(), tr("Bold (Ctrl+B)")),
-            (Mark::Italic, RichText::new("I").italics(), tr("Italic (Ctrl+I)")),
-            (Mark::Underline, RichText::new("U").underline(), tr("Underline (Ctrl+U)")),
-            (Mark::Strike, RichText::new("S").strikethrough(), tr("Strikethrough")),
+            (Mark::Bold, tr("Bold (Ctrl+B)")),
+            (Mark::Italic, tr("Italic (Ctrl+I)")),
+            (Mark::Underline, tr("Underline (Ctrl+U)")),
+            (Mark::Strike, tr("Strikethrough")),
         ];
-        for (mark, label, tip) in marks {
-            if ui.add(Button::selectable(format.has(mark), label)).on_hover_text(tip).clicked() {
+        for (mark, tip) in marks {
+            if mark_button(ui, mark, format.has(mark), tip).clicked() {
                 editor.toggle_mark(mark);
                 acted = true;
             }
         }
-        ui.separator();
-        if ui.add(Button::selectable(kind == Kind::Bullet, tr("• List"))).on_hover_text(tr("Bulleted list (Ctrl+Shift+8)")).clicked() {
+        divider(ui);
+        if icon_button(ui, ToolbarIcon::BulletList, tr("• List"), kind == Kind::Bullet, tr("Bulleted list (Ctrl+Shift+8)")).clicked() {
             editor.toggle_list(ListKind::Bullets);
             acted = true;
         }
-        if ui.add(Button::selectable(kind == Kind::Numbered, tr("1. List"))).on_hover_text(tr("Numbered list (Ctrl+Shift+7)")).clicked() {
+        if icon_button(ui, ToolbarIcon::NumberedList, tr("1. List"), kind == Kind::Numbered, tr("Numbered list (Ctrl+Shift+7)")).clicked() {
             editor.toggle_list(ListKind::Numbers);
             acted = true;
         }
-        if ui.add(Button::selectable(quoted, tr("Quote"))).clicked() {
+        if icon_button(ui, ToolbarIcon::Quote, tr("Quote"), quoted, tr("Quote")).clicked() {
             editor.toggle_quote();
             acted = true;
         }
-        let _ = ui.menu_button(tr("Heading"), |ui| {
+        let heading = icon_button(ui, ToolbarIcon::Heading, tr("Heading"), matches!(kind, Kind::Heading(_)), tr("Heading"));
+        let _ = egui::Popup::menu(&heading).show(|ui| {
             for level in 1..=3u8 {
                 if ui.add(Button::selectable(kind == Kind::Heading(level), heading_label(level))).clicked() {
                     editor.toggle_heading(level);
@@ -856,12 +977,16 @@ pub fn toolbar(ui: &mut Ui, editor: &mut Editor, state: &mut ToolbarState) -> Op
                 ui.close();
             }
         });
-        ui.separator();
-        if ui.add(Button::selectable(format.link.is_some(), tr("Link…"))).on_hover_text(tr("Link (Ctrl+K)")).clicked() {
+        divider(ui);
+        if icon_button(ui, ToolbarIcon::Link, tr("Link…"), format.link.is_some(), tr("Link (Ctrl+K)")).clicked() {
             state.link = Some(editor.link_at_caret().map(|l| l.as_str().to_owned()).unwrap_or_default());
             state.error = None;
         }
-        let _ = ui.menu_button(tr("Colour"), |ui| {
+        if icon_button(ui, ToolbarIcon::Picture, tr("Picture…"), false, tr("Insert a picture")).clicked() {
+            request = Some(ToolbarRequest::InsertImage);
+        }
+        let colour = icon_button(ui, ToolbarIcon::Colour, tr("Colour"), format.color.is_some(), tr("Colour"));
+        let _ = egui::Popup::menu(&colour).show(|ui| {
             if ui.button(tr("Automatic")).clicked() {
                 editor.set_color(None);
                 acted = true;
@@ -877,22 +1002,22 @@ pub fn toolbar(ui: &mut Ui, editor: &mut Editor, state: &mut ToolbarState) -> Op
                 }
             }
         });
-        if ui.button(tr("Picture…")).clicked() {
-            request = Some(ToolbarRequest::InsertImage);
-        }
-        if ui.button(tr("Clear formatting")).clicked() {
+        if icon_button(ui, ToolbarIcon::ClearFormatting, tr("Clear formatting"), false, tr("Clear formatting")).clicked() {
             editor.clear_formatting();
             acted = true;
         }
-        ui.separator();
-        if ui.add_enabled(editor.can_undo(), Button::new(tr("Undo"))).on_hover_text(tr("Undo (Ctrl+Z)")).clicked() {
+        divider(ui);
+        let undo = ui.add_enabled_ui(editor.can_undo(), |ui| icon_button(ui, ToolbarIcon::Undo, tr("Undo"), false, tr("Undo (Ctrl+Z)"))).inner;
+        if undo.clicked() {
             editor.undo();
             acted = true;
         }
-        if ui.add_enabled(editor.can_redo(), Button::new(tr("Redo"))).on_hover_text(tr("Redo (Ctrl+Y)")).clicked() {
+        let redo = ui.add_enabled_ui(editor.can_redo(), |ui| icon_button(ui, ToolbarIcon::Redo, tr("Redo"), false, tr("Redo (Ctrl+Y)"))).inner;
+        if redo.clicked() {
             editor.redo();
             acted = true;
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), trailing);
     });
 
     let (mut apply, mut remove, mut close) = (false, false, false);
