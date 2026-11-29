@@ -253,7 +253,7 @@ impl MailApp {
                     imap_rule = true;
                 }
                 (None, _) => note = Some(tr("Mail kept on this PC has no junk folder.")),
-                (_, false) => note = Some(tr("Only a blocked sender can be unblocked: Settings, Rules lists the rules about senders.")),
+                (_, false) => note = Some(tr("Only a blocked sender can be unblocked: Settings, Junk and rules lists the rules about senders.")),
             }
         }
         for (account, address) in &senders {
@@ -359,7 +359,7 @@ impl MailApp {
             });
             if can_rule {
                 ui.separator();
-                if ui.button(tr("Create a rule from this message…")).on_hover_text(tr("A rule for this sender's messages, in Settings, Rules")).clicked() {
+                if ui.button(tr("Create a rule from this message…")).on_hover_text(tr("A rule for this sender's messages, in Settings, Junk and rules")).clicked() {
                     make_rule = true;
                     ui.close();
                 }

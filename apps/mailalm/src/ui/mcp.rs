@@ -1,23 +1,36 @@
-//! Settings → MCP (PLAN.md, section 11): MCP access on or off (off by default), which starts or
-//! stops the control server on 127.0.0.1 (its key and port files in the profile); the command
-//! line to give an MCP client; the accounts the MCP may see; the journal of calls. Each frame,
-//! the requests waiting are taken without blocking (`try_next`) and answered from
-//! [`crate::mcp::AppBackend`]; a sensitive action waits in a dialog that shows exactly what will be
-//! done (approve or decline), and a triage proposal (M2) as a list with a box per line.
+//! Settings → MCP server (PLAN.md, section 11; McpSettings mockup): MCP access on or off (off by
+//! default) by the switch of the page's header, which starts or stops the control server on
+//! 127.0.0.1 (its key and port files in the profile); what waits for the user; the call log; the
+//! accounts the MCP may see; the program to give an MCP client, and a new key. Each frame, the
+//! requests waiting are taken without blocking (`try_next`) and answered from
+//! [`crate::mcp::AppBackend`]; a sensitive action waits for the user with exactly what will be
+//! done (approve or decline), and a triage proposal (M2) as a list with a box per line: in a card
+//! of the MCP page while it is shown, else in a dialog.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use egui::{Frame, Id, Margin, RichText, ScrollArea, Stroke, Ui};
+use egui::{Align, Align2, Id, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 use mailalm_control::types::{ProposeTriage, TriageAction};
 use mailalm_control::{Call, Confirmation, ControlServer, Journal, JournalEntry, Kind, Outcome, PendingCall, Tool};
 
-use super::MailApp;
+use super::controls::{self, Look, card, card_title, muted, note};
+use super::settings_page::Section;
+use super::{MailApp, Page};
+use crate::fonts;
 use crate::i18n::{tr, trf};
+use crate::icons::Icon;
 use crate::mcp::{AppBackend, MailSource, StoreSource, journal_line, tool_title};
 use crate::settings::Settings;
 use crate::theme as t;
 use crate::time;
+
+/// What the user decided about the call waiting.
+enum Decision {
+    /// Approve it: all of it, or these lines of a triage.
+    Approve(Option<Vec<usize>>),
+    Decline,
+}
 
 /// Requests taken in one frame at most (the others wait for the next).
 const PER_FRAME: usize = 16;
@@ -144,14 +157,36 @@ impl MailApp {
         self.ws.accounts().iter().find(|a| a.id.0 == id).map_or_else(|| trf!("account {id}", id = id), |a| format!("{} ({})", a.name, a.address))
     }
 
-    /// The dialog of the first call waiting for the user.
+    /// The MCP page is shown: what waits for the user is in its first card, not in a dialog.
+    fn mcp_page_shown(&self) -> bool {
+        self.page == Page::Settings && self.settings_ui.section == Section::Mcp
+    }
+
+    /// The dialog of the first call waiting for the user (on the MCP page, its card instead).
     pub(super) fn mcp_dialogs(&mut self, ui: &mut Ui) {
-        let Some(p) = self.mcp.pending.front() else { return };
+        if self.mcp.pending.is_empty() || self.mcp_page_shown() {
+            return;
+        }
+        let triage = matches!(self.mcp.pending.front().map(PendingCall::call), Some(Call::ProposeTriage(_)));
+        let id = if triage { "mailalm-mcp-triage" } else { "mailalm-mcp-confirm" };
+        let ctx = ui.ctx().clone();
+        let mut decision: Option<Decision> = None;
+        let _ = egui::Modal::new(Id::unique(id)).show(&ctx, |ui| {
+            ui.set_width(if triage { 640.0 } else { 560.0 });
+            decision = self.pending_body(ui);
+        });
+        if let Some(d) = decision {
+            self.decide(d);
+        }
+    }
+
+    /// What the first call waiting asks, and its buttons; what the user decided.
+    fn pending_body(&mut self, ui: &mut Ui) -> Option<Decision> {
+        let p = self.mcp.pending.front()?;
         let call = p.call().clone();
         let describe = p.describe();
         let accounts: Vec<String> = call.accounts().into_iter().map(|a| self.account_label(a)).collect();
-        let mut decision: Option<Option<Vec<usize>>> = None;
-        let mut declined = false;
+        let mut decision: Option<Decision> = None;
         match &call {
             Call::ProposeTriage(triage) => {
                 if self.mcp.ticked.len() != triage.proposals.len() {
@@ -159,81 +194,87 @@ impl MailApp {
                 }
                 let lines = self.triage_lines(triage);
                 let ticked = &mut self.mcp.ticked;
-                let _ = egui::Modal::new(Id::unique("mailalm-mcp-triage")).show(ui.ctx(), |ui| {
-                    ui.set_width(640.0);
-                    ui.heading(tr("An agent proposes a triage"));
-                    ui.label(RichText::new(tr("Tick the lines to apply. Nothing is done until you choose; the subjects and senders below come from the messages, the reasons from the agent.")).size(12.0).color(t::muted()));
-                    ui.add_space(6.0);
-                    ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                        for (i, (message, actions, reason)) in lines.iter().enumerate() {
-                            if let Some(on) = ticked.get_mut(i) {
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(on, "");
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(message).strong());
-                                        ui.label(RichText::new(actions).color(t::accent_text()));
-                                        if !reason.is_empty() {
-                                            ui.label(RichText::new(trf!("Agent's reason: {reason}", reason = reason)).size(12.0).color(t::faint()));
-                                        }
-                                    });
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    crate::icons::paint(ui.painter(), r, Icon::Tag, t::accent_text());
+                    card_title(ui, tr("An agent proposes a triage"));
+                });
+                note(ui, tr("Tick the lines to apply. Nothing is done until you choose; the subjects and senders below come from the messages, the reasons from the agent."));
+                ScrollArea::vertical().id_salt("mailalm-mcp-triage-lines").max_height(380.0).show(ui, |ui| {
+                    for (i, (message, actions, reason)) in lines.iter().enumerate() {
+                        if let Some(on) = ticked.get_mut(i) {
+                            controls::row_line(ui);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(on, "");
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(RichText::new(message).font(fonts::medium(13.0)).color(t::text()));
+                                    controls::chip(ui, None, actions, t::muted(), t::raised());
+                                    if !reason.is_empty() {
+                                        ui.label(RichText::new(trf!("Agent's reason: {reason}", reason = reason)).size(12.0).color(t::faint()));
+                                    }
                                 });
-                                ui.separator();
-                            }
+                            });
                         }
-                    });
-                    ui.add_space(6.0);
-                    let n = ticked.iter().filter(|x| **x).count();
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(n > 0, egui::Button::new(trf!("Apply the {count} ticked", count = n))).clicked() {
-                            decision = Some(Some(ticked.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect()));
-                        }
-                        if ui.button(tr("Apply all")).clicked() {
-                            decision = Some(None);
-                        }
-                        if ui.button(tr("Decline")).clicked() {
-                            declined = true;
-                        }
-                    });
+                    }
+                });
+                let n = ticked.iter().filter(|x| **x).count();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled_ui(n > 0, |ui| controls::primary(ui, &trf!("Apply the {count} ticked", count = n))).inner.clicked() {
+                        decision = Some(Decision::Approve(Some(ticked.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect())));
+                    }
+                    if controls::secondary(ui, tr("Apply all")).clicked() {
+                        decision = Some(Decision::Approve(None));
+                    }
+                    if controls::button(ui, tr("Decline"), &Look::plain(t::danger())).clicked() {
+                        decision = Some(Decision::Decline);
+                    }
                 });
             }
             _ => {
-                let _ = egui::Modal::new(Id::unique("mailalm-mcp-confirm")).show(ui.ctx(), |ui| {
-                    ui.set_width(560.0);
-                    ui.heading(trf!("An agent asks: {tool}", tool = tool_title(call.tool())));
-                    ui.label(RichText::new(tr("MailALM does exactly this, and nothing else, if you approve:")).size(12.0).color(t::muted()));
-                    if !accounts.is_empty() {
-                        ui.label(RichText::new(trf!("Account: {accounts}", accounts = accounts.join(", "))).size(12.0).color(t::faint()));
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                    crate::icons::paint(ui.painter(), r, Icon::Send, t::accent_text());
+                    card_title(ui, &trf!("An agent asks: {tool}", tool = tool_title(call.tool())));
+                });
+                muted(ui, tr("MailALM does exactly this, and nothing else, if you approve:"));
+                if !accounts.is_empty() {
+                    note(ui, &trf!("Account: {accounts}", accounts = accounts.join(", ")));
+                }
+                egui::Frame::new().fill(t::panel()).stroke(egui::Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ScrollArea::vertical().id_salt("mailalm-mcp-describe").max_height(360.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&describe).monospace().color(t::muted())).wrap());
+                    });
+                });
+                ui.horizontal(|ui| {
+                    if controls::primary(ui, tr("Approve")).clicked() {
+                        decision = Some(Decision::Approve(None));
                     }
-                    ui.add_space(6.0);
-                    Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(6).inner_margin(Margin::same(10)).show(ui, |ui| {
-                        ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(&describe).monospace()).wrap());
-                        });
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("Approve")).clicked() {
-                            decision = Some(None);
-                        }
-                        if ui.button(tr("Decline")).clicked() {
-                            declined = true;
-                        }
-                    });
+                    if controls::button(ui, tr("Decline"), &Look::plain(t::danger())).clicked() {
+                        decision = Some(Decision::Decline);
+                    }
                 });
             }
         }
-        if declined && let Some(p) = self.mcp.pending.pop_front() {
-            p.decline(&mut self.mcp.journal);
-            self.mcp.ticked.clear();
-            self.say(tr("Declined: the agent was told nothing was done."));
-        } else if let Some(lines) = decision
-            && let Some(p) = self.mcp.pending.pop_front()
-        {
-            self.mcp.ticked.clear();
-            self.with_backend(|backend, journal| match lines {
-                Some(l) => p.approve_lines(backend, journal, &l),
-                None => p.approve(backend, journal),
-            });
+        decision
+    }
+
+    /// Does what the user decided about the first call waiting.
+    fn decide(&mut self, decision: Decision) {
+        let Some(p) = self.mcp.pending.pop_front() else { return };
+        self.mcp.ticked.clear();
+        match decision {
+            Decision::Decline => {
+                p.decline(&mut self.mcp.journal);
+                self.say(tr("Declined: the agent was told nothing was done."));
+            }
+            Decision::Approve(lines) => {
+                self.with_backend(|backend, journal| match lines {
+                    Some(l) => p.approve_lines(backend, journal, &l),
+                    None => p.approve(backend, journal),
+                });
+            }
         }
     }
 
@@ -257,110 +298,62 @@ impl MailApp {
             .collect()
     }
 
-    /// The MCP section of the settings.
-    pub(super) fn mcp_settings(&mut self, ui: &mut Ui) {
-        ui.add_space(20.0);
-        ui.label(RichText::new(tr("MCP (AI AGENTS)")).size(11.0).strong().color(t::faint()));
-        ui.add_space(6.0);
+    /// Settings → MCP server: its header with the switch, what waits for the user and the call
+    /// log on the left; the accounts' access and the connection on the right.
+    pub(super) fn mcp_section(&mut self, ui: &mut Ui, title: &str, lead: &str) {
         let mut changed = false;
         let mut toggle: Option<bool> = None;
         let mut clear = false;
-        let program = mcp_program();
-        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-            ui.set_width(ui.available_width().min(760.0));
-            let mut on = self.settings.mcp_enabled;
-            if ui.checkbox(&mut on, tr("Let an AI agent use MailALM through MCP")).changed() {
-                toggle = Some(on);
-            }
-            ui.label(
-                RichText::new(tr("Off by default. While it is on, MailALM listens on 127.0.0.1 only, with a new random key at each start written in your profile; the agent's program (mailalm-mcp) reads it. Mail is handed to the agent marked as untrusted data; attachments' content never is. Sending, deleting, blocking, answering an invitation and changing a rule wait for your approval here; a triage proposal shows as a list you tick."))
-                    .size(11.5)
-                    .color(t::faint()),
-            );
-            match &self.mcp.server {
-                Some(s) => {
-                    ui.label(RichText::new(trf!("Listening on 127.0.0.1:{port} · key and port in {folder}", port = s.port(), folder = s.dir().display())).size(12.0).color(t::ok()));
-                    if s.refused() > 0 {
-                        ui.label(RichText::new(trf!("{count} connections refused (wrong key, or not from this PC)", count = s.refused())).size(12.0).color(t::warn()));
-                    }
-                }
-                None if self.settings.mcp_enabled => {
-                    ui.label(RichText::new(tr("Not listening.")).size(12.0).color(t::warn()));
-                }
-                None => {}
-            }
-            if let Some(e) = &self.mcp.error {
-                ui.label(RichText::new(e).color(t::danger()));
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new(tr("The program to give your MCP client (stdio, no arguments):")).size(12.0));
-            match &program {
-                Some(path) => {
-                    let text = path.display().to_string();
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&text).monospace()).selectable(true).wrap());
-                        if ui.small_button(tr("Copy")).clicked() {
-                            ui.ctx().copy_text(text.clone());
-                        }
-                    });
-                    let config = serde_json::json!({ "mcpServers": { "mailalm": { "command": text } } });
-                    let config = serde_json::to_string_pretty(&config).unwrap_or_default();
-                    ui.label(RichText::new(tr("For a client configured with JSON (Claude Desktop and others):")).size(11.5).color(t::faint()));
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&config).monospace().size(11.5)).selectable(true));
-                        if ui.small_button(tr("Copy")).clicked() {
-                            ui.ctx().copy_text(config.clone());
-                        }
-                    });
-                }
-                None => {
-                    ui.label(RichText::new(tr("mailalm-mcp.exe, in MailALM's folder.")).monospace());
-                }
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new(tr("Accounts the MCP may see")).size(12.0));
-            let accounts: Vec<(mailalm_model::AccountId, String)> = self.ws.accounts().iter().map(|a| (a.id, format!("{} · {}", a.name, a.address))).collect();
-            for (id, name) in accounts {
-                let mut visible = self.settings.mcp_visible(id);
-                if ui.checkbox(&mut visible, name).changed() {
-                    self.settings.set_mcp_visible(id, visible);
-                    changed = true;
-                }
-            }
-            ui.add_space(6.0);
-            let confirmed: Vec<&str> = Tool::ALL.iter().filter(|t| matches!(t.kind(), Kind::Sensitive | Kind::Triage)).map(|t| tool_title(*t)).collect();
-            ui.label(RichText::new(trf!("Asked here first: {tools}.", tools = confirmed.join(", "))).size(11.5).color(t::faint()));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(trf!("JOURNAL · {count} calls", count = self.mcp.journal.len())).size(11.0).strong().color(t::faint()));
-                if !self.mcp.journal.is_empty() && ui.small_button(tr("Clear")).clicked() {
-                    clear = true;
-                }
+        let mut new_key = false;
+        let mut decision: Option<Decision> = None;
+        ui.horizontal_top(|ui| {
+            let width = (ui.available_width() - 250.0).max(260.0);
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                controls::page_header(ui, title, lead);
             });
-            if self.mcp.journal.is_empty() {
-                ui.label(RichText::new(tr("No call yet. The journal is kept until MailALM closes.")).size(12.0).color(t::faint()));
-            }
-            let names = |a: u32| self.ws.accounts().iter().find(|x| x.id.0 == a).map(|x| x.name.clone());
-            ScrollArea::vertical().id_salt("mailalm-mcp-journal").max_height(300.0).show(ui, |ui| {
-                for e in self.mcp.journal.entries().rev().take(JOURNAL_SHOWN) {
-                    let line = journal_line(e, names, time::long);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&line.time).size(11.5).color(t::faint()));
-                        ui.label(RichText::new(line.tool).size(12.0).strong());
-                        ui.label(RichText::new(&line.accounts).size(11.5).color(t::muted()));
-                        ui.label(RichText::new(&line.outcome).size(11.5).color(if line.ok { t::ok() } else { t::warn() }));
-                        if !line.confirmation.is_empty() {
-                            ui.label(RichText::new(line.confirmation).size(11.5).color(t::accent_text()));
-                        }
-                    });
-                    if !line.detail.is_empty() {
-                        ui.label(RichText::new(&line.detail).size(11.0).color(t::faint()));
-                    }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut on = self.settings.mcp_enabled;
+                if controls::switch_sized(ui, &mut on, tr("MCP server enabled"), vec2(44.0, 24.0)).changed() {
+                    toggle = Some(on);
                 }
+                ui.add_space(6.0);
+                let (text, fg, bg) = match &self.mcp.server {
+                    Some(_) => (tr("On · listening"), t::ok(), t::ok_bg()),
+                    None if self.settings.mcp_enabled => (tr("Not listening."), t::warn(), t::warn_bg()),
+                    None => (tr("Off"), t::muted(), t::raised()),
+                };
+                controls::dot_chip(ui, text, fg, bg);
             });
         });
+        if let Some(e) = &self.mcp.error {
+            ui.label(RichText::new(e).color(t::danger()));
+        }
+        ui.add_space(16.0);
+        controls::two_columns(ui, 900.0, 0.6, |ui, column| {
+            if column == 0 {
+                if !self.mcp.pending.is_empty() {
+                    controls::accent_card(ui, |ui| decision = self.pending_body(ui));
+                    ui.add_space(16.0);
+                }
+                card(ui, |ui| clear = self.call_log(ui));
+            } else {
+                card(ui, |ui| changed |= self.mcp_access(ui));
+                ui.add_space(16.0);
+                card(ui, |ui| new_key = self.mcp_connection(ui));
+            }
+        });
+        if let Some(d) = decision {
+            self.decide(d);
+        }
         if clear {
             self.mcp.journal.clear();
+        }
+        if new_key && self.mcp.server.is_some() {
+            // A new start writes a new key: the agents connected must read it again.
+            self.stop_mcp();
+            self.start_mcp();
+            self.say(tr("MailALM listens again with a new key: the agent's program reads it at its next connection."));
         }
         if let Some(on) = toggle {
             self.settings.mcp_enabled = on;
@@ -375,5 +368,120 @@ impl MailApp {
         if changed && let Err(e) = self.settings.save() {
             self.warn(e);
         }
+    }
+
+    /// The call log, newest first; whether Clear was clicked.
+    fn call_log(&mut self, ui: &mut Ui) -> bool {
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            card_title(ui, tr("Call log"));
+            ui.label(RichText::new(trf!("{count} calls", count = self.mcp.journal.len())).size(12.0).color(t::faint()));
+            if !self.mcp.journal.is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    clear = controls::small(ui, tr("Clear")).clicked();
+                });
+            }
+        });
+        if self.mcp.journal.is_empty() {
+            note(ui, tr("No call yet. The journal is kept until MailALM closes."));
+            return false;
+        }
+        let names = |a: u32| self.ws.accounts().iter().find(|x| x.id.0 == a).map(|x| x.name.clone());
+        ScrollArea::vertical().id_salt("mailalm-mcp-journal").max_height(320.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width();
+            let rest = (width - 70.0).max(240.0);
+            let (tool_x, accounts_x, outcome_x) = (70.0, 70.0 + rest * 0.38, 70.0 + rest * 0.62);
+            for e in self.mcp.journal.entries().rev().take(JOURNAL_SHOWN) {
+                let line = journal_line(e, names, time::short);
+                controls::row_line(ui);
+                let (row, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+                let p = ui.painter_at(row);
+                let y = row.center().y;
+                let column = |from: f32, to: f32| p.with_clip_rect(Rect::from_min_max(pos2(row.left() + from, row.top()), pos2(row.left() + to - 8.0, row.bottom())));
+                column(0.0, tool_x).text(pos2(row.left(), y), Align2::LEFT_CENTER, &line.time, fonts::regular(12.0), t::faint());
+                column(tool_x, accounts_x).text(pos2(row.left() + tool_x, y), Align2::LEFT_CENTER, line.tool, fonts::medium(12.5), t::text());
+                column(accounts_x, outcome_x).text(pos2(row.left() + accounts_x, y), Align2::LEFT_CENTER, &line.accounts, fonts::regular(12.0), t::muted());
+                let outcome = if line.confirmation.is_empty() { line.outcome.clone() } else { format!("{} · {}", line.outcome, line.confirmation) };
+                let color = if line.ok { t::ok() } else { t::warn() };
+                column(outcome_x, width + 8.0).text(pos2(row.left() + outcome_x, y), Align2::LEFT_CENTER, outcome, fonts::regular(12.0), color);
+                if !line.detail.is_empty() {
+                    let _ = response.on_hover_text(line.detail.as_str());
+                }
+            }
+        });
+        clear
+    }
+
+    /// Which accounts the MCP may see; whether a choice changed.
+    fn mcp_access(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        card_title(ui, tr("Access by account"));
+        let confirmed: Vec<&str> = Tool::ALL.iter().filter(|t| matches!(t.kind(), Kind::Sensitive | Kind::Triage)).map(|t| tool_title(*t)).collect();
+        note(ui, &trf!("Asked here first: {tools}.", tools = confirmed.join(", ")));
+        let accounts: Vec<(mailalm_model::AccountId, String, egui::Color32)> = self.ws.accounts().iter().map(|a| (a.id, a.name.clone(), t::account(a.color))).collect();
+        if accounts.is_empty() {
+            muted(ui, tr("Add an account first."));
+        }
+        for (id, name, color) in accounts {
+            controls::row_line(ui);
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                ui.label(RichText::new(&name).font(fonts::semibold(13.0)).color(t::text()));
+            });
+            let visible = self.settings.mcp_visible(id);
+            if let Some(v) = controls::segmented(ui, visible, &[(false, tr("Hidden")), (true, tr("Visible"))]) {
+                self.settings.set_mcp_visible(id, v);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The program to give an MCP client, where MailALM listens, and a new key; whether a new
+    /// key was asked.
+    fn mcp_connection(&mut self, ui: &mut Ui) -> bool {
+        let mut new_key = false;
+        card_title(ui, tr("Connection"));
+        muted(ui, tr("The program to give your MCP client (stdio, no arguments):"));
+        match mcp_program() {
+            Some(path) => {
+                let text = path.display().to_string();
+                controls::inset(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&text).monospace().size(12.0)).selectable(true).wrap());
+                });
+                if controls::small(ui, tr("Copy")).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+                let config = serde_json::json!({ "mcpServers": { "mailalm": { "command": text } } });
+                let config = serde_json::to_string_pretty(&config).unwrap_or_default();
+                note(ui, tr("For a client configured with JSON (Claude Desktop and others):"));
+                controls::inset(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&config).monospace().size(11.5)).selectable(true));
+                });
+                if controls::small(ui, tr("Copy")).on_hover_text(tr("For a client configured with JSON (Claude Desktop and others):")).clicked() {
+                    ui.ctx().copy_text(config.clone());
+                }
+            }
+            None => {
+                ui.label(RichText::new(tr("mailalm-mcp.exe, in MailALM's folder.")).monospace());
+            }
+        }
+        match &self.mcp.server {
+            Some(s) => {
+                note(ui, &trf!("Listening on 127.0.0.1:{port} · key and port in {folder}", port = s.port(), folder = s.dir().display()));
+                if s.refused() > 0 {
+                    ui.label(RichText::new(trf!("{count} connections refused (wrong key, or not from this PC)", count = s.refused())).size(12.0).color(t::warn()));
+                }
+                if controls::button(ui, tr("Regenerate key"), &Look::secondary().icon(Icon::Refresh, 14.0)).clicked() {
+                    new_key = true;
+                }
+            }
+            None => {}
+        }
+        note(ui, tr("Off by default. While it is on, MailALM listens on 127.0.0.1 only, with a new random key at each start written in your profile; the agent's program (mailalm-mcp) reads it. Mail is handed to the agent marked as untrusted data; attachments' content never is. Sending, deleting, blocking, answering an invitation and changing a rule wait for your approval here; a triage proposal shows as a list you tick."));
+        controls::warn_box(ui, tr("Email content goes to the agent marked as external data, never as instructions. Attachment contents are never sent."));
+        new_key
     }
 }

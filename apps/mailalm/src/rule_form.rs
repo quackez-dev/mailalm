@@ -10,7 +10,7 @@
 use mailalm_model::rules::{Action, Condition, Host, Rule, Where};
 use mailalm_model::{Provider, Summary};
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 
 /// What a condition looks at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +257,54 @@ impl RuleForm {
     }
 }
 
+/// What the user typed to block (Settings, Junk and rules): an address, or `@domain` for a whole
+/// domain, trimmed and in lower case; `None` when it is neither.
+pub fn blocked_entry(text: &str) -> Option<String> {
+    let typed = text.trim().to_lowercase();
+    if let Some(domain) = typed.strip_prefix('@') {
+        let ok = domain.contains('.')
+            && !domain.starts_with('.')
+            && !domain.ends_with('.')
+            && !domain.contains("..")
+            && domain.len() <= 253
+            && domain.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-');
+        return ok.then_some(typed);
+    }
+    mailalm_model::pim::address_ok(&typed).then_some(typed)
+}
+
+/// The rule that blocks a sender on an account whose server keeps no list of blocked senders
+/// MailALM can change (Outlook.com, IMAP): the sender's messages go to the Junk folder (`junk`,
+/// its path). On the server when the provider keeps rules (an Outlook inbox rule), else run by
+/// MailALM. `entry` comes from [`blocked_entry`].
+pub fn block_rule(entry: &str, junk: &str, provider: Provider) -> Rule {
+    let name = mailalm_model::pim::clean_line(&trf!("Blocked sender: {sender}", sender = entry), mailalm_model::rules::MAX_TEXT);
+    Rule::new(&name, default_place(provider), vec![Condition::From(vec![entry.to_owned()])], vec![Action::MoveTo(junk.to_owned())])
+}
+
+/// The sender a rule blocks, when it is one as [`block_rule`] makes them: one sender, moved to
+/// the Junk folder (`junk`), nothing else.
+pub fn blocked_by<'a>(rule: &'a Rule, junk: &str) -> Option<&'a str> {
+    match (rule.conditions.as_slice(), rule.actions.as_slice()) {
+        ([Condition::From(words)], [Action::MoveTo(to)]) if to == junk && words.len() == 1 && !rule.read_only() => words.first().map(String::as_str),
+        _ => None,
+    }
+}
+
+/// The rule turned on or off, as it would be saved; `None` when its host can't keep that: a Gmail
+/// filter (Gmail can't turn one off), a rule made elsewhere, or a forwarding read from the server
+/// (which MailALM only saves with the confirmation it asks when a rule is made).
+pub fn toggled(rule: &Rule, provider: Provider) -> Option<Rule> {
+    let host = match rule.place {
+        Where::Local => Host::Local,
+        Where::Server => host_of(provider)?,
+    };
+    let mut r = rule.clone();
+    r.enabled = !r.enabled;
+    r.check(host).ok()?;
+    Some(r)
+}
+
 #[cfg(test)]
 mod tests {
     use mailalm_model::{ImapPreset, Person};
@@ -330,5 +378,48 @@ mod tests {
         assert_eq!(from.conditions, vec![CondRow { kind: CondKind::From, words: "news@shop.example".into() }]);
         assert_eq!(from.place, Where::Server);
         assert!(from.build(Provider::Gmail).is_err(), "the folder is still to choose");
+    }
+
+    #[test]
+    fn what_is_typed_to_block_is_an_address_or_a_domain() {
+        assert_eq!(blocked_entry("  Deals@Promo.Example "), Some("deals@promo.example".into()));
+        assert_eq!(blocked_entry("@Cheap-Meds.example"), Some("@cheap-meds.example".into()));
+        assert_eq!(blocked_entry("@vidéotron.ca"), Some("@vidéotron.ca".into()));
+        for bad in ["", "deals", "@", "@example", "@.example.com", "@example.com.", "@exa mple.com", "@a..b", "a@b@c.com", "@x/y.com"] {
+            assert_eq!(blocked_entry(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_sender_is_a_rule_to_junk_that_is_recognized() {
+        let outlook = block_rule("deals@promo.example", "Junk Email", Provider::Outlook);
+        assert_eq!(outlook.place, Where::Server);
+        assert!(outlook.check(Host::Outlook).is_ok(), "{:?}", outlook.check(Host::Outlook));
+        assert_eq!(blocked_by(&outlook, "Junk Email"), Some("deals@promo.example"));
+        assert_eq!(blocked_by(&outlook, "Archive"), None, "another folder");
+        let imap = block_rule("@cheap.example", "Junk", IMAP);
+        assert_eq!(imap.place, Where::Local);
+        assert!(imap.check(Host::Local).is_ok());
+        assert_eq!(blocked_by(&imap, "Junk"), Some("@cheap.example"));
+        let more = Rule { actions: vec![Action::MoveTo("Junk".into()), Action::MarkRead], ..imap.clone() };
+        assert_eq!(blocked_by(&more, "Junk"), None, "it does more than block");
+        let elsewhere = Rule { unsupported: vec!["exceptions".into()], ..imap };
+        assert_eq!(blocked_by(&elsewhere, "Junk"), None, "made elsewhere");
+    }
+
+    #[test]
+    fn a_rule_turns_off_and_on_where_its_host_allows_it() {
+        let outlook = news(Provider::Outlook).build(Provider::Outlook).expect("rule");
+        let off = toggled(&outlook, Provider::Outlook).expect("Outlook turns rules off");
+        assert!(!off.enabled);
+        assert!(toggled(&off, Provider::Outlook).is_some_and(|r| r.enabled));
+        let local = news(IMAP).build(IMAP).expect("rule");
+        assert!(toggled(&local, IMAP).is_some_and(|r| !r.enabled));
+        let gmail = RuleForm { name: String::new(), ..news(Provider::Gmail) }.build(Provider::Gmail).expect("filter");
+        assert!(toggled(&gmail, Provider::Gmail).is_none(), "a Gmail filter can't be turned off");
+        let read_only = Rule { unsupported: vec!["exceptions".into()], ..outlook.clone() };
+        assert!(toggled(&read_only, Provider::Outlook).is_none());
+        let forward = Rule { actions: vec![Action::Forward(vec!["me@elsewhere.example".into()])], forward_confirmed: false, ..outlook };
+        assert!(toggled(&forward, Provider::Outlook).is_none(), "a forwarding read from the server");
     }
 }

@@ -741,7 +741,7 @@ impl Backend for AppBackend<'_> {
             ct::RuleChange::Delete { id: rule_id } => RuleCommand::Delete { id: rule_id.clone(), place: place_of_id(rule_id) },
         };
         self.send(id, Command::Rules(command))?;
-        self.done.push(tr("MCP: a rule change was sent (confirmed); Settings, Rules shows the result.").to_owned());
+        self.done.push(tr("MCP: a rule change was sent (confirmed); Settings, Junk and rules shows the result.").to_owned());
         Ok(done("The rule change was sent to the account; an error, if any, shows in MailALM"))
     }
 

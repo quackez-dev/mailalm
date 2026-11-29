@@ -57,6 +57,10 @@ struct Palette {
     danger_bg: Color32,
     /// Time taken as "out of office".
     away: Color32,
+    /// Behind the panels and cards of a page (the mockups' `--bg`: the settings page).
+    bg: Color32,
+    /// Behind a chip that says something is fine ("Runs on the server", "Synced").
+    ok_bg: Color32,
 }
 
 const DARK: Palette = Palette {
@@ -80,6 +84,8 @@ const DARK: Palette = Palette {
     danger: Color32::from_rgb(0xff, 0x9d, 0x96),
     danger_bg: Color32::from_rgb(0x3b, 0x16, 0x16),
     away: Color32::from_rgb(0xb8, 0x93, 0xff),
+    bg: Color32::from_rgb(0x14, 0x17, 0x1b),
+    ok_bg: Color32::from_rgb(0x16, 0x31, 0x26),
 };
 
 const LIGHT: Palette = Palette {
@@ -103,6 +109,8 @@ const LIGHT: Palette = Palette {
     danger: Color32::from_rgb(0xb8, 0x32, 0x27),
     danger_bg: Color32::from_rgb(0xfb, 0xe4, 0xe1),
     away: Color32::from_rgb(0x6b, 0x3f, 0xc0),
+    bg: Color32::from_rgb(0xe6, 0xea, 0xee),
+    ok_bg: Color32::from_rgb(0xe2, 0xf5, 0xea),
 };
 
 /// The light theme is shown now.
@@ -171,6 +179,12 @@ pub fn danger_bg() -> Color32 {
 }
 pub fn away() -> Color32 {
     palette().away
+}
+pub fn bg() -> Color32 {
+    palette().bg
+}
+pub fn ok_bg() -> Color32 {
+    palette().ok_bg
 }
 
 /// An account's colour.

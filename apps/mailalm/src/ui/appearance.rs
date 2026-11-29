@@ -1,49 +1,45 @@
-//! Settings → Appearance and language: the theme (dark, light, or as Windows is set) and the
-//! interface's language (English or French).
+//! Settings → Appearance (the theme: dark, light, or as Windows is set) and Settings → Language
+//! (English or French), each a card with a segmented choice.
 
-use egui::{Frame, Margin, RichText, Stroke, Ui};
+use egui::Ui;
 
 use super::MailApp;
+use super::controls::{self, card, card_title, note};
 use crate::i18n::{self, Language, tr};
 use crate::theme::{self as t, ThemeChoice};
 
 impl MailApp {
-    pub(super) fn appearance_settings(&mut self, ui: &mut Ui) {
-        ui.add_space(20.0);
-        ui.label(RichText::new(tr("APPEARANCE AND LANGUAGE")).size(11.0).strong().color(t::faint()));
-        ui.add_space(6.0);
+    pub(super) fn appearance_section(&mut self, ui: &mut Ui) {
         let mut theme: Option<ThemeChoice> = None;
-        let mut language: Option<Language> = None;
-        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-            ui.set_width(ui.available_width().min(760.0));
-            ui.horizontal(|ui| {
-                ui.label(tr("Theme"));
-                for choice in ThemeChoice::ALL {
-                    if ui.radio(self.settings.theme == choice, choice.label()).clicked() && self.settings.theme != choice {
-                        theme = Some(choice);
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr("Language"));
-                for choice in Language::ALL {
-                    if ui.radio(self.settings.language == choice, choice.label()).clicked() && self.settings.language != choice {
-                        language = Some(choice);
-                    }
-                }
-            });
+        card(ui, |ui| {
+            card_title(ui, tr("Theme"));
+            let options: Vec<(ThemeChoice, &str)> = ThemeChoice::ALL.iter().map(|c| (*c, c.label())).collect();
+            theme = controls::segmented(ui, self.settings.theme, &options);
+            note(ui, tr("Dark, light, or as Windows is set for its apps: MailALM follows it when it changes."));
         });
-        let changed = theme.is_some() || language.is_some();
         if let Some(choice) = theme {
             self.settings.theme = choice;
             t::apply(ui.ctx(), choice);
+            if let Err(e) = self.settings.save() {
+                self.warn(e);
+            }
         }
+    }
+
+    pub(super) fn language_section(&mut self, ui: &mut Ui) {
+        let mut language: Option<Language> = None;
+        card(ui, |ui| {
+            card_title(ui, tr("Language"));
+            let options: Vec<(Language, &str)> = Language::ALL.iter().map(|l| (*l, l.label())).collect();
+            language = controls::segmented(ui, self.settings.language, &options);
+            note(ui, tr("The interface changes at once. Messages are shown as they were written."));
+        });
         if let Some(choice) = language {
             self.settings.language = choice;
             i18n::set_language(choice);
-        }
-        if changed && let Err(e) = self.settings.save() {
-            self.warn(e);
+            if let Err(e) = self.settings.save() {
+                self.warn(e);
+            }
         }
     }
 }

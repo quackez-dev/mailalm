@@ -3,11 +3,13 @@
 //! and Cancel), and "On this PC" in the folder pane: the mail imported, kept on this computer
 //! only, which no server ever sees.
 
-use egui::{Frame, Id, Margin, RichText, Stroke, Ui};
+use egui::{Id, RichText, Ui};
 use mailalm_store::Store;
 
+use super::controls::{self, Look, card, card_title, muted, note};
 use super::{MailApp, View, folder_row, section};
 use crate::i18n::{tr, trf};
+use crate::icons::Icon;
 use crate::local::{self, Job, LOCAL, LOCAL_NAME, Source};
 use crate::mailbox::MessageKey;
 use crate::settings::Settings;
@@ -126,71 +128,85 @@ impl MailApp {
         Ok(())
     }
 
-    /// The Import and export section of the settings.
-    pub(super) fn porting_settings(&mut self, ui: &mut Ui) {
-        ui.add_space(20.0);
-        ui.label(RichText::new(tr("IMPORT AND EXPORT")).size(11.0).strong().color(t::faint()));
-        ui.add_space(6.0);
+    /// Settings → Import and export.
+    pub(super) fn porting_section(&mut self, ui: &mut Ui) {
         let busy = self.porting.job.is_some();
         let mut chosen: Option<Source> = None;
         let mut export = false;
-        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-            ui.set_width(ui.available_width().min(760.0));
-            let place = tr(LOCAL_NAME);
-            ui.label(trf!("Imported mail goes to \"{place}\", a folder tree kept on this computer only: nothing is sent to a server. Each file is read with the limits received mail has; damaged or oversized messages are left out and counted.", place = place));
-            ui.add_space(6.0);
+        let mut em_client = false;
+        let place = tr(LOCAL_NAME);
+        card(ui, |ui| {
+            card_title(ui, tr("Import"));
+            muted(ui, &trf!("Imported mail goes to \"{place}\", a folder tree kept on this computer only: nothing is sent to a server. Each file is read with the limits received mail has; damaged or oversized messages are left out and counted.", place = place));
             ui.add_enabled_ui(!busy, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(tr("Import .eml files…")).clicked()
-                        && let Some(files) = rfd::FileDialog::new().set_title(tr("Import .eml files")).add_filter(tr("Messages"), &["eml"]).pick_files()
-                    {
-                        chosen = Some(Source::EmlFiles(files));
-                    }
-                    if ui.button(tr("Import a folder of .eml files…")).clicked()
-                        && let Some(dir) = rfd::FileDialog::new().set_title(tr("Import a folder of .eml files")).pick_folder()
-                    {
-                        chosen = Some(Source::EmlTree(dir));
-                    }
-                    if ui.button(tr("Import an .mbox file…")).clicked()
-                        && let Some(file) = rfd::FileDialog::new().set_title(tr("Import an .mbox file")).pick_file()
-                    {
-                        chosen = Some(Source::MboxFile(file));
-                    }
-                    if ui
-                        .button(tr("Import a Thunderbird profile or a folder of .mbox files…"))
-                        .on_hover_text(tr("Thunderbird: its profile's Mail\\Local Folders or ImapMail\\<server> folder"))
-                        .clicked()
-                        && let Some(dir) = rfd::FileDialog::new().set_title(tr("Import a Thunderbird mail folder")).pick_folder()
-                    {
-                        chosen = Some(Source::MboxTree(dir));
-                    }
-                    if ui.button(tr("Import an Outlook data file (.pst, .ost)…")).clicked()
-                        && let Some(file) = rfd::FileDialog::new().set_title(tr("Import an Outlook data file")).add_filter(tr("Outlook data files"), &["pst", "ost"]).pick_file()
-                    {
-                        chosen = Some(Source::Outlook(file));
-                    }
-                    if ui.button(tr("From eM Client…")).clicked() {
-                        self.porting.em_client = !self.porting.em_client;
-                    }
+                // Each source on its line: what it is, and its button.
+                let row = |ui: &mut Ui, label: &str, hover: &str| -> bool {
+                    controls::row_line(ui);
+                    let mut clicked = false;
+                    ui.horizontal(|ui| {
+                        let r = ui.label(RichText::new(label).size(13.0).color(t::text()));
+                        if !hover.is_empty() {
+                            let _ = r.on_hover_text(hover);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            clicked = controls::button(ui, tr("Choose…"), &Look::secondary().icon(Icon::Download, 14.0)).clicked();
+                        });
+                    });
+                    clicked
+                };
+                if row(ui, tr("Import .eml files…"), "")
+                    && let Some(files) = rfd::FileDialog::new().set_title(tr("Import .eml files")).add_filter(tr("Messages"), &["eml"]).pick_files()
+                {
+                    chosen = Some(Source::EmlFiles(files));
+                }
+                if row(ui, tr("Import a folder of .eml files…"), "") && let Some(dir) = rfd::FileDialog::new().set_title(tr("Import a folder of .eml files")).pick_folder() {
+                    chosen = Some(Source::EmlTree(dir));
+                }
+                if row(ui, tr("Import an .mbox file…"), "") && let Some(file) = rfd::FileDialog::new().set_title(tr("Import an .mbox file")).pick_file() {
+                    chosen = Some(Source::MboxFile(file));
+                }
+                if row(ui, tr("Import a Thunderbird profile or a folder of .mbox files…"), tr("Thunderbird: its profile's Mail\\Local Folders or ImapMail\\<server> folder"))
+                    && let Some(dir) = rfd::FileDialog::new().set_title(tr("Import a Thunderbird mail folder")).pick_folder()
+                {
+                    chosen = Some(Source::MboxTree(dir));
+                }
+                if row(ui, tr("Import an Outlook data file (.pst, .ost)…"), "")
+                    && let Some(file) = rfd::FileDialog::new().set_title(tr("Import an Outlook data file")).add_filter(tr("Outlook data files"), &["pst", "ost"]).pick_file()
+                {
+                    chosen = Some(Source::Outlook(file));
+                }
+                controls::row_line(ui);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("From eM Client…")).size(13.0).color(t::text()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if self.porting.em_client { tr("Hide the steps") } else { tr("Show the steps") };
+                        if controls::button(ui, label, &Look::secondary().icon(Icon::Help, 14.0)).clicked() {
+                            em_client = true;
+                        }
+                    });
                 });
             });
             if self.porting.em_client {
-                ui.label(RichText::new(mailalm_porting::EM_CLIENT_HELP).color(t::accent_text()));
+                controls::inset(ui, |ui| {
+                    ui.label(RichText::new(mailalm_porting::EM_CLIENT_HELP).size(12.5).color(t::accent_text()));
+                });
             }
             if busy {
-                ui.label(RichText::new(tr("An import or an export is under way: its window shows how far it is.")).size(12.0).color(t::muted()));
+                note(ui, tr("An import or an export is under way: its window shows how far it is."));
             }
-            ui.add_space(6.0);
-            ui.label(RichText::new(tr("Export: a message as .eml or PDF, or the folder shown as .mbox, from More ▾ in the command bar.")).size(12.0).color(t::muted()));
-            if matches!(self.view, View::Folder(..)) && ui.add_enabled(!busy, egui::Button::new(trf!("Export {folder} as .mbox…", folder = self.view_name()))).clicked() {
+        });
+        ui.add_space(16.0);
+        card(ui, |ui| {
+            card_title(ui, tr("Export"));
+            muted(ui, tr("Export: a message as .eml or PDF, or the folder shown as .mbox, from More ▾ in the command bar."));
+            if matches!(self.view, View::Folder(..)) && ui.add_enabled_ui(!busy, |ui| controls::secondary(ui, &trf!("Export {folder} as .mbox…", folder = self.view_name()))).inner.clicked() {
                 export = true;
             }
-            ui.label(
-                RichText::new(tr("Mail kept on this PC is read, searched and moved between its own folders; moving it to an account's server isn't possible yet."))
-                    .size(11.5)
-                    .color(t::faint()),
-            );
+            note(ui, tr("Mail kept on this PC is read, searched and moved between its own folders; moving it to an account's server isn't possible yet."));
         });
+        if em_client {
+            self.porting.em_client = !self.porting.em_client;
+        }
         if let Some(source) = chosen {
             self.start_import(source);
         }

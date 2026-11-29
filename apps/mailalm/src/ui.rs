@@ -18,12 +18,12 @@ use egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Painter, Pos2, Rect, Response, RichText, ScrollArea,
     Sense, Shape, Stroke, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
-use mailalm_engine::{Command, Engine, Link, SenderCommand, SenderRuleKind};
+use mailalm_engine::{Command, Engine, Link};
 use mailalm_mime::{Outgoing, format_person};
-use mailalm_model::{Account, AccountId, Change, Focus, FolderRole, NewMail, Person, Provider, Summary, Workspace, account_color};
+use mailalm_model::{Account, AccountId, Change, Focus, FolderRole, NewMail, Person, Provider, Summary, Workspace};
 use mailalm_safety::files::TempFolder;
 
-use crate::accounts::{AccountForm, FormResult, Secret};
+use crate::accounts::{AccountForm, Secret};
 use crate::agenda::{Ctx, Pim, PimPage};
 use crate::attachments::{Review, ReviewAction};
 use crate::compose::{self, Compose};
@@ -40,6 +40,8 @@ use crate::window;
 
 mod actions;
 mod appearance;
+pub(crate) mod controls;
+mod junk;
 mod later;
 mod listing;
 mod mcp;
@@ -50,6 +52,7 @@ mod rules;
 mod search;
 mod selection;
 mod sending;
+mod settings_page;
 mod writing;
 
 /// Starting widths of the folder pane and the message list. The splitters between the three
@@ -164,8 +167,8 @@ pub struct MailApp {
     confirm_remove: Option<AccountId>,
     /// The messages to delete for good, waiting for the user's confirmation.
     confirm_delete: Option<Vec<MessageKey>>,
-    /// The account whose blocked and allowed senders are shown in Settings.
-    senders_open: Option<AccountId>,
+    /// The settings page: the section shown, the blocked senders' tab (`ui/settings_page.rs`).
+    settings_ui: settings_page::SettingsUi,
     composes: Vec<Compose>,
     next_compose: u64,
     /// The attachment being reviewed (its approval dialog is open).
@@ -246,7 +249,7 @@ impl MailApp {
             form: None,
             confirm_remove: None,
             confirm_delete: None,
-            senders_open: None,
+            settings_ui: settings_page::SettingsUi::default(),
             composes: Vec::new(),
             next_compose: 1,
             review: None,
@@ -787,9 +790,16 @@ impl eframe::App for MailApp {
         self.rebuild_list();
         self.keys(ui);
         self.title_bar(ui);
-        self.command_bar(ui);
+        // The settings page has its own column of sections, without the command bar and the
+        // folder pane (JunkRules and McpSettings mockups).
+        let settings = self.page == Page::Settings;
+        if !settings {
+            self.command_bar(ui);
+        }
         self.status_bar(ui);
-        self.folder_pane(ui);
+        if !settings {
+            self.folder_pane(ui);
+        }
         match self.page {
             Page::Mail if self.ws.accounts().is_empty() && !matches!(self.view, View::Folder(LOCAL, _)) => self.welcome(ui),
             Page::Mail if self.view == View::Snoozed => self.snoozed_page(ui),
@@ -870,6 +880,7 @@ impl MailApp {
             _ => u32::try_from(self.list.unread).unwrap_or(u32::MAX),
         };
         let title = match self.page {
+            Page::Settings => tr("Settings").to_owned(),
             _ if self.ws.accounts().is_empty() => tr("No account yet").to_owned(),
             Page::Pim(p) => p.title().to_owned(),
             _ => trf!("{view} · {count} unread", view = self.view_name(), count = unread),
@@ -1890,138 +1901,6 @@ impl MailApp {
         });
     }
 
-    fn settings_page(&mut self, ui: &mut Ui) {
-        let mut edit: Option<AccountId> = None;
-        let mut remove: Option<AccountId> = None;
-        let mut add = false;
-        let mut back = false;
-        let mut senders: Option<AccountId> = None;
-        let mut sender_command: Option<(AccountId, SenderCommand)> = None;
-        egui::CentralPanel::default().frame(Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(28, 20))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(tr("Back to Mail")).clicked() {
-                    back = true;
-                }
-                ui.label(RichText::new(tr("Settings")).size(20.0).strong());
-            });
-            ui.add_space(14.0);
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(RichText::new(tr("ACCOUNTS")).size(11.0).strong().color(t::faint()));
-                ui.add_space(6.0);
-                for a in self.ws.accounts() {
-                    let state = self.boxes.account(a.id);
-                    Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width().min(720.0));
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(4.0, 34.0), Sense::hover());
-                            ui.painter().rect_filled(r, 2.0, t::account(a.color));
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&a.name).strong());
-                                let servers = match (&a.imap, &a.smtp) {
-                                    (Some(i), Some(s)) => format!("{} · IMAP {}:{} · SMTP {}:{}", a.address, i.host, i.port, s.host, s.port),
-                                    _ if a.provider == Provider::Outlook => format!("{} · Outlook.com (Microsoft Graph)", a.address),
-                                    _ if a.provider == Provider::Gmail => format!("{} · Gmail (Gmail API)", a.address),
-                                    _ => a.address.clone(),
-                                };
-                                ui.label(RichText::new(servers).size(12.0).color(t::faint()));
-                                if let Some(s) = state {
-                                    ui.label(RichText::new(match s.link {
-                                        Link::Online => trf!("Connected · {count} folders", count = s.folders.len()),
-                                        Link::SignInRefused => s.link_detail.clone(),
-                                        Link::Offline => trf!("Offline: {detail}", detail = s.link_detail),
-                                        Link::Connecting | Link::Idle => tr("Connecting…").to_owned(),
-                                    }).size(12.0).color(link_color(s.link)));
-                                }
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button(tr("Remove…")).clicked() {
-                                    remove = Some(a.id);
-                                }
-                                if ui.button(tr("Edit…")).clicked() {
-                                    edit = Some(a.id);
-                                }
-                                if a.provider == Provider::Gmail {
-                                    let label = if self.senders_open == Some(a.id) { tr("Hide senders") } else { tr("Blocked senders…") };
-                                    if ui.button(label).clicked() {
-                                        senders = Some(a.id);
-                                    }
-                                }
-                            });
-                        });
-                        if self.senders_open == Some(a.id) {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(tr("Gmail filters made by MailALM (a sender's address, to Spam, to the Trash, or never to Spam). Other filters are left alone, in Gmail's settings.")).size(11.5).color(t::faint()));
-                            ui.add_space(4.0);
-                            match state.and_then(|s| s.sender_rules.as_ref()) {
-                                None => {
-                                    ui.label(RichText::new(tr("Reading Gmail's filters…")).size(12.0).color(t::muted()));
-                                }
-                                Some(rules) if rules.is_empty() => {
-                                    ui.label(RichText::new(tr("No sender is blocked or allowed. Use Junk, Block sender on a message.")).size(12.0).color(t::muted()));
-                                }
-                                Some(rules) => {
-                                    for r in rules {
-                                        ui.horizontal(|ui| {
-                                            let what = match r.kind {
-                                                SenderRuleKind::Spam => tr("blocked: to Spam"),
-                                                SenderRuleKind::Trash => tr("blocked: to the Trash"),
-                                                SenderRuleKind::NeverSpam => tr("allowed: never to Spam"),
-                                            };
-                                            ui.label(RichText::new(&r.address).size(12.5));
-                                            ui.label(RichText::new(what).size(12.0).color(t::muted()));
-                                            if ui.small_button(tr("Remove")).clicked() {
-                                                sender_command = Some((a.id, SenderCommand::Remove(r.id.clone())));
-                                            }
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                }
-                if ui.button(tr("Add an account…")).clicked() {
-                    add = true;
-                }
-                self.writing_settings(ui);
-                self.rules_settings(ui);
-                self.porting_settings(ui);
-                self.mcp_settings(ui);
-                self.appearance_settings(ui);
-                ui.add_space(20.0);
-                ui.label(RichText::new(tr("ABOUT")).size(11.0).strong().color(t::faint()));
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("MailALM {} · MIT OR Apache-2.0", env!("CARGO_PKG_VERSION"))).color(t::muted()));
-                ui.label(RichText::new(tr("Passwords and Microsoft and Google sign-ins are kept in the Windows Credential Manager. The mail cache is in your local application data folder.")).size(12.0).color(t::faint()));
-            });
-        });
-        if back {
-            self.page = Page::Mail;
-        }
-        if let Some(id) = senders {
-            if self.senders_open == Some(id) {
-                self.senders_open = None;
-            } else {
-                self.senders_open = Some(id);
-                self.engine.send(id, Command::Senders(SenderCommand::List));
-            }
-        }
-        if let Some((id, c)) = sender_command {
-            self.engine.send(id, Command::Senders(c));
-        }
-        if add {
-            self.form = Some(AccountForm::new());
-        }
-        if let Some(id) = edit
-            && let Some(a) = self.account(id)
-        {
-            self.form = Some(AccountForm::edit(a));
-        }
-        if remove.is_some() {
-            self.confirm_remove = remove;
-        }
-    }
-
     fn dialogs(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let close_review = match &mut self.review {
@@ -2031,22 +1910,8 @@ impl MailApp {
         if close_review {
             self.review = None;
         }
-        if let Some(form) = &mut self.form {
-            let id = AccountId(self.settings.next_id.max(1));
-            let color = account_color(self.settings.accounts.len());
-            match form.show(&ctx, id, color) {
-                FormResult::Open => {}
-                FormResult::Cancelled => self.form = None,
-                FormResult::Done(account, secret) => {
-                    self.form = None;
-                    let mut account = account;
-                    if self.account(account.id).is_none() {
-                        account.id = self.settings.take_id();
-                    }
-                    self.finish_form(account, secret);
-                }
-            }
-        }
+        // The account dialog: `ui/settings_page.rs`.
+        self.account_form_dialog(&ctx);
         if let Some(id) = self.confirm_remove {
             let name = self.account(id).map(|a| a.name.clone()).unwrap_or_default();
             let mut answer: Option<bool> = None;
