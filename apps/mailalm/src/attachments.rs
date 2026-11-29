@@ -372,7 +372,7 @@ fn action_cards(ui: &mut Ui, cards: &[Card]) -> Vec<egui::Response> {
     let mut out = Vec::new();
     for (i, (c, note)) in cards.iter().zip(notes).enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + i as f32 * (w + gap), rect.top()), vec2(w, h));
-        let mut response = ui.interact(r, ui.id().with(("mailalm-review-card", i)), if c.enabled { Sense::click() } else { Sense::hover() });
+        let mut response = ui.interact(r, ui.scope_id().with(("mailalm-review-card", i)), if c.enabled { Sense::click() } else { Sense::hover() });
         let fade = |col: Color32| if c.enabled { col } else { col.gamma_multiply(0.55) };
         let (bg, border, fg) = if c.primary && c.enabled { (t::sel(), t::accent(), t::accent_text()) } else { (t::raised(), t::line(), t::text()) };
         let bg = if c.enabled && response.hovered() && !c.primary { t::sel() } else { bg };

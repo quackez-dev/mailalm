@@ -1399,7 +1399,7 @@ impl MailApp {
                     for (n, (label, icon, page)) in pages.into_iter().enumerate() {
                         let active = self.page == page || (page == Page::Mail && self.page == Page::Settings);
                         let rect = Rect::from_center_size(pos2(row.left() + step * (n as f32 + 0.5), row.center().y), vec2(40.0, 36.0));
-                        let response = ui.interact(rect, ui.id().with(("mailalm-module", n)), Sense::click()).on_hover_text(label);
+                        let response = ui.interact(rect, ui.scope_id().with(("mailalm-module", n)), Sense::click()).on_hover_text(label);
                         if active {
                             ui.painter().rect_filled(rect, 8.0, t::sel());
                         } else if response.hovered() {

@@ -405,7 +405,7 @@ impl EventEditor {
 
         // The commands, at the foot: Send invitations (or Save), Save without sending (an IMAP
         // account sends the invitations itself: the providers always do), Cancel, Delete.
-        egui::Panel::bottom(Id::new(("mailalm-event-foot", self.id))).frame(Frame::new().fill(t::panel()).stroke(Stroke::new(1.0, t::line())).inner_margin(Margin::symmetric(24, 12))).show(ui, |ui| {
+        egui::Panel::bottom(Id::unique(("mailalm-event-foot", self.id))).frame(Frame::new().fill(t::panel()).stroke(Stroke::new(1.0, t::line())).inner_margin(Margin::symmetric(24, 12))).show(ui, |ui| {
             if is_meeting_guest {
                 ui.label(RichText::new(tr("You are a guest of this meeting: only its organizer can change it. Answer it from the calendar.")).color(t::warn()));
                 ui.add_space(6.0);
@@ -494,7 +494,7 @@ impl EventEditor {
         // The scheduling assistant beside the fields when the window is wide, under them else.
         let wide = ui.available_width() >= 900.0;
         if wide {
-            egui::Panel::right(Id::new(("mailalm-event-assistant", self.id)))
+            egui::Panel::right(Id::unique(("mailalm-event-assistant", self.id)))
                 .resizable(false)
                 .exact_size((ui.available_width() - 640.0).max(380.0))
                 .frame(Frame::new().fill(t::panel2()).inner_margin(Margin::symmetric(24, 20)))
