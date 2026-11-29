@@ -14,6 +14,7 @@
 mod accounts;
 mod agenda;
 mod antidote_ui;
+mod app_icon;
 mod attachments;
 mod autocomplete;
 mod calendar;
@@ -53,9 +54,13 @@ fn main() -> eframe::Result {
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 600.0])
             // MailALM draws its own title bar (the design's teal bar with the window buttons).
-            .with_decorations(false),
+            .with_decorations(false)
+            // The taskbar's icon (the same on every MailALM window).
+            .with_icon(app_icon::icon()),
         ..Default::default()
     };
+    // The rich-text editor's toolbar draws the app's icons.
+    mailalm_compose::set_toolbar_look(compose::toolbar_look());
     // The theme chosen in the settings is applied by the app as it starts.
     eframe::run_native("MailALM", options, Box::new(|cc| Ok(Box::new(ui::MailApp::new(&cc.egui_ctx)))))
 }

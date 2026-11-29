@@ -5,17 +5,30 @@
 //! and the checks before sending (the sender and its colour, recipients outside its domain, an
 //! attachment mentioned but missing, the size the provider takes, Anti-Oups! when it is on). A
 //! message sent waits for its undo delay, or for the time it is scheduled at (`send_queue`).
+//!
+//! The window follows the validated mockup (`Compose.dc.html`): the command bar (Send and its
+//! "Send later" menu, Attach, Template, Signature, Antidote's group), the header rows (From with
+//! the account's chip, To, Cc, Bcc, Subject), the formatting bar, the bands (a forgotten
+//! attachment, questions, errors), the text, and the templates and quick replies on the right
+//! when the window is wide enough.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use egui::text::{CCursor, CCursorRange};
+use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_edit::TextEditState;
-use egui::{Align, Button, Color32, Frame, Id, Layout, Margin, RichText, Stroke, TextEdit, ViewportBuilder, ViewportCommand, ViewportId};
+use egui::{
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Galley, Id, Layout, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
+};
 use mailalm_antidote::Tool;
 use mailalm_compose::{
-    Document, Editor, InlineImage, MAX_IMAGE_BYTES, Paragraph, RichEditor, Run, ToolbarRequest, ToolbarState, html_body, import_html, plain_text, toolbar,
+    Document, Editor, InlineImage, MAX_IMAGE_BYTES, Paragraph, RichEditor, Run, ToolbarIcon, ToolbarLook, ToolbarRequest, ToolbarState, html_body, import_html, plain_text,
+    toolbar_with,
 };
 use mailalm_engine::SizeLimit;
 use mailalm_mime::{Outgoing, OutgoingAttachment, format_person, mentions_attachment, parse_recipients};
@@ -24,6 +37,7 @@ use mailalm_model::{AccountId, Person};
 use crate::antidote_ui::{Bridge, Field};
 use crate::attachments::size_text;
 use crate::autocomplete;
+use crate::fonts;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::signatures::{self, Writing};
@@ -34,6 +48,12 @@ use crate::time;
 const MAX_FILE: u64 = 40 * 1024 * 1024;
 /// The most files attached to one message.
 const MAX_FILES: usize = 100;
+/// The window's width from which the templates and quick replies are shown on the right.
+const WIDE: f32 = 940.0;
+/// The width of that panel.
+const SIDE: f32 = 300.0;
+/// The widest the text column grows (the mockup's 760 points).
+const TEXT_WIDTH: f32 = 760.0;
 
 /// The message's text: rich (the editor and its toolbar) or plain.
 pub enum Body {
@@ -79,6 +99,8 @@ pub struct ComposeCtx<'a> {
     pub antidote: bool,
     /// Anti-Oups! checks each message before it goes.
     pub anti_oups: bool,
+    /// The undo delay of a message sent, in seconds (said in the "Send later" menu).
+    pub undo_delay: u32,
 }
 
 impl ComposeCtx<'_> {
@@ -127,6 +149,9 @@ pub struct Compose {
     cc: String,
     bcc: String,
     show_cc: bool,
+    show_bcc: bool,
+    /// A reply: the account it was started from (the one that received the message).
+    reply_account: Option<AccountId>,
     subject: String,
     body: Body,
     in_reply_to: Option<String>,
@@ -138,6 +163,12 @@ pub struct Compose {
     confirm_discard: bool,
     /// The text mentions an attachment and there is none: asked before sending.
     confirm_no_attachment: Option<When>,
+    /// The band about a forgotten attachment was answered "Ignore": not said or asked again.
+    attachment_ignored: bool,
+    /// Whether the text mentions an attachment, for the text that has this fingerprint.
+    mention: Option<(u64, bool)>,
+    /// The templates' previews, by their HTML.
+    previews: Vec<(String, String)>,
     /// Waiting for Anti-Oups!'s answer before sending.
     checking: Option<When>,
     /// Anti-Oups! could not check: the user may send anyway.
@@ -217,7 +248,9 @@ impl Compose {
             to: list(&o.to),
             cc: list(&o.cc),
             bcc: list(&o.bcc),
-            show_cc: !o.cc.is_empty() || !o.bcc.is_empty(),
+            show_cc: !o.cc.is_empty(),
+            show_bcc: !o.bcc.is_empty(),
+            reply_account: o.in_reply_to.as_ref().map(|_| account),
             subject: o.subject.clone(),
             body,
             in_reply_to: o.in_reply_to.clone(),
@@ -227,6 +260,9 @@ impl Compose {
             notice: None,
             confirm_discard: false,
             confirm_no_attachment: None,
+            attachment_ignored: false,
+            mention: None,
+            previews: Vec::new(),
             checking: None,
             unchecked: None,
             later: None,
@@ -396,7 +432,7 @@ impl Compose {
             self.error = Some(tr("That time has passed: choose one to come.").to_owned());
             return ComposeAction::None;
         }
-        if !attachment_ok && o.attachments.is_empty() && (mentions_attachment(&o.text) || mentions_attachment(&o.subject)) {
+        if !attachment_ok && !self.attachment_ignored && o.attachments.is_empty() && (mentions_attachment(&o.text) || mentions_attachment(&o.subject)) {
             self.confirm_no_attachment = Some(when);
             return ComposeAction::None;
         }
@@ -470,6 +506,14 @@ impl Compose {
         self.account = id;
         self.from = Person { name: String::new(), address: a.address.clone() };
         let html = cx.writing(id).map(|w| w.signature.as_str()).unwrap_or("");
+        self.set_signature_html(html);
+        self.touched = true;
+        self.error = None;
+    }
+
+    /// The signature in place of the one there (an edit Ctrl+Z undoes in rich text); an empty
+    /// `html` takes it out.
+    fn set_signature_html(&mut self, html: &str) {
         match &mut self.body {
             Body::Rich(r) => r.editor.set_signature(signatures::signature_document(html).as_ref()),
             Body::Plain(s) => {
@@ -478,8 +522,52 @@ impl Compose {
                 self.plain_signature = new;
             }
         }
-        self.touched = true;
-        self.error = None;
+    }
+
+    /// The message has its signature in.
+    fn has_signature(&self) -> bool {
+        match &self.body {
+            Body::Rich(r) => r.editor.document().paragraphs.iter().any(|p| p.signature),
+            Body::Plain(s) => self.plain_signature.as_deref().is_some_and(|sig| !sig.is_empty() && s.contains(sig)),
+        }
+    }
+
+    /// The text (or the subject) mentions an attachment and none is attached. Read again only when
+    /// the text changes.
+    fn forgot_attachment(&mut self) -> bool {
+        if !self.attachments.is_empty() {
+            return false;
+        }
+        let mut h = DefaultHasher::new();
+        self.subject.hash(&mut h);
+        match &self.body {
+            Body::Rich(r) => (0u8, r.editor.revision()).hash(&mut h),
+            Body::Plain(s) => (1u8, s).hash(&mut h),
+        }
+        let key = h.finish();
+        if let Some((k, mentioned)) = self.mention
+            && k == key
+        {
+            return mentioned;
+        }
+        let mentioned = mentions_attachment(&self.body.text()) || mentions_attachment(&self.subject);
+        self.mention = Some((key, mentioned));
+        mentioned
+    }
+
+    /// Files from the computer, chosen in the system's dialog.
+    fn pick_attachments(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new().set_title(tr("Attach files")).pick_files() {
+            self.attach(&paths);
+        }
+    }
+
+    /// A template's or a quick reply's text at the caret; a template's subject when there is none.
+    fn use_template(&mut self, ctx: &egui::Context, subject: String, doc: &Document) {
+        if self.subject.trim().is_empty() && !subject.trim().is_empty() {
+            self.subject = subject;
+        }
+        self.insert(ctx, doc);
     }
 
     /// Rich text to plain text (formatting and pictures go) or back.
@@ -512,8 +600,10 @@ impl Compose {
         let builder = ViewportBuilder::default()
             .with_title(format!("{title} · MailALM"))
             .with_app_id("mailalm")
-            .with_inner_size([860.0, 700.0])
-            .with_min_inner_size([520.0, 380.0])
+            // Its own icon in the taskbar, as the main window's.
+            .with_icon(crate::app_icon::icon())
+            .with_inner_size([1120.0, 780.0])
+            .with_min_inner_size([560.0, 420.0])
             .with_drag_and_drop(true);
         ctx.show_viewport_immediate(ViewportId::from_hash_of(("mailalm-compose", self.id)), builder, |ui, _class| {
             let ctx = ui.ctx().clone();
@@ -545,20 +635,23 @@ impl Compose {
             if !dropped.is_empty() {
                 self.attach(&dropped);
             }
-            egui::CentralPanel::default().frame(Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(18, 14))).show(ui, |ui| {
-                self.commands(ui, &ctx, cx, &mut action);
+            self.command_bar(ui, &ctx, cx, &mut action);
+            if ctx.content_rect().width() >= WIDE {
+                self.side_panel(ui, &ctx, cx);
+            }
+            egui::CentralPanel::default().frame(Frame::new().fill(t::panel())).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.header_rows(ui, cx);
+                self.format_row(ui, cx);
                 self.banners(ui, &ctx, cx, &mut action);
-                ui.add_space(10.0);
-                self.fields(ui, cx);
                 self.attachment_list(ui, cx);
-                ui.add_space(8.0);
                 self.body_area(ui);
             });
             if hovering {
                 let screen = ctx.content_rect();
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique(("mailalm-compose-drop", self.id))));
                 painter.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
-                painter.text(screen.center(), egui::Align2::CENTER_CENTER, tr("Drop to attach"), egui::FontId::proportional(22.0), t::text());
+                painter.text(screen.center(), Align2::CENTER_CENTER, tr("Drop to attach"), fonts::semibold(22.0), t::text());
             }
             action
         })
@@ -610,68 +703,133 @@ impl Compose {
         }
     }
 
-    /// The command row: Send, Send later, Save draft, Attach, Templates, Antidote, Discard, and
-    /// rich or plain text.
-    fn commands(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>, action: &mut ComposeAction) {
-        ui.horizontal_wrapped(|ui| {
-            let busy = self.checking.is_some();
-            if ui.add_enabled(!busy, Button::new(RichText::new(tr("Send")).strong().color(t::on_accent())).fill(t::accent())).clicked() {
-                *action = self.request_send(ctx, cx, When::Now, false, false);
-            }
-            if ui.add_enabled(!busy, Button::new(tr("Send later…"))).on_hover_text(tr("Choose the date and time it goes")).clicked() {
-                self.later = if self.later.is_some() { None } else { Some(Later::default()) };
-            }
-            if ui.button(tr("Save draft")).on_hover_text(tr("Keep it in the account's Drafts folder on the server")).clicked() {
-                match self.outgoing(true) {
-                    Ok(o) => {
-                        self.notice = Some(tr("Saving the draft…").to_owned());
-                        *action = ComposeAction::SaveDraft(Box::new(o));
+    /// The command bar: Send and its "Send later" menu; Attach, Template, Signature; Antidote's
+    /// group when it is installed; Save draft and Discard at the right end.
+    fn command_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>, action: &mut ComposeAction) {
+        let frame = Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(12, 8));
+        egui::Panel::top(("mailalm-compose-commands", self.id)).frame(frame).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                self.send_button(ui, ctx, cx, action);
+                bar_divider(ui);
+                if draw_button(ui, Some(Icon::Clip), tr("Attach"), false, &ButtonLook::tool()).on_hover_text(tr("Attach files")).clicked() {
+                    self.pick_attachments();
+                }
+                self.templates_menu(ui, ctx, cx);
+                self.signature_menu(ui, cx);
+                if cx.antidote && !self.antidote.missing {
+                    bar_divider(ui);
+                    self.antidote_group(ui, ctx);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if draw_button(ui, Some(Icon::Trash), "", false, &ButtonLook::tool()).on_hover_text(tr("Discard")).clicked() {
+                        if self.has_content() {
+                            self.confirm_discard = true;
+                        } else {
+                            *action = ComposeAction::Discard;
+                        }
                     }
-                    Err(e) => self.error = Some(trf!("The draft could not be kept: {error}", error = e)),
-                }
-            }
-            if ui.button(tr("Attach…")).clicked()
-                && let Some(paths) = rfd::FileDialog::new().set_title(tr("Attach files")).pick_files()
-            {
-                self.attach(&paths);
-            }
-            self.templates_menu(ui, ctx, cx);
-            if cx.antidote && !self.antidote.missing {
-                ui.separator();
-                for (label, tool, tip) in [
-                    (tr("Corrector"), Tool::Corrector, tr("Antidote's corrector on the subject and the text")),
-                    (tr("Dictionaries"), Tool::Dictionaries, tr("Antidote's dictionaries on the word selected")),
-                    (tr("Guides"), Tool::Guides, tr("Antidote's guides on the text selected")),
-                ] {
-                    if ui.button(label).on_hover_text(tip).clicked() {
-                        self.antidote.launch(ctx, tool);
+                    let save = draw_button(ui, None, tr("Save draft"), false, &ButtonLook::tool());
+                    if save.on_hover_text(tr("Keep it in the account's Drafts folder on the server")).clicked() {
+                        match self.outgoing(true) {
+                            Ok(o) => {
+                                self.notice = Some(tr("Saving the draft…").to_owned());
+                                *action = ComposeAction::SaveDraft(Box::new(o));
+                            }
+                            Err(e) => self.error = Some(trf!("The draft could not be kept: {error}", error = e)),
+                        }
                     }
-                }
-            }
-            ui.separator();
-            if ui.button(tr("Discard")).clicked() {
-                if self.has_content() {
-                    self.confirm_discard = true;
-                } else {
-                    *action = ComposeAction::Discard;
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let rich = matches!(self.body, Body::Rich(_));
-                let (label, tip) =
-                    if rich { (tr("Plain text"), tr("Write in plain text: the formatting and the pictures are lost")) } else { (tr("Rich text"), tr("Write with formatting")) };
-                if ui.small_button(label).on_hover_text(tip).clicked() {
-                    self.switch_mode(cx);
-                }
+                });
             });
         });
     }
 
-    /// Templates and quick replies of the sending account.
-    fn templates_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>) {
+    /// Send, and its menu: the usual times to send later, a date and time to pick, and the undo
+    /// delay. Off while Anti-Oups! checks the message.
+    fn send_button(&mut self, ui: &mut Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>, action: &mut ComposeAction) {
+        let busy = self.checking.is_some();
+        let mut now = false;
+        let mut at: Option<i64> = None;
+        let mut pick = false;
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let send_look = ButtonLook {
+                    font: fonts::semibold(13.0),
+                    text: t::on_accent(),
+                    fill: t::accent(),
+                    hover: t::accent_text(),
+                    radius: CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 },
+                    pad: vec2(14.0, 8.0),
+                    line: 2.0,
+                    ..ButtonLook::tool()
+                };
+                now = draw_button(ui, Some(Icon::Send), tr("Send"), false, &send_look).clicked();
+                let more_look = ButtonLook { radius: CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 }, pad: vec2(8.0, 9.0), icon: 14.0, line: 2.2, ..send_look };
+                let more = draw_button(ui, Some(Icon::ChevronDown), "", false, &more_look);
+                // The line between the two halves.
+                ui.painter().vline(more.rect.left(), more.rect.y_range(), Stroke::new(1.0, Color32::from_black_alpha(64)));
+                let more = more.on_hover_text(tr("Send later…"));
+                let menu = Frame::new().fill(t::raised()).stroke(Stroke::new(1.0, t::line())).corner_radius(10).inner_margin(Margin::same(6)).shadow(ui.visuals().popup_shadow);
+                let _ = egui::Popup::menu(&more).frame(menu).width(MENU_WIDTH).show(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_min_width(MENU_WIDTH - 12.0);
+                    menu_heading(ui, tr("SEND LATER"));
+                    let clock = time::now();
+                    let today = time::local_day(clock);
+                    let monday = today + (7 - time::weekday_index(today)).max(1);
+                    let local = |day: i64, hour: i64| time::utc_of_local(day * 86_400 + hour * 3600);
+                    for (label, when) in [
+                        (tr("In one hour"), clock + 3600),
+                        (tr("Tomorrow morning"), local(today + 1, 8)),
+                        (tr("Tomorrow afternoon"), local(today + 1, 13)),
+                        (tr("Next week"), local(monday, 8)),
+                    ] {
+                        let shown = format!("{} {}", time::day_short(time::local_day(when)), time::clock(when));
+                        if menu_item(ui, label, &shown).clicked() {
+                            at = Some(when);
+                            ui.close();
+                        }
+                    }
+                    if menu_item(ui, tr("Pick a date and time…"), "").clicked() {
+                        pick = true;
+                        ui.close();
+                    }
+                    Frame::new().fill(t::panel2()).corner_radius(6).inner_margin(Margin::same(8)).outer_margin(Margin { left: 4, right: 4, top: 6, bottom: 2 }).show(ui, |ui| {
+                        ui.set_max_width(MENU_WIDTH - 36.0);
+                        ui.label(
+                            RichText::new(tr("MailALM sends it at that time if it is running; if it is closed then, it sends it as soon as it starts again, and says so."))
+                                .font(fonts::regular(12.0))
+                                .color(t::faint()),
+                        );
+                    });
+                    let (line, _) = ui.allocate_exact_size(vec2(MENU_WIDTH - 12.0, 13.0), Sense::hover());
+                    ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, t::line()));
+                    Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                        let text = trf!("Undo window: {seconds} s · change it in Settings", seconds = cx.undo_delay);
+                        ui.label(RichText::new(text).font(fonts::regular(12.0)).color(t::muted()));
+                    });
+                });
+            });
+        });
+        if now {
+            *action = self.request_send(ctx, cx, When::Now, false, false);
+        }
+        if let Some(at) = at {
+            *action = self.request_send(ctx, cx, When::At(at), false, false);
+        }
+        if pick {
+            self.later = Some(Later::default());
+        }
+    }
+
+    /// Template: the templates and quick replies of the sending account, in a menu (also on the
+    /// right of a wide window).
+    fn templates_menu(&mut self, ui: &mut Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>) {
         let writing = cx.writing(self.account);
         let mut chosen: Option<(String, Document)> = None;
-        let _ = ui.menu_button((tr("Templates"), icons::atom(Icon::ChevronDown)), |ui| {
+        let button = draw_button(ui, Some(Icon::Template), tr("Template"), false, &ButtonLook::tool()).on_hover_text(tr("Templates and quick replies"));
+        let _ = egui::Popup::menu(&button).show(|ui| {
             let templates = writing.map(|w| w.templates.as_slice()).unwrap_or_default();
             let replies = writing.map(|w| w.quick_replies.as_slice()).unwrap_or_default();
             if templates.is_empty() && replies.is_empty() {
@@ -679,7 +837,7 @@ impl Compose {
                 return;
             }
             if !templates.is_empty() {
-                ui.label(RichText::new(tr("TEMPLATES")).size(11.0).strong().color(t::faint()));
+                ui.label(RichText::new(tr("TEMPLATES")).font(fonts::semibold(11.0)).color(t::faint()));
                 for tpl in templates {
                     if ui.button(&tpl.name).clicked() {
                         chosen = Some((tpl.subject.clone(), import_html(&tpl.html, &[])));
@@ -688,7 +846,7 @@ impl Compose {
                 }
             }
             if !replies.is_empty() {
-                ui.label(RichText::new(tr("QUICK REPLIES")).size(11.0).strong().color(t::faint()));
+                ui.label(RichText::new(tr("QUICK REPLIES")).font(fonts::semibold(11.0)).color(t::faint()));
                 for q in replies {
                     if ui.button(&q.name).on_hover_text(&q.text).clicked() {
                         chosen = Some((String::new(), Document::from_text(&q.text)));
@@ -698,46 +856,286 @@ impl Compose {
             }
         });
         if let Some((subject, doc)) = chosen {
-            if self.subject.trim().is_empty() && !subject.trim().is_empty() {
-                self.subject = subject;
-            }
-            self.insert(ctx, &doc);
+            self.use_template(ctx, subject, &doc);
         }
     }
 
-    /// Questions, errors and what to know, above the fields.
-    fn banners(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>, action: &mut ComposeAction) {
-        let warn = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-            ui.add_space(6.0);
-            Frame::new().fill(t::warn_bg()).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| add(ui));
-            });
-        };
-        if self.confirm_discard {
-            let draft = self.draft.is_some();
-            warn(ui, &mut |ui| {
-                let text = if draft {
-                    tr("Discard this message? What you wrote is lost, and its draft is deleted from Drafts.")
-                } else {
-                    tr("Discard this message? What you wrote is lost.")
-                };
-                ui.label(RichText::new(text).color(t::warn()));
-                if ui.button(tr("Discard")).clicked() {
-                    *action = ComposeAction::Discard;
+    /// Signature: put the account's signature in, back as written, or out.
+    fn signature_menu(&mut self, ui: &mut Ui, cx: &ComposeCtx<'_>) {
+        let html = cx.writing(self.account).map(|w| w.signature.as_str()).unwrap_or("");
+        let has = self.has_signature();
+        let mut put: Option<bool> = None;
+        let button = draw_button(ui, Some(Icon::Signature), tr("Signature"), false, &ButtonLook::tool());
+        let _ = egui::Popup::menu(&button).show(|ui| {
+            if signatures::signature_document(html).is_none() {
+                ui.label(RichText::new(tr("No signature for this account yet: write it in Settings, Writing.")).color(t::faint()));
+                return;
+            }
+            let label = if has { tr("Put the signature back") } else { tr("Put the signature in") };
+            if ui.button(label).clicked() {
+                put = Some(true);
+                ui.close();
+            }
+            if has && ui.button(tr("Take the signature out")).clicked() {
+                put = Some(false);
+                ui.close();
+            }
+        });
+        if let Some(on) = put {
+            let html = if on { html.to_owned() } else { String::new() };
+            self.set_signature_html(&html);
+            self.touched = true;
+        }
+    }
+
+    /// Antidote's group: the corrector, the dictionaries and the guides.
+    fn antidote_group(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let frame = Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin { left: 10, right: 4, top: 2, bottom: 2 });
+        frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, t::ok());
+                ui.add_space(4.0);
+                ui.label(RichText::new(tr("Antidote")).font(fonts::semibold(11.0)).color(t::muted()));
+                ui.add_space(4.0);
+                let look = ButtonLook { pad: vec2(8.0, 6.0), ..ButtonLook::tool() };
+                for (label, icon, tool, tip) in [
+                    (tr("Corrector"), Icon::Spelling, Tool::Corrector, tr("Antidote's corrector on the subject and the text")),
+                    (tr("Dictionaries"), Icon::Book, Tool::Dictionaries, tr("Antidote's dictionaries on the word selected")),
+                    (tr("Guides"), Icon::Guide, Tool::Guides, tr("Antidote's guides on the text selected")),
+                ] {
+                    if draw_button(ui, Some(icon), label, false, &look).on_hover_text(tip).clicked() {
+                        self.antidote.launch(ctx, tool);
+                    }
                 }
-                if ui.button(tr("Keep writing")).clicked() {
-                    self.confirm_discard = false;
+            });
+        });
+    }
+
+    /// The templates and quick replies of the sending account, as cards on the right, and what
+    /// Antidote does with the text.
+    fn side_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>) {
+        let writing = cx.writing(self.account);
+        let account = cx.account(self.account);
+        let antidote = cx.antidote && !self.antidote.missing;
+        let previews = &mut self.previews;
+        let mut chosen: Option<(String, Document)> = None;
+        let frame = Frame::new().fill(t::panel2()).inner_margin(Margin::same(14));
+        egui::Panel::right(("mailalm-compose-templates", self.id)).resizable(false).exact_size(SIDE).frame(frame).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(RichText::new(tr("Templates and quick replies")).font(fonts::bold(14.0)).color(t::text()));
+                if let Some(a) = account {
+                    ui.label(RichText::new(trf!("Showing templates for {account}", account = a.name)).font(fonts::regular(12.0)).color(t::faint()));
+                }
+                let templates = writing.map(|w| w.templates.as_slice()).unwrap_or_default();
+                let replies = writing.map(|w| w.quick_replies.as_slice()).unwrap_or_default();
+                if templates.is_empty() && replies.is_empty() {
+                    ui.label(RichText::new(tr("No template or quick reply for this account yet: add them in Settings, Writing.")).font(fonts::regular(12.0)).color(t::faint()));
+                }
+                let dot = account.map_or(t::accent(), |a| a.color);
+                for tpl in templates {
+                    let preview = preview_of(previews, &tpl.html);
+                    if card(ui, &tpl.name, &preview, dot).clicked() {
+                        chosen = Some((tpl.subject.clone(), import_html(&tpl.html, &[])));
+                    }
+                }
+                for q in replies {
+                    if card(ui, &q.name, &preview_text(&q.text), t::accent()).on_hover_text(&q.text).clicked() {
+                        chosen = Some((String::new(), Document::from_text(&q.text)));
+                    }
+                }
+                if antidote {
+                    ui.add_space(6.0);
+                    let note = Frame::new().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(tr("Antidote runs on this PC through its local connection. Your text never leaves the computer."))
+                                .font(fonts::regular(12.0))
+                                .color(t::muted()),
+                        );
+                    });
+                    let r = note.response.rect;
+                    let outline = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                    ui.painter().extend(egui::Shape::dashed_line(&outline, Stroke::new(1.0, t::line()), 4.0, 3.0));
+                }
+            });
+        });
+        if let Some((subject, doc)) = chosen {
+            self.use_template(ctx, subject, &doc);
+        }
+    }
+
+    /// From (the account's chip, with the other accounts in its menu), To, Cc, Bcc and Subject;
+    /// recipients outside the sender's domain are said.
+    fn header_rows(&mut self, ui: &mut Ui, cx: &ComposeCtx<'_>) {
+        let mut switch: Option<AccountId> = None;
+        header_row(ui, |ui| {
+            field_label(ui, tr("From"));
+            let chip = account_chip(ui, cx.account(self.account), &self.from);
+            let _ = egui::Popup::menu(&chip).show(|ui| {
+                for a in cx.accounts {
+                    let label = RichText::new(format!("{} · {}", a.name, a.address)).color(a.color);
+                    if ui.add(Button::selectable(a.id == self.account, label)).clicked() && a.id != self.account {
+                        switch = Some(a.id);
+                    }
+                }
+            });
+            if self.reply_account == Some(self.account) {
+                ui.label(RichText::new(tr("Replying from the account that received the message")).font(fonts::regular(12.0)).color(t::faint()));
+            }
+        });
+        if let Some(id) = switch {
+            self.switch_account(cx, id);
+        }
+        header_row(ui, |ui| {
+            field_label(ui, tr("To"));
+            let link = ButtonLook { text: t::accent_text(), pad: vec2(4.0, 4.0), ..ButtonLook::tool() };
+            // Room for the Cc and Bcc buttons still to show.
+            let buttons = (if self.show_cc { 0.0 } else { 40.0 }) + (if self.show_bcc { 0.0 } else { 50.0 });
+            let width = (ui.available_width() - buttons).max(120.0);
+            let to = autocomplete::bare_field(ui, Id::unique(("mailalm-compose-to", self.id)), &mut self.to, width, tr("name@example.com, …"), cx.suggest);
+            if to.changed() {
+                self.touched = true;
+            }
+            if !self.focus_set && self.to.is_empty() {
+                to.request_focus();
+                self.focus_set = true;
+            }
+            if !self.show_cc && draw_button(ui, None, tr("Cc"), false, &link).clicked() {
+                self.show_cc = true;
+            }
+            if !self.show_bcc && draw_button(ui, None, tr("Bcc"), false, &link).clicked() {
+                self.show_bcc = true;
+            }
+        });
+        if self.show_cc {
+            header_row(ui, |ui| {
+                field_label(ui, tr("Cc"));
+                let width = ui.available_width();
+                if autocomplete::bare_field(ui, Id::unique(("mailalm-compose-cc", self.id)), &mut self.cc, width, "", cx.suggest).changed() {
+                    self.touched = true;
                 }
             });
         }
+        if self.show_bcc {
+            header_row(ui, |ui| {
+                field_label(ui, tr("Bcc"));
+                let width = ui.available_width();
+                if autocomplete::bare_field(ui, Id::unique(("mailalm-compose-bcc", self.id)), &mut self.bcc, width, "", cx.suggest).changed() {
+                    self.touched = true;
+                }
+            });
+        }
+        let external = self.external();
+        if !external.is_empty() {
+            let domain = self.from.address.rsplit_once('@').map_or("", |(_, d)| d).to_owned();
+            let shown: Vec<&str> = external.iter().take(4).map(String::as_str).collect();
+            let more = external.len().saturating_sub(shown.len());
+            let addresses = shown.join(", ");
+            let text = if more > 0 {
+                trf!("Outside {domain}: {addresses} and {count} more", domain = domain, addresses = addresses, count = more)
+            } else {
+                trf!("Outside {domain}: {addresses}", domain = domain, addresses = addresses)
+            };
+            header_row(ui, |ui| {
+                field_label(ui, "");
+                ui.label(RichText::new(text).font(fonts::regular(12.0)).color(t::warn()))
+                    .on_hover_text(tr("These recipients are not at the sender's own domain: check that they should get this message."));
+            });
+        }
+        header_row(ui, |ui| {
+            field_label(ui, tr("Subject"));
+            let subject_id = self.subject_id();
+            let subject = ui.add(
+                TextEdit::singleline(&mut self.subject)
+                    .id(subject_id)
+                    .frame(Frame::new().inner_margin(Margin::symmetric(0, 4)))
+                    .font(fonts::semibold(13.0))
+                    .desired_width(f32::INFINITY),
+            );
+            if subject.changed() {
+                self.touched = true;
+            }
+            if subject.has_focus() {
+                self.focus = Field::Subject;
+            }
+        });
+    }
+
+    /// The formatting bar (rich text), with what is sent and the switch to plain text at its end;
+    /// in plain text, only the switch back.
+    fn format_row(&mut self, ui: &mut Ui, cx: &ComposeCtx<'_>) {
+        let mut picture = false;
+        let mut switch = false;
+        let frame = Frame::new().fill(t::panel2()).inner_margin(Margin::symmetric(16, 6));
+        let shown = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match &mut self.body {
+                Body::Rich(r) => {
+                    let Rich { editor, toolbar: state } = &mut **r;
+                    if toolbar_with(ui, editor, state, |ui| mode_switch(ui, true, &mut switch)) == Some(ToolbarRequest::InsertImage) {
+                        picture = true;
+                    }
+                }
+                Body::Plain(_) => {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(30.0);
+                        ui.label(RichText::new(tr("Plain text: no formatting or pictures")).font(fonts::regular(12.0)).color(t::faint()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| mode_switch(ui, false, &mut switch));
+                    });
+                }
+            }
+        });
+        let r = shown.response.rect;
+        ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, t::line()));
+        if switch {
+            self.switch_mode(cx);
+        }
+        if picture {
+            self.insert_picture();
+        }
+    }
+
+    /// The bands above the text: a forgotten attachment, the questions (discard, send without an
+    /// attachment or without Anti-Oups!), the "Send later" form, an error, what to know.
+    fn banners(&mut self, ui: &mut Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>, action: &mut ComposeAction) {
+        let warn = t::warn();
+        if self.confirm_discard {
+            let text = if self.draft.is_some() {
+                tr("Discard this message? What you wrote is lost, and its draft is deleted from Drafts.")
+            } else {
+                tr("Discard this message? What you wrote is lost.")
+            };
+            let mut answer: Option<bool> = None;
+            band(ui, t::warn_bg(), Some((Icon::Alert, warn)), |ui| {
+                band_text(ui, text, warn);
+                if draw_button(ui, None, tr("Discard"), false, &ButtonLook::outlined(warn)).clicked() {
+                    answer = Some(true);
+                }
+                if draw_button(ui, None, tr("Keep writing"), false, &ButtonLook::text(warn)).clicked() {
+                    answer = Some(false);
+                }
+            });
+            match answer {
+                Some(true) => *action = ComposeAction::Discard,
+                Some(false) => self.confirm_discard = false,
+                None => {}
+            }
+        }
         if let Some(when) = self.confirm_no_attachment {
             let mut answer: Option<u8> = None;
-            warn(ui, &mut |ui| {
-                ui.label(RichText::new(tr("Your message mentions an attachment, but nothing is attached.")).color(t::warn()));
-                for (n, label) in [tr("Send anyway"), tr("Attach a file…"), tr("Cancel")].into_iter().enumerate() {
-                    if ui.button(label).clicked() {
-                        answer = Some(n as u8);
-                    }
+            band(ui, t::warn_bg(), Some((Icon::Clip, warn)), |ui| {
+                band_text(ui, tr("Your message mentions an attachment, but nothing is attached."), warn);
+                if draw_button(ui, None, tr("Attach a file…"), false, &ButtonLook::outlined(warn)).clicked() {
+                    answer = Some(1);
+                }
+                if draw_button(ui, None, tr("Send anyway"), false, &ButtonLook::text(warn)).clicked() {
+                    answer = Some(0);
+                }
+                if draw_button(ui, None, tr("Cancel"), false, &ButtonLook::text(warn)).clicked() {
+                    answer = Some(2);
                 }
             });
             match answer {
@@ -747,22 +1145,37 @@ impl Compose {
                 }
                 Some(1) => {
                     self.confirm_no_attachment = None;
-                    if let Some(paths) = rfd::FileDialog::new().set_title(tr("Attach files")).pick_files() {
-                        self.attach(&paths);
-                    }
+                    self.pick_attachments();
                 }
                 Some(_) => self.confirm_no_attachment = None,
+                None => {}
+            }
+        } else if !self.attachment_ignored && self.forgot_attachment() {
+            // Said while writing, as soon as the text mentions an attachment.
+            let mut answer: Option<bool> = None;
+            band(ui, t::warn_bg(), Some((Icon::Clip, warn)), |ui| {
+                band_text(ui, tr("You mentioned an attachment, but nothing is attached."), warn);
+                if draw_button(ui, None, tr("Attach a file…"), false, &ButtonLook::outlined(warn)).clicked() {
+                    answer = Some(true);
+                }
+                if draw_button(ui, None, tr("Ignore"), false, &ButtonLook::text(warn)).on_hover_text(tr("Send it without asking about an attachment")).clicked() {
+                    answer = Some(false);
+                }
+            });
+            match answer {
+                Some(true) => self.pick_attachments(),
+                Some(false) => self.attachment_ignored = true,
                 None => {}
             }
         }
         if let Some(when) = self.unchecked {
             let mut answer: Option<bool> = None;
-            warn(ui, &mut |ui| {
-                ui.label(RichText::new(tr("Antidote's Anti-Oups! could not check this message.")).color(t::warn()));
-                if ui.button(tr("Send without the check")).clicked() {
+            band(ui, t::warn_bg(), Some((Icon::Alert, warn)), |ui| {
+                band_text(ui, tr("Antidote's Anti-Oups! could not check this message."), warn);
+                if draw_button(ui, None, tr("Send without the check"), false, &ButtonLook::outlined(warn)).clicked() {
                     answer = Some(true);
                 }
-                if ui.button(tr("Cancel")).clicked() {
+                if draw_button(ui, None, tr("Cancel"), false, &ButtonLook::text(warn)).clicked() {
                     answer = Some(false);
                 }
             });
@@ -776,32 +1189,41 @@ impl Compose {
         if self.later.is_some() {
             self.later_form(ui, ctx, cx, action);
         }
-        if let Some(e) = &self.error {
-            ui.add_space(6.0);
-            ui.label(RichText::new(e).color(t::danger()));
+        if let Some(e) = self.error.clone() {
+            band(ui, t::danger_bg(), Some((Icon::Alert, t::danger())), |ui| band_text(ui, &e, t::danger()));
         }
         if let Some(n) = &self.notice {
-            ui.add_space(4.0);
-            ui.label(RichText::new(n).size(12.5).color(t::accent_text()));
+            Frame::new().inner_margin(Margin { left: 20, right: 20, top: 10, bottom: 0 }).show(ui, |ui| {
+                ui.label(RichText::new(n).font(fonts::regular(12.5)).color(t::accent_text()));
+            });
         }
     }
 
-    /// The "Send later" form: a day and a time, or a usual choice.
-    fn later_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>, action: &mut ComposeAction) {
-        let now = time::now();
-        let today = time::local_day(now);
+    /// The "Send later" form: a day and a time (the usual times are in Send's menu).
+    fn later_form(&mut self, ui: &mut Ui, ctx: &egui::Context, cx: &ComposeCtx<'_>, action: &mut ComposeAction) {
+        let today = time::local_day(time::now());
         let mut at: Option<i64> = None;
         let mut close = false;
         let mut problem: Option<String> = None;
         if let Some(later) = &mut self.later {
-            ui.add_space(6.0);
-            Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+            let frame = Frame::new()
+                .fill(t::panel2())
+                .stroke(Stroke::new(1.0, t::line()))
+                .corner_radius(8)
+                .inner_margin(Margin::symmetric(12, 10))
+                .outer_margin(Margin { left: 20, right: 20, top: 14, bottom: 0 });
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(tr("Send on"));
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Clock, t::muted());
+                    ui.label(RichText::new(tr("Send on")).font(fonts::regular(13.0)));
                     ui.add(TextEdit::singleline(&mut later.date).hint_text(time::date(today + 1)).desired_width(96.0));
-                    ui.label(tr("at"));
+                    ui.label(RichText::new(tr("at")).font(fonts::regular(13.0)));
                     ui.add(TextEdit::singleline(&mut later.time).hint_text("08:00").desired_width(52.0));
-                    if ui.button(tr("Schedule")).clicked() {
+                    if draw_button(ui, None, tr("Schedule"), false, &ButtonLook::outlined(t::accent_text())).clicked() {
                         let day = mailalm_model::pim::parse_date(later.date.trim());
                         let clock = time::parse_clock(&later.time);
                         match (day, clock) {
@@ -810,25 +1232,13 @@ impl Compose {
                             (_, None) => problem = Some(tr("Write the time as 14:30.").to_owned()),
                         }
                     }
-                    if ui.button(tr("Cancel")).clicked() {
+                    if draw_button(ui, None, tr("Cancel"), false, &ButtonLook::text(t::muted())).clicked() {
                         close = true;
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let monday = today + (7 - time::weekday_index(today)).max(1);
-                    for (label, when) in [
-                        (tr("In one hour"), now + 3600),
-                        (tr("Tomorrow 08:00"), time::utc_of_local((today + 1) * 86_400 + 8 * 3600)),
-                        (tr("Monday 08:00"), time::utc_of_local(monday * 86_400 + 8 * 3600)),
-                    ] {
-                        if ui.small_button(label).clicked() {
-                            at = Some(when);
-                        }
                     }
                 });
                 ui.label(
                     RichText::new(tr("MailALM sends it at that time if it is running; if it is closed then, it sends it as soon as it starts again, and says so."))
-                        .size(11.5)
+                        .font(fonts::regular(11.5))
                         .color(t::faint()),
                 );
             });
@@ -844,106 +1254,44 @@ impl Compose {
         }
     }
 
-    /// From, To, Cc, Bcc and Subject; recipients outside the sender's domain are said.
-    fn fields(&mut self, ui: &mut egui::Ui, cx: &ComposeCtx<'_>) {
-        let mut switch: Option<AccountId> = None;
-        egui::Grid::new(("mailalm-compose-fields", self.id)).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            ui.label(RichText::new(tr("From")).color(t::muted()));
-            ui.horizontal(|ui| {
-                let current = cx.account(self.account);
-                let color = current.map_or(t::faint(), |a| a.color);
-                let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 5.0, color);
-                let shown = current.map_or_else(|| format_person(&self.from), |a| format!("{} · {}", a.name, a.address));
-                egui::ComboBox::from_id_salt(("mailalm-compose-from", self.id)).selected_text(RichText::new(shown).strong().color(color)).show_ui(ui, |ui| {
-                    for a in cx.accounts {
-                        if ui.selectable_label(a.id == self.account, RichText::new(format!("{} · {}", a.name, a.address)).color(a.color)).clicked() && a.id != self.account {
-                            switch = Some(a.id);
-                        }
-                    }
-                });
-            });
-            ui.end_row();
-            ui.label(RichText::new(tr("To")).color(t::muted()));
-            ui.horizontal(|ui| {
-                let width = ui.available_width() - 70.0;
-                let to = autocomplete::field(ui, Id::unique(("mailalm-compose-to", self.id)), &mut self.to, width, tr("name@example.com, …"), cx.suggest);
-                if to.changed() {
-                    self.touched = true;
-                }
-                if !self.focus_set && self.to.is_empty() {
-                    to.request_focus();
-                    self.focus_set = true;
-                }
-                if !self.show_cc && ui.small_button(tr("Cc / Bcc")).clicked() {
-                    self.show_cc = true;
-                }
-            });
-            ui.end_row();
-            if self.show_cc {
-                ui.label(RichText::new(tr("Cc")).color(t::muted()));
-                let width = ui.available_width();
-                if autocomplete::field(ui, Id::unique(("mailalm-compose-cc", self.id)), &mut self.cc, width, "", cx.suggest).changed() {
-                    self.touched = true;
-                }
-                ui.end_row();
-                ui.label(RichText::new(tr("Bcc")).color(t::muted()));
-                let width = ui.available_width();
-                if autocomplete::field(ui, Id::unique(("mailalm-compose-bcc", self.id)), &mut self.bcc, width, "", cx.suggest).changed() {
-                    self.touched = true;
-                }
-                ui.end_row();
-            }
-            ui.label(RichText::new(tr("Subject")).color(t::muted()));
-            let subject_id = self.subject_id();
-            let subject = ui.add(TextEdit::singleline(&mut self.subject).id(subject_id).desired_width(f32::INFINITY));
-            if subject.changed() {
-                self.touched = true;
-            }
-            if subject.has_focus() {
-                self.focus = Field::Subject;
-            }
-            ui.end_row();
-        });
-        if let Some(id) = switch {
-            self.switch_account(cx, id);
-        }
-        let external = self.external();
-        if !external.is_empty() {
-            let domain = self.from.address.rsplit_once('@').map_or("", |(_, d)| d).to_owned();
-            let shown: Vec<&str> = external.iter().take(4).map(String::as_str).collect();
-            let more = external.len().saturating_sub(shown.len());
-            let addresses = shown.join(", ");
-            let text = if more > 0 {
-                trf!("Outside {domain}: {addresses} and {count} more", domain = domain, addresses = addresses, count = more)
-            } else {
-                trf!("Outside {domain}: {addresses}", domain = domain, addresses = addresses)
-            };
-            ui.add_space(4.0);
-            ui.label(RichText::new(text).size(12.0).color(t::warn()))
-                .on_hover_text(tr("These recipients are not at the sender's own domain: check that they should get this message."));
-        }
-    }
-
     /// The attached files, each with its remove button, and their weight against the account's
     /// limit.
-    fn attachment_list(&mut self, ui: &mut egui::Ui, cx: &ComposeCtx<'_>) {
+    fn attachment_list(&mut self, ui: &mut Ui, cx: &ComposeCtx<'_>) {
         if self.attachments.is_empty() {
             return;
         }
-        ui.add_space(8.0);
         let mut remove: Option<usize> = None;
-        ui.horizontal_wrapped(|ui| {
-            for (n, a) in self.attachments.iter().enumerate() {
-                Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(6).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&a.name).strong());
-                        ui.label(RichText::new(size_text(a.bytes.len())).size(12.0).color(t::faint()));
-                        if icons::button(ui, Icon::Close, egui::vec2(18.0, 18.0), t::muted(), t::sel(), tr("Remove this attachment")).clicked() {
-                            remove = Some(n);
-                        }
+        let limit = cx.account(self.account).map(|a| a.limit);
+        let size = limit.map(|limit| {
+            let probe = Outgoing { text: self.body.text(), attachments: self.attachments.clone(), ..Outgoing::default() };
+            let (used, max) = Self::measure(limit, &probe);
+            let text = match limit {
+                SizeLimit::Attachments(_) => trf!("Attachments {used} of {max} at most for this account", used = size_text(used), max = size_text(max)),
+                SizeLimit::Message(_) => trf!("Message, about {used} of {max} at most for this account", used = size_text(used), max = size_text(max)),
+            };
+            (text, if used > max { t::danger() } else { t::faint() })
+        });
+        Frame::new().inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 0 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (n, a) in self.attachments.iter().enumerate() {
+                    let chip = Frame::new().fill(t::raised()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin { left: 8, right: 4, top: 3, bottom: 3 });
+                    chip.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            icons::paint(ui.painter(), r, Icon::Clip, t::muted());
+                            ui.label(RichText::new(&a.name).font(fonts::medium(13.0)).color(t::text()));
+                            ui.label(RichText::new(size_text(a.bytes.len())).font(fonts::regular(12.0)).color(t::faint()));
+                            if icons::button(ui, Icon::Close, Vec2::splat(20.0), t::muted(), t::sel(), tr("Remove this attachment")).clicked() {
+                                remove = Some(n);
+                            }
+                        });
                     });
-                });
+                }
+            });
+            if let Some((text, color)) = size {
+                ui.label(RichText::new(text).font(fonts::regular(12.0)).color(color));
             }
         });
         if let Some(n) = remove
@@ -953,49 +1301,343 @@ impl Compose {
             self.touched = true;
             self.error = None;
         }
-        let Some(limit) = cx.account(self.account).map(|a| a.limit) else { return };
-        let probe = Outgoing { text: self.body.text(), attachments: self.attachments.clone(), ..Outgoing::default() };
-        let (used, max) = Self::measure(limit, &probe);
-        let text = match limit {
-            SizeLimit::Attachments(_) => trf!("Attachments {used} of {max} at most for this account", used = size_text(used), max = size_text(max)),
-            SizeLimit::Message(_) => trf!("Message, about {used} of {max} at most for this account", used = size_text(used), max = size_text(max)),
-        };
-        let color = if used > max { t::danger() } else { t::faint() };
-        ui.label(RichText::new(text).size(12.0).color(color));
     }
 
-    /// The text: the toolbar and the rich editor, or a plain text box.
-    fn body_area(&mut self, ui: &mut egui::Ui) {
+    /// The text: the rich editor (Inter at 14 points, its bold in Inter Bold), or a plain text box,
+    /// in a column at most [`TEXT_WIDTH`] wide.
+    fn body_area(&mut self, ui: &mut Ui) {
         let body_id = self.body_id();
-        let mut picture = false;
-        if let Body::Rich(r) = &mut self.body {
-            let Rich { editor, toolbar: state } = &mut **r;
-            if toolbar(ui, editor, state) == Some(ToolbarRequest::InsertImage) {
-                picture = true;
-            }
-            ui.add_space(6.0);
-        }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let min = ui.available_height().max(240.0);
-            let response = match &mut self.body {
-                Body::Rich(r) => RichEditor::new(&mut r.editor).id(body_id).min_height(min).hint_text(tr("Write your message")).show(ui),
-                Body::Plain(s) => ui.add_sized([ui.available_width(), min], TextEdit::multiline(s).id(body_id).lock_focus(true).desired_width(f32::INFINITY)),
-            };
-            if response.changed() {
-                self.touched = true;
-            }
-            if response.has_focus() {
-                self.focus = Field::Body;
-            }
-            if !self.focus_set {
-                response.request_focus();
-                self.focus_set = true;
-            }
+        egui::ScrollArea::vertical().id_salt(("mailalm-compose-text", self.id)).auto_shrink([false, false]).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
+                ui.set_max_width(TEXT_WIDTH);
+                let min = (ui.available_height() - 32.0).max(240.0);
+                let response = match &mut self.body {
+                    Body::Rich(r) => RichEditor::new(&mut r.editor)
+                        .id(body_id)
+                        .min_height(min)
+                        .font_size(14.0)
+                        .bold_family(fonts::bold(14.0).family)
+                        .hint_text(tr("Write your message"))
+                        .show(ui),
+                    Body::Plain(s) => ui.add_sized(
+                        [ui.available_width(), min],
+                        TextEdit::multiline(s).id(body_id).lock_focus(true).desired_width(f32::INFINITY).font(fonts::regular(14.0)).frame(Frame::new()),
+                    ),
+                };
+                if response.changed() {
+                    self.touched = true;
+                }
+                if response.has_focus() {
+                    self.focus = Field::Body;
+                }
+                if !self.focus_set {
+                    response.request_focus();
+                    self.focus_set = true;
+                }
+            });
         });
-        if picture {
-            self.insert_picture();
+    }
+}
+
+/// The rich-text toolbar's look: the mockups' icons and Inter Bold (given to the editor in `main`).
+pub fn toolbar_look() -> ToolbarLook {
+    ToolbarLook { icons: paint_toolbar_icon, bold: Some(fonts::bold(14.0).family) }
+}
+
+/// A toolbar icon: the mockups' own (lists, link, picture) or a path in their style for those
+/// they do not draw (quote, heading, colour, clear formatting, undo, redo).
+fn paint_toolbar_icon(painter: &egui::Painter, rect: Rect, icon: ToolbarIcon, color: Color32) {
+    // The mockups' formatting bar draws its icons with lines 1.8 wide.
+    const LINE: f32 = 1.8;
+    let path = match icon {
+        ToolbarIcon::BulletList => return icons::paint_with(painter, rect, Icon::List, color, LINE),
+        ToolbarIcon::NumberedList => return icons::paint_with(painter, rect, Icon::OrderedList, color, LINE),
+        ToolbarIcon::Link => return icons::paint_with(painter, rect, Icon::Link, color, LINE),
+        ToolbarIcon::Picture => return icons::paint_with(painter, rect, Icon::Image, color, LINE),
+        ToolbarIcon::Quote => "M5 5v14M9 7h10M9 12h10M9 17h6",
+        ToolbarIcon::Heading => "M6 4v16M18 4v16M6 12h12",
+        ToolbarIcon::Colour => "M6 16l6-12 6 12M8.5 11h7M4 20h16",
+        ToolbarIcon::ClearFormatting => "M4 7V4h16v3M5 20h6M13 4 8 20M15 15l5 5M20 15l-5 5",
+        ToolbarIcon::Undo => "M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11",
+        ToolbarIcon::Redo => "M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13",
+    };
+    icons::paint_path(painter, rect, path, color, LINE);
+}
+
+/// The width of Send's menu (the mockup's 280 points).
+const MENU_WIDTH: f32 = 280.0;
+
+/// How a button drawn here looks: the mockups' buttons, whose paddings, weights and fills egui's
+/// own buttons do not take one by one.
+#[derive(Clone)]
+pub(crate) struct ButtonLook {
+    pub font: FontId,
+    pub text: Color32,
+    pub fill: Color32,
+    /// The fill while the pointer is on it.
+    pub hover: Color32,
+    pub stroke: Stroke,
+    pub radius: CornerRadius,
+    /// Left and right, top and bottom.
+    pub pad: Vec2,
+    pub icon: f32,
+    /// The icon's line width, in its 24 x 24 box.
+    pub line: f32,
+}
+
+impl ButtonLook {
+    /// A flat button of a bar: 13-point Inter, a 16-point icon, 7 by 9 points around.
+    pub(crate) fn tool() -> ButtonLook {
+        ButtonLook {
+            font: fonts::regular(13.0),
+            text: t::text(),
+            fill: Color32::TRANSPARENT,
+            hover: t::sel(),
+            stroke: Stroke::NONE,
+            radius: CornerRadius::same(6),
+            pad: vec2(9.0, 7.0),
+            icon: 16.0,
+            line: 1.8,
         }
     }
+
+    /// A text in `color`, outlined in it (a band's main answer).
+    pub(crate) fn outlined(color: Color32) -> ButtonLook {
+        ButtonLook {
+            font: fonts::semibold(13.0),
+            text: color,
+            hover: color.gamma_multiply(0.15),
+            stroke: Stroke::new(1.0, color),
+            pad: vec2(10.0, 5.0),
+            ..ButtonLook::tool()
+        }
+    }
+
+    /// A text in `color`, without a frame (a band's other answers).
+    pub(crate) fn text(color: Color32) -> ButtonLook {
+        ButtonLook { font: fonts::regular(13.0), stroke: Stroke::NONE, ..ButtonLook::outlined(color) }
+    }
+}
+
+/// A button: an icon, a text and a menu's chevron, each when given, as `look` says.
+pub(crate) fn draw_button(ui: &mut Ui, icon: Option<Icon>, text: &str, chevron: bool, look: &ButtonLook) -> Response {
+    const GAP: f32 = 6.0;
+    const CHEVRON: f32 = 12.0;
+    let galley = (!text.is_empty()).then(|| ui.painter().layout_no_wrap(text.to_owned(), look.font.clone(), Color32::PLACEHOLDER));
+    let mut parts: Vec<f32> = Vec::new();
+    if icon.is_some() {
+        parts.push(look.icon);
+    }
+    if let Some(g) = &galley {
+        parts.push(g.size().x);
+    }
+    if chevron {
+        parts.push(CHEVRON);
+    }
+    let content: f32 = parts.iter().sum::<f32>() + GAP * parts.len().saturating_sub(1) as f32;
+    let height = galley.as_ref().map_or(0.0, |g| g.size().y).max(if icon.is_some() { look.icon } else { 0.0 });
+    let (rect, response) = ui.allocate_exact_size(vec2(content + 2.0 * look.pad.x, height + 2.0 * look.pad.y), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let fill = if response.hovered() && enabled { look.hover } else { look.fill };
+        let color = if enabled { look.text } else { look.text.gamma_multiply(0.45) };
+        let painter = ui.painter();
+        painter.rect(rect, look.radius, fill, look.stroke, StrokeKind::Inside);
+        let mut x = rect.left() + look.pad.x;
+        let y = rect.center().y;
+        if let Some(icon) = icon {
+            icons::paint_with(painter, Rect::from_min_size(pos2(x, y - look.icon / 2.0), Vec2::splat(look.icon)), icon, color, look.line);
+            x += look.icon + GAP;
+        }
+        if let Some(g) = galley {
+            let size = g.size();
+            painter.galley(pos2(x, y - size.y / 2.0), g, color);
+            x += size.x + GAP;
+        }
+        if chevron {
+            icons::paint(painter, Rect::from_min_size(pos2(x, y - CHEVRON / 2.0), Vec2::splat(CHEVRON)), Icon::ChevronDown, color);
+        }
+    }
+    response
+}
+
+/// The thin line between groups of the command bar.
+fn bar_divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(13.0, 30.0), Sense::hover());
+    ui.painter().vline(rect.center().x, rect.center().y - 11.0..=rect.center().y + 11.0, Stroke::new(1.0, t::line()));
+}
+
+/// A menu's heading in capitals (Send's "SEND LATER").
+fn menu_heading(ui: &mut Ui, text: &str) {
+    Frame::new().inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.label(RichText::new(text).font(fonts::semibold(11.0)).color(t::faint()));
+    });
+}
+
+/// A line of a menu: its text, and on the right `right`, faint (a time).
+fn menu_item(ui: &mut Ui, text: &str, right: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(MENU_WIDTH - 12.0, 32.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(rect, 6.0, t::sel());
+        }
+        painter.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, text, fonts::regular(13.0), t::text());
+        if !right.is_empty() {
+            painter.text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, right, fonts::regular(13.0), t::faint());
+        }
+    }
+    response
+}
+
+/// One header row: 8 by 20 points around, a line under it.
+fn header_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let shown = Frame::new().inner_margin(Margin::symmetric(20, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.set_min_height(26.0);
+            add(ui);
+        });
+    });
+    let r = shown.response.rect;
+    ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, t::line()));
+}
+
+/// A header row's name, in its 64-point column.
+fn field_label(ui: &mut Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(64.0, 24.0), Sense::hover());
+    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, text, fonts::regular(13.0), t::muted());
+}
+
+/// The sending account as a chip: its colour with its initial, its name, its address, and the
+/// chevron of its menu.
+fn account_chip(ui: &mut Ui, account: Option<&AccountChoice>, from: &Person) -> Response {
+    const GAP: f32 = 8.0;
+    let (name, address, color) = match account {
+        Some(a) => (a.name.as_str(), a.address.as_str(), a.color),
+        None => ("", from.address.as_str(), t::faint()),
+    };
+    let name_g = (!name.is_empty()).then(|| ui.painter().layout_no_wrap(name.to_owned(), fonts::semibold(13.0), t::text()));
+    let address_g = ui.painter().layout_no_wrap(address.to_owned(), fonts::regular(13.0), t::muted());
+    let name_w = name_g.as_ref().map_or(0.0, |g| g.size().x + GAP);
+    let width = 8.0 + 18.0 + GAP + name_w + address_g.size().x + GAP + 13.0 + 10.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = if response.hovered() { t::sel() } else { t::raised() };
+        painter.rect(rect, 8.0, fill, Stroke::new(1.0, t::line()), StrokeKind::Inside);
+        let y = rect.center().y;
+        let mut x = rect.left() + 8.0;
+        let square = Rect::from_min_size(pos2(x, y - 9.0), Vec2::splat(18.0));
+        painter.rect_filled(square, 5.0, color);
+        let initial: String = name.chars().chain(address.chars()).next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+        painter.text(square.center(), Align2::CENTER_CENTER, initial, fonts::bold(10.0), contrast(color));
+        x += 18.0 + GAP;
+        if let Some(g) = name_g {
+            let size = g.size();
+            painter.galley(pos2(x, y - size.y / 2.0), g, t::text());
+            x += size.x + GAP;
+        }
+        let size = address_g.size();
+        painter.galley(pos2(x, y - size.y / 2.0), address_g, t::muted());
+        x += size.x + GAP;
+        icons::paint(painter, Rect::from_min_size(pos2(x, y - 6.5), Vec2::splat(13.0)), Icon::ChevronDown, t::text());
+    }
+    response
+}
+
+/// Dark or white, whichever reads on `background` (an account's colour).
+fn contrast(background: Color32) -> Color32 {
+    let light = 0.299 * f32::from(background.r()) + 0.587 * f32::from(background.g()) + 0.114 * f32::from(background.b());
+    if light > 140.0 { Color32::from_rgb(0x0b, 0x12, 0x20) } else { Color32::WHITE }
+}
+
+/// The end of the formatting bar: what is sent (rich text), and the switch to the other mode.
+fn mode_switch(ui: &mut Ui, rich: bool, switch: &mut bool) {
+    let (label, tip) =
+        if rich { (tr("Plain text"), tr("Write in plain text: the formatting and the pictures are lost")) } else { (tr("Rich text"), tr("Write with formatting")) };
+    let look = ButtonLook { font: fonts::medium(12.0), text: t::accent_text(), pad: vec2(6.0, 4.0), ..ButtonLook::tool() };
+    if draw_button(ui, None, label, false, &look).on_hover_text(tip).clicked() {
+        *switch = true;
+    }
+    if rich {
+        ui.label(RichText::new(tr("HTML · plain-text part generated")).font(fonts::regular(12.0)).color(t::faint()));
+    }
+}
+
+/// A band across the text column (the mockups' forgotten attachment): `fill` behind, an icon in
+/// its colour, then what `add` puts, wrapped.
+fn band(ui: &mut Ui, fill: Color32, icon: Option<(Icon, Color32)>, add: impl FnOnce(&mut Ui)) {
+    let frame = Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).outer_margin(Margin { left: 20, right: 20, top: 14, bottom: 0 });
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+            if let Some((icon, color)) = icon {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint(ui.painter(), r, icon, color);
+            }
+            add(ui);
+        });
+    });
+}
+
+/// A band's text.
+fn band_text(ui: &mut Ui, text: &str, color: Color32) {
+    ui.label(RichText::new(text).font(fonts::regular(13.0)).color(color));
+}
+
+/// A card of the templates panel: a dot of `dot`'s colour, the name, and a line of its text.
+fn card(ui: &mut Ui, name: &str, preview: &str, dot: Color32) -> Response {
+    let width = ui.available_width();
+    let inner = (width - 24.0).max(40.0);
+    let name_g = one_line(ui, name, fonts::semibold(13.0), t::text(), inner - 13.0);
+    let preview_g = one_line(ui, preview, fonts::regular(12.0), t::faint(), inner);
+    let (name_h, preview_h) = (name_g.size().y, preview_g.size().y);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 10.0 + name_h + 3.0 + preview_h + 10.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = if response.hovered() { t::sel() } else { t::raised() };
+        painter.rect(rect, 8.0, fill, Stroke::new(1.0, t::line()), StrokeKind::Inside);
+        let x = rect.left() + 12.0;
+        let y = rect.top() + 10.0;
+        painter.circle_filled(pos2(x + 3.5, y + name_h / 2.0), 3.5, dot);
+        painter.galley(pos2(x + 13.0, y), name_g, t::text());
+        painter.galley(pos2(x, y + name_h + 3.0), preview_g, t::faint());
+    }
+    response
+}
+
+/// `text` on one line at most `width` wide, cut with "…".
+fn one_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(font, color));
+    job.wrap = TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
+/// A template's preview (its text, on one line), read from its HTML once.
+fn preview_of(cache: &mut Vec<(String, String)>, html: &str) -> String {
+    if let Some((_, preview)) = cache.iter().find(|(h, _)| h == html) {
+        return preview.clone();
+    }
+    let preview = preview_text(&plain_text(&import_html(html, &[])));
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.push((html.to_owned(), preview.clone()));
+    preview
+}
+
+/// A text as a card shows it: its words on one line, at most 120 characters.
+fn preview_text(text: &str) -> String {
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() <= 120 {
+        return words;
+    }
+    let mut cut: String = words.chars().take(120).collect();
+    cut.push('…');
+    cut
 }
 
 /// `insert` put in `text` where the caret of the text box `id` is (at the start without one).
@@ -1077,7 +1719,7 @@ mod tests {
         ];
         let writing = [Writing { signature: "<p>Alex at work</p>".into(), ..Writing::new(AccountId(2)) }];
         let suggest = |_: &str| -> Vec<Person> { Vec::new() };
-        let cx = ComposeCtx { accounts: &accounts, writing: &writing, suggest: &suggest, antidote: false, anti_oups: false };
+        let cx = ComposeCtx { accounts: &accounts, writing: &writing, suggest: &suggest, antidote: false, anti_oups: false, undo_delay: 10 };
         c.switch_account(&cx, AccountId(2));
         assert_eq!(c.from.address, "alex@work.example");
         assert!(matches!(&c.body, Body::Plain(s) if s == "Hi\n\n-- \nAlex at work"), "{:?}", c.body.text());
@@ -1101,5 +1743,68 @@ mod tests {
         assert!(c.outgoing(true).is_ok());
         let empty = Compose::new(4, AccountId(1), &Outgoing::default(), None, None, false);
         assert!(empty.outgoing(false).is_err() && empty.outgoing(true).is_ok(), "a draft needs no recipient");
+    }
+
+    #[test]
+    fn cc_and_bcc_rows_show_when_they_have_recipients() {
+        let someone = || vec![Person { name: String::new(), address: "sam@example.com".into() }];
+        let c = Compose::new(5, AccountId(1), &Outgoing { bcc: someone(), ..Outgoing::default() }, None, None, false);
+        assert!(!c.show_cc && c.show_bcc);
+        assert_eq!(c.reply_account, None, "not a reply");
+        let reply = Outgoing { cc: someone(), in_reply_to: Some("<a@b>".into()), ..Outgoing::default() };
+        let c = Compose::new(6, AccountId(2), &reply, None, None, false);
+        assert!(c.show_cc && !c.show_bcc);
+        assert_eq!(c.reply_account, Some(AccountId(2)));
+    }
+
+    #[test]
+    fn the_signature_goes_out_and_back_in() {
+        let w = Writing { signature: "<p>Alex</p>".into(), ..Writing::new(AccountId(1)) };
+        for plain in [false, true] {
+            let mut c = Compose::new(7, AccountId(1), &Outgoing { text: "Hi".into(), ..Outgoing::default() }, None, None, plain);
+            assert!(!c.has_signature());
+            c.put_signature(Some(&w));
+            assert!(c.has_signature(), "plain: {plain}");
+            c.set_signature_html("");
+            assert!(!c.has_signature(), "plain: {plain}");
+            assert!(c.body.text().contains("Hi") && !c.body.text().contains("Alex"), "plain: {plain}: {:?}", c.body.text());
+            c.set_signature_html(&w.signature);
+            assert!(c.has_signature() && c.body.text().contains("Alex"), "plain: {plain}");
+        }
+    }
+
+    #[test]
+    fn a_forgotten_attachment_is_noticed_while_writing() {
+        let mut c = Compose::new(8, AccountId(1), &Outgoing { text: "Hello".into(), ..Outgoing::default() }, None, None, true);
+        assert!(!c.forgot_attachment());
+        c.body = Body::Plain("The notes are attached.".into());
+        assert!(c.forgot_attachment());
+        c.attachments.push(OutgoingAttachment::new("notes.pdf", b"%PDF".to_vec()));
+        assert!(!c.forgot_attachment(), "something is attached");
+        c.attachments.clear();
+        c.body = Body::Plain("Hello again".into());
+        assert!(!c.forgot_attachment(), "read again when the text changes");
+        c.subject = "Ci-joint le plan".into();
+        assert!(c.forgot_attachment(), "the subject counts too");
+    }
+
+    #[test]
+    fn previews_are_one_short_line() {
+        assert_eq!(preview_text("Hello,\n\n  the time   works.\n"), "Hello, the time works.");
+        let long = "word ".repeat(40);
+        let preview = preview_text(&long);
+        assert_eq!(preview.chars().count(), 121);
+        assert!(preview.ends_with('…'));
+        let mut cache = Vec::new();
+        assert_eq!(preview_of(&mut cache, "<p>Thanks, <b>the time</b> works.</p>"), "Thanks, the time works.");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(preview_of(&mut cache, "<p>Thanks, <b>the time</b> works.</p>"), "Thanks, the time works.");
+        assert_eq!(cache.len(), 1, "read once");
+    }
+
+    #[test]
+    fn the_initial_reads_on_the_account_colour() {
+        assert_eq!(contrast(Color32::from_rgb(0x5b, 0x9b, 0xff)), Color32::from_rgb(0x0b, 0x12, 0x20));
+        assert_eq!(contrast(Color32::from_rgb(0x3f, 0x2d, 0x7d)), Color32::WHITE);
     }
 }

@@ -25,7 +25,22 @@ fn complete(text: &str, p: &Person) -> String {
 /// A recipient field (`id` names it in its window) with the addresses `suggest` offers for what
 /// is being typed, under it.
 pub fn field(ui: &mut Ui, id: Id, text: &mut String, width: f32, hint: &str, suggest: &dyn Fn(&str) -> Vec<Person>) -> egui::Response {
-    let response = ui.add(TextEdit::singleline(text).id(id).desired_width(width).hint_text(hint.to_owned()));
+    show(ui, id, text, width, hint, suggest, false)
+}
+
+/// [`field`] without its frame: the compose window's header rows (the mockup's bare fields, the
+/// row's line under them).
+pub fn bare_field(ui: &mut Ui, id: Id, text: &mut String, width: f32, hint: &str, suggest: &dyn Fn(&str) -> Vec<Person>) -> egui::Response {
+    show(ui, id, text, width, hint, suggest, true)
+}
+
+/// The field, framed or `bare`, and its suggestions.
+fn show(ui: &mut Ui, id: Id, text: &mut String, width: f32, hint: &str, suggest: &dyn Fn(&str) -> Vec<Person>, bare: bool) -> egui::Response {
+    let mut edit = TextEdit::singleline(text).id(id).desired_width(width).hint_text(hint.to_owned());
+    if bare {
+        edit = edit.frame(Frame::new().inner_margin(Margin::symmetric(0, 4)));
+    }
+    let response = ui.add(edit);
     let ctx = ui.ctx().clone();
     let rect_id = id.with("mailalm-suggestions-rect");
     // The list stays while the field has the focus, and while the pointer is on it (a click on

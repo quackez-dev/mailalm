@@ -5,15 +5,17 @@
 
 use std::time::Duration;
 
-use egui::{Align2, Frame, Id, Margin, RichText, Stroke, Ui, vec2};
+use egui::{Align2, Frame, Id, Margin, RichText, Sense, Stroke, Ui, Vec2, vec2};
 use mailalm_compose::Document;
 use mailalm_engine::{Command, SizeLimit};
 use mailalm_mime::Outgoing;
 use mailalm_model::AccountId;
 
 use super::MailApp;
-use crate::compose::{AccountChoice, Compose, ComposeAction, ComposeCtx};
+use crate::compose::{AccountChoice, ButtonLook, Compose, ComposeAction, ComposeCtx, draw_button};
+use crate::fonts;
 use crate::i18n::{tr, trf};
+use crate::icons::{self, Icon};
 use crate::send_queue::{Schedule, Scheduled, UndoQueue, sent_late};
 use crate::settings::Settings;
 use crate::theme as t;
@@ -70,7 +72,14 @@ impl MailApp {
         {
             let book = &self.pim.book;
             let suggest = |typed: &str| book.suggest(typed, 8);
-            let cx = ComposeCtx { accounts: &accounts, writing: &self.settings.writing, suggest: &suggest, antidote: self.sending.antidote, anti_oups: self.settings.anti_oups };
+            let cx = ComposeCtx {
+                accounts: &accounts,
+                writing: &self.settings.writing,
+                suggest: &suggest,
+                antidote: self.sending.antidote,
+                anti_oups: self.settings.anti_oups,
+                undo_delay: self.settings.undo_delay(),
+            };
             for (n, c) in self.composes.iter_mut().enumerate() {
                 if c.closing {
                     continue;
@@ -266,16 +275,28 @@ impl MailApp {
         let mut edit: Option<u64> = None;
         let mut send_scheduled: Option<u64> = None;
         egui::Area::new(Id::unique("mailalm-send-bar")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -36.0)).show(ctx, |ui| {
-            Frame::new().fill(t::raised()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            // The mockup's undo toast: the send icon, the countdown, Undo outlined.
+            let frame = Frame::new()
+                .fill(t::raised())
+                .stroke(Stroke::new(1.0, t::line()))
+                .corner_radius(10)
+                .inner_margin(Margin { left: 16, right: 12, top: 10, bottom: 10 })
+                .shadow(ui.visuals().popup_shadow);
+            frame.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
                 for (id, subject, left) in &waiting {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        let (icon, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        icons::paint(ui.painter(), icon, Icon::Send, t::accent_text());
                         let subject = if subject.trim().is_empty() { tr("(no subject)") } else { subject.as_str() };
                         let seconds = left.ceil() as u64;
-                        ui.label(RichText::new(trf!("Sending \"{subject}\" in {seconds} s", subject = subject, seconds = seconds)).strong());
-                        if ui.button(tr("Undo")).clicked() {
+                        let text = trf!("Sending \"{subject}\" in {seconds} s", subject = subject, seconds = seconds);
+                        ui.label(RichText::new(text).font(fonts::regular(13.0)).color(t::text()));
+                        if draw_button(ui, None, tr("Undo"), false, &ButtonLook::outlined(t::accent_text())).clicked() {
                             undo = Some(*id);
                         }
-                        if ui.small_button(tr("Send now")).clicked() {
+                        if draw_button(ui, None, tr("Send now"), false, &ButtonLook::text(t::muted())).clicked() {
                             now = Some(*id);
                         }
                     });

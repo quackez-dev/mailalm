@@ -35,7 +35,7 @@ pub use html_out::{html_body, plain_text, to_html};
 pub use model::{Color, Document, Format, Kind, Link, MAX_LEVEL, MAX_QUOTE, Mark, OBJECT, Paragraph, Pos, Run, Selection};
 pub use picture::{ImageError, InlineImage, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_IMAGES, MAX_IMAGES_BYTES, is_valid_content_id, sniff};
 pub use text::TextMap;
-pub use widget::{LinkHit, RichEditor, ToolbarRequest, ToolbarState, toolbar};
+pub use widget::{IconPainter, LinkHit, RichEditor, ToolbarIcon, ToolbarLook, ToolbarRequest, ToolbarState, set_toolbar_look, toolbar, toolbar_with};
 
 /// How the toolbar's texts are translated: the app's lookup, set as it starts. English until then.
 static TRANSLATE: std::sync::OnceLock<fn(&'static str) -> &'static str> = std::sync::OnceLock::new();
