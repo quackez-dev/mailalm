@@ -5,7 +5,7 @@
 //! at a time, so they are sent for each.
 
 use egui::{Button, Frame, Margin, RichText, ScrollArea, Sense, Ui, Vec2, vec2};
-use mailalm_engine::{Command, SenderCommand};
+use mailalm_engine::{Command, RuleCommand, SenderCommand};
 use mailalm_model::{AccountId, Change, FolderRole, Provider};
 
 use super::selection::by_folder;
@@ -15,6 +15,7 @@ use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::local::LOCAL;
 use crate::mailbox::MessageKey;
+use crate::rule_form::{block_rule, blocked_by};
 use crate::theme as t;
 
 /// One whole sentence per folder that an account lacks, for the translation.
@@ -228,6 +229,8 @@ impl MailApp {
     /// keep no blocked senders: what to do instead is said.
     fn set_senders(&mut self, keys: &[MessageKey], block: bool) {
         let mut senders: Vec<(AccountId, String)> = Vec::new();
+        // Outlook senders to block with a rule.
+        let mut outlook: Vec<(AccountId, String)> = Vec::new();
         let mut report: Vec<MessageKey> = Vec::new();
         let mut note: Option<&'static str> = None;
         let mut imap_rule = false;
@@ -247,7 +250,23 @@ impl MailApp {
                         report.push(k.clone());
                     }
                 }
-                (Some(Provider::Outlook), true) => note = Some(tr("Microsoft's API cannot change Outlook.com's blocked senders: block this sender in Outlook.com's settings (Mail, Junk email), or make a rule that moves its messages to Junk (Move, Create a rule from this message).")),
+                // Microsoft's API cannot change Outlook.com's list of blocked senders: the sender
+                // is blocked by an inbox rule on the server ("From … → Junk Email", as Settings
+                // makes them), and the message is reported as junk, which moves it there.
+                (Some(Provider::Outlook), true) => {
+                    let from = self.summary_of(k).map(|s| s.from.address.trim().to_lowercase()).filter(|a| mailalm_mime::address_is_valid(a));
+                    let Some(from) = from else {
+                        note = Some(tr("This message has no sender address."));
+                        continue;
+                    };
+                    if !outlook.contains(&(k.account, from.clone())) {
+                        outlook.push((k.account, from));
+                    }
+                    let in_junk = self.boxes.account(k.account).and_then(|s| s.folder(&k.folder)).is_some_and(|f| f.role == FolderRole::Junk);
+                    if !in_junk {
+                        report.push(k.clone());
+                    }
+                }
                 (Some(Provider::Imap(_)), true) => {
                     note = Some(tr("An IMAP server keeps no blocked senders: make a MailALM rule that moves this sender's messages to Junk."));
                     imap_rule = true;
@@ -260,6 +279,28 @@ impl MailApp {
             let command = if block { SenderCommand::Block(address.clone()) } else { SenderCommand::Allow(address.clone()) };
             self.engine.send(*account, Command::Senders(command));
         }
+        // The Outlook senders: a rule each, unless one already blocks it.
+        let mut blocked: Vec<String> = Vec::new();
+        for (account, address) in &outlook {
+            let (junk, known) = {
+                let state = self.boxes.account(*account);
+                let junk = state.and_then(|s| s.folder_with_role(FolderRole::Junk)).map(|f| f.path.clone());
+                let known = match (&junk, state.and_then(|s| s.rules.as_ref())) {
+                    (Some(junk), Some(rules)) => rules.iter().any(|r| blocked_by(r, junk) == Some(address.as_str())),
+                    _ => false,
+                };
+                (junk, known)
+            };
+            let Some(junk) = junk else {
+                note = Some(tr("This account has no Junk folder: MailALM can't move a sender's mail there."));
+                continue;
+            };
+            if known || self.engine.send(*account, Command::Rules(RuleCommand::Save(Box::new(block_rule(address, &junk, Provider::Outlook))))) {
+                blocked.push(address.clone());
+            } else {
+                note = Some(tr("The account is not running: nothing was done."));
+            }
+        }
         if !report.is_empty() {
             self.select_after_removal_of(&report);
             for (account, folder, uids) in by_folder(&report) {
@@ -268,6 +309,13 @@ impl MailApp {
             for k in &report {
                 self.drop_hit(k);
             }
+        }
+        if senders.is_empty() && !blocked.is_empty() {
+            match blocked.as_slice() {
+                [address] => self.say(trf!("{address} is blocked: an Outlook.com rule sends its messages to Junk Email, also when MailALM is closed. Settings lists the blocked senders.", address = address)),
+                many => self.say(trf!("{count} senders are blocked: Outlook.com rules send their messages to Junk Email, also when MailALM is closed. Settings lists the blocked senders.", count = many.len())),
+            }
+            return;
         }
         match (senders.as_slice(), block) {
             ([(_, address)], true) => self.say(trf!("{address} is blocked: a Gmail filter sends its messages to Spam. Settings lists the blocked senders.", address = address)),
@@ -313,7 +361,7 @@ impl MailApp {
             }
             ui.separator();
             Frame::new().fill(t::ok_bg()).corner_radius(6).inner_margin(Margin::same(8)).show(ui, |ui| {
-                ui.label(RichText::new(tr("Outlook: reported to Outlook.com, which moves the message.")).size(12.0).color(t::ok()));
+                ui.label(RichText::new(tr("Outlook: reported to Outlook.com, which moves the message; senders are blocked by Outlook.com rules.")).size(12.0).color(t::ok()));
                 ui.label(RichText::new(tr("Gmail: reported to Gmail as spam; senders are blocked or allowed by Gmail filters.")).size(12.0).color(t::ok()));
             });
             ui.label(RichText::new(tr("IMAP: moved to the server's Junk folder.")).size(11.0).color(t::muted()));
