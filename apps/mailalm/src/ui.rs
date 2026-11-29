@@ -6,13 +6,17 @@
 //! the search with its scope and search folders (`ui/search.rs`), the rules (`ui/rules.rs`),
 //! snooze and follow-ups (`ui/later.rs`), the MCP access (`ui/mcp.rs`), import, export and the
 //! mail kept on this PC (`ui/porting.rs`), and the appearance and language (`ui/appearance.rs`).
+//! The list's quick filters and order are in `ui/listing.rs`, the selection of several messages in
+//! `ui/selection.rs`, and the actions on the messages selected (the command bar's, the right-click
+//! menu's) in `ui/actions.rs`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use egui::text::{LayoutJob, TextFormat};
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Painter, Pos2, Rect, Response, RichText, ScrollArea,
-    Sense, Stroke, Ui, Vec2, ViewportCommand, pos2, vec2,
+    Sense, Shape, Stroke, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use mailalm_engine::{Command, Engine, Link, SenderCommand, SenderRuleKind};
 use mailalm_mime::{Outgoing, format_person};
@@ -23,6 +27,7 @@ use crate::accounts::{AccountForm, FormResult, Secret};
 use crate::agenda::{Ctx, Pim, PimPage};
 use crate::attachments::{Review, ReviewAction};
 use crate::compose::{self, Compose};
+use crate::fonts;
 use crate::i18n::{tr, tr_key, trf};
 use crate::icons::{self, Icon};
 use crate::local::{LOCAL, LocalBox};
@@ -33,14 +38,17 @@ use crate::theme as t;
 use crate::time::{self, Group};
 use crate::window;
 
+mod actions;
 mod appearance;
 mod later;
+mod listing;
 mod mcp;
 mod pim;
 mod porting;
 mod reading;
 mod rules;
 mod search;
+mod selection;
 mod sending;
 mod writing;
 
@@ -48,8 +56,11 @@ mod writing;
 /// columns change them; the reading pane takes what is left.
 const FOLDERS_WIDTH: f32 = 264.0;
 const MESSAGES_WIDTH: f32 = 400.0;
-const ROW_HEIGHT: f32 = 64.0;
-const GROUP_HEIGHT: f32 = 26.0;
+/// A message's line in the list (the mockup's: 9 points above and below three lines of text,
+/// and its bottom line), and the chip some have under them ("No reply yet").
+const ROW_HEIGHT: f32 = 74.0;
+const CHIP_HEIGHT: f32 = 23.0;
+const GROUP_HEIGHT: f32 = 28.0;
 
 /// What the message list shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,13 +116,17 @@ enum Row {
     /// A title of its own ("FROM THE SERVER"), in English: shown with `tr`.
     Heading(&'static str),
     /// `source` indexes `ListCache::sources` (or is [`HIT`] or [`SERVER_HIT`] for a search hit);
-    /// `pos` is the summary's place in that folder's list (or in the hits).
-    Message { source: usize, pos: usize },
+    /// `pos` is the summary's place in that folder's list (or in the hits). `no_reply`: a
+    /// follow-up of the message came without an answer (its chip, "No reply yet").
+    Message { source: usize, pos: usize, no_reply: bool },
 }
+
+/// What the list was built from: rebuilt when one of them changes.
+type ListKey = (View, u64, u64, usize, usize, listing::Filter, listing::Sort);
 
 #[derive(Default)]
 struct ListCache {
-    key: Option<(View, u64, u64, usize, usize)>,
+    key: Option<ListKey>,
     sources: Vec<(AccountId, String)>,
     rows: Vec<Row>,
     tops: Vec<f32>,
@@ -127,9 +142,15 @@ pub struct MailApp {
     boxes: Mailboxes,
     view: View,
     page: Page,
+    /// The message open: in the reading pane, or the current one of several selected.
     selected: Option<MessageKey>,
+    /// Every message selected (Ctrl+click, Shift+click), the one open among them.
+    selection: selection::Selection<MessageKey>,
     reading: Option<Reading>,
     list: ListCache,
+    /// The list's quick filter (All, Unread, Flagged, Has files) and order (By date ▾).
+    filter: listing::Filter,
+    sort: listing::Sort,
     /// Where the "New mail" menu opens, while it is open.
     create_menu: Option<Pos2>,
     /// The menu opened during this frame: the click that opened it must not close it.
@@ -141,7 +162,8 @@ pub struct MailApp {
     notice: Option<(String, bool)>,
     form: Option<AccountForm>,
     confirm_remove: Option<AccountId>,
-    confirm_delete: Option<MessageKey>,
+    /// The messages to delete for good, waiting for the user's confirmation.
+    confirm_delete: Option<Vec<MessageKey>>,
     /// The account whose blocked and allowed senders are shown in Settings.
     senders_open: Option<AccountId>,
     composes: Vec<Compose>,
@@ -210,8 +232,11 @@ impl MailApp {
             view,
             page: Page::Mail,
             selected: None,
+            selection: selection::Selection::default(),
             reading: None,
             list: ListCache::default(),
+            filter: listing::Filter::default(),
+            sort: listing::Sort::default(),
             create_menu: None,
             create_menu_just_opened: false,
             search: String::new(),
@@ -323,6 +348,10 @@ impl MailApp {
         {
             self.send(*id, Command::View(path));
         }
+        // Another folder shows all its messages (as Outlook); the order chosen stays.
+        if self.view != view {
+            self.filter = listing::Filter::All;
+        }
         self.view = view;
         self.create_menu = None;
         self.page = Page::Mail;
@@ -406,7 +435,7 @@ impl MailApp {
         let search_len = self.search_state.as_ref().map_or(0, |s| s.hits.len());
         let server_len = self.search_state.as_ref().map_or(0, |s| s.server.len());
         let search_id = self.search_state.as_ref().map_or(0, |s| s.id);
-        let key = (self.view.clone(), self.boxes.generation, search_id, search_len, server_len);
+        let key = (self.view.clone(), self.boxes.generation, search_id, search_len, server_len, self.filter, self.sort);
         if self.list.key.as_ref() == Some(&key) {
             return;
         }
@@ -455,9 +484,26 @@ impl MailApp {
                 }
             }
         }
-        if sources.len() > 1 || self.view == View::Search {
-            entries.sort_by(|a, b| b.0.cmp(&a.0));
+        // The quick filter (the message open stays, though it no longer matches: read in Unread).
+        let filter = self.filter;
+        let selected = self.selected.clone();
+        let shown = |source: usize, pos: usize| -> bool {
+            self.lookup(&sources, source, pos).is_some_and(|(account, folder, s)| {
+                filter.keeps(s) || selected.as_ref().is_some_and(|k| k.account == account && k.folder == folder && k.uid == s.uid)
+            })
+        };
+        entries.retain(|(_, source, pos)| shown(*source, *pos));
+        server.retain(|(_, source, pos)| shown(*source, *pos));
+        // The order: a folder's summaries come newest first already.
+        let sort = self.sort;
+        let by_order = |a: &(i64, usize, usize), b: &(i64, usize, usize)| match (self.lookup(&sources, a.1, a.2), self.lookup(&sources, b.1, b.2)) {
+            (Some((_, _, x)), Some((_, _, y))) => sort.compare(x, y),
+            _ => b.0.cmp(&a.0),
+        };
+        if sources.len() > 1 || self.view == View::Search || sort != listing::Sort::Newest {
+            entries.sort_by(by_order);
         }
+        server.sort_by(by_order);
 
         let mut rows = Vec::with_capacity(entries.len() + 8);
         let mut tops = Vec::with_capacity(entries.len() + 8);
@@ -466,7 +512,6 @@ impl MailApp {
         let mut last_group = None;
         let mut unread = 0;
         let first_server = entries.len();
-        server.sort_by(|a, b| b.0.cmp(&a.0));
         entries.extend(server);
         for (n, (date, source, pos)) in entries.into_iter().enumerate() {
             if n == first_server && source == SERVER_HIT {
@@ -475,25 +520,31 @@ impl MailApp {
                 y += GROUP_HEIGHT;
                 last_group = None;
             }
-            let group = Group::of(date);
-            if last_group != Some(group) {
-                rows.push(Row::Group(group));
-                tops.push(y);
-                y += GROUP_HEIGHT;
-                last_group = Some(group);
+            if sort.grouped() {
+                let group = Group::of(date);
+                if last_group != Some(group) {
+                    rows.push(Row::Group(group));
+                    tops.push(y);
+                    y += GROUP_HEIGHT;
+                    last_group = Some(group);
+                }
             }
-            rows.push(Row::Message { source, pos });
-            tops.push(y);
-            y += ROW_HEIGHT;
+            let mut no_reply = false;
             if let Some((account, folder, s)) = self.lookup(&sources, source, pos) {
                 if !s.flags.seen {
                     unread += 1;
                 }
+                no_reply = self.boxes.account(account).is_some_and(|a| a.follow_ups.iter().any(|f| f.fired && f.mark.is(s)));
                 order.push(MessageKey { account, folder: folder.to_owned(), uid: s.uid });
             }
+            rows.push(Row::Message { source, pos, no_reply });
+            tops.push(y);
+            y += ROW_HEIGHT + if no_reply { CHIP_HEIGHT } else { 0.0 };
         }
         tops.push(y);
         self.list = ListCache { key: Some(key), sources, rows, tops, order, unread };
+        // What left the list leaves the selection.
+        self.selection.retain_listed(&self.list.order, self.selected.as_ref());
     }
 
     /// A message of the list: its account, folder and summary.
@@ -518,8 +569,11 @@ impl MailApp {
 
     // ---- actions on messages ----
 
+    /// Opens one message (alone in the selection), and marks it read.
     fn select(&mut self, key: MessageKey) {
-        if self.selected.as_ref() == Some(&key) {
+        self.selection.only(key.clone());
+        // Open already (not the current one of several selected, which has no reading).
+        if self.selected.as_ref() == Some(&key) && self.reading.as_ref().is_some_and(|r| r.key == key) {
             return;
         }
         let unread = self.summary_of(&key).is_some_and(|s| !s.flags.seen);
@@ -559,124 +613,15 @@ impl MailApp {
         }
     }
 
-    /// After a message leaves the list: the next one is selected.
-    fn select_after_removal(&mut self, removed: &MessageKey) {
-        let order = &self.list.order;
-        let next = order.iter().position(|o| o == removed).and_then(|i| order.get(i + 1).or_else(|| i.checked_sub(1).and_then(|j| order.get(j)))).cloned();
+    /// After messages leave the list: the one after them is selected.
+    fn select_after_removal_of(&mut self, removed: &[MessageKey]) {
+        let next = selection::next_after(&self.list.order, removed);
         self.selected = None;
         self.reading = None;
+        self.selection.clear();
         if let Some(k) = next {
             self.select(k);
         }
-    }
-
-    fn move_selected(&mut self, role: FolderRole) {
-        let Some(key) = self.selected.clone() else {
-            self.say(tr("Select a message first."));
-            return;
-        };
-        let target = self.boxes.account(key.account).and_then(|s| s.folder_with_role(role)).map(|f| f.path.clone());
-        match target {
-            Some(to) if to == key.folder => self.say(tr("The message is already there.")),
-            Some(to) => self.move_to(&key, to),
-            None => {
-                // One whole sentence per folder, for the translation.
-                let text = match role {
-                    FolderRole::Archive => tr("This account has no Archive folder."),
-                    FolderRole::Junk => tr("This account has no Junk folder."),
-                    FolderRole::Trash => tr("This account has no Trash folder."),
-                    FolderRole::Inbox => tr("This account has no Inbox."),
-                    _ => tr("This account has no such folder."),
-                };
-                self.say(text);
-            }
-        }
-    }
-
-    /// The Junk menu: 0 report junk, 1 not junk, 2 block sender, 3 never block sender. Outlook
-    /// reports the message to Outlook.com (Graph `reportMessage`, which also moves it); Gmail
-    /// reports it as spam (its SPAM label) and blocks or allows senders with Gmail filters; IMAP
-    /// moves the message.
-    fn junk_action(&mut self, n: usize) {
-        let Some(key) = self.selected.clone() else {
-            self.say(tr("Select a message first."));
-            return;
-        };
-        let provider = self.account(key.account).map(|a| a.provider);
-        let reports = matches!(provider, Some(Provider::Outlook | Provider::Gmail));
-        match (n, provider) {
-            (0, _) if reports => self.mark_junk(&key, true),
-            (0, _) => self.move_selected(FolderRole::Junk),
-            (1, _) if reports => self.mark_junk(&key, false),
-            (1, _) => self.move_selected(FolderRole::Inbox),
-            (2, Some(Provider::Gmail)) => self.set_sender(&key, true),
-            (3, Some(Provider::Gmail)) => self.set_sender(&key, false),
-            (2, Some(Provider::Outlook)) => self.say(tr("Microsoft's API cannot change Outlook.com's blocked senders: block this sender in Outlook.com's settings (Mail, Junk email), or make a rule that moves its messages to Junk (Move, Create a rule from this message).")),
-            (2, Some(Provider::Imap(_))) => {
-                self.say(tr("An IMAP server keeps no blocked senders: make a MailALM rule that moves this sender's messages to Junk."));
-                self.rule_from_message();
-            }
-            (_, None) => self.say(tr("Mail kept on this PC has no junk folder.")),
-            (_, _) => self.say(tr("Only a blocked sender can be unblocked: Settings, Rules lists the rules about senders.")),
-        }
-    }
-
-    fn mark_junk(&mut self, key: &MessageKey, junk: bool) {
-        let in_folder = self.boxes.account(key.account).and_then(|s| s.folder(&key.folder)).map(|f| f.role);
-        if !junk && in_folder != Some(FolderRole::Junk) {
-            self.say(tr("Only a message in Junk can be marked as not junk."));
-            return;
-        }
-        if junk && in_folder == Some(FolderRole::Junk) {
-            self.say(tr("The message is already in Junk."));
-            return;
-        }
-        let gmail = self.account(key.account).is_some_and(|a| a.provider == Provider::Gmail);
-        self.select_after_removal(key);
-        self.send(key.account, Command::Apply(Change::MarkJunk { folder: key.folder.clone(), uids: vec![key.uid], junk }));
-        self.drop_hit(key);
-        self.say(match (gmail, junk) {
-            (true, true) => tr("Reported to Gmail as spam, and moved to Spam."),
-            (true, false) => tr("Reported to Gmail as not spam, and moved back to the Inbox."),
-            (false, true) => tr("Reported to Outlook.com as junk, and moved to Junk."),
-            (false, false) => tr("Reported to Outlook.com as not junk, and moved back to the Inbox."),
-        });
-    }
-
-    /// Gmail: blocks the sender of the message (a filter to Spam, and the message reported as
-    /// spam), or makes sure its messages never go to Spam (a filter too).
-    fn set_sender(&mut self, key: &MessageKey, block: bool) {
-        let from = self
-            .boxes
-            .account(key.account)
-            .and_then(|s| s.summaries.get(&key.folder))
-            .and_then(|v| v.iter().find(|s| s.uid == key.uid))
-            .map(|s| s.from.address.trim().to_owned())
-            .filter(|a| mailalm_mime::address_is_valid(a));
-        let Some(from) = from else {
-            self.say(tr("This message has no sender address."));
-            return;
-        };
-        let in_junk = self.boxes.account(key.account).and_then(|s| s.folder(&key.folder)).is_some_and(|f| f.role == FolderRole::Junk);
-        if block {
-            self.engine.send(key.account, Command::Senders(SenderCommand::Block(from.clone())));
-            if !in_junk {
-                self.mark_junk(key, true);
-            }
-            self.say(trf!("{address} is blocked: a Gmail filter sends its messages to Spam. Settings lists the blocked senders.", address = from));
-        } else {
-            self.engine.send(key.account, Command::Senders(SenderCommand::Allow(from.clone())));
-            if in_junk {
-                self.mark_junk(key, false);
-            }
-            self.say(trf!("Gmail will never send {address}'s messages to Spam (a Gmail filter). Settings lists the allowed senders.", address = from));
-        }
-    }
-
-    fn move_to(&mut self, key: &MessageKey, to: String) {
-        self.select_after_removal(key);
-        self.send(key.account, Command::Apply(Change::Move { folder: key.folder.clone(), uids: vec![key.uid], to }));
-        self.drop_hit(key);
     }
 
     fn drop_hit(&mut self, key: &MessageKey) {
@@ -684,44 +629,6 @@ impl MailApp {
             s.hits.retain(|h| !(h.0 == key.account && h.1 == key.folder && h.2.uid == key.uid));
             s.server.retain(|h| !(h.0 == key.account && h.1 == key.folder && h.2.uid == key.uid));
         }
-    }
-
-    fn delete_selected(&mut self) {
-        let Some(key) = self.selected.clone() else {
-            self.say(tr("Select a message first."));
-            return;
-        };
-        let state = self.boxes.account(key.account);
-        let in_trash = state.and_then(|s| s.folder(&key.folder)).is_some_and(|f| f.role == FolderRole::Trash);
-        if in_trash && self.account(key.account).is_some_and(|a| a.provider == Provider::Gmail) {
-            // MailALM asks Google only for gmail.modify, which cannot delete for good.
-            self.say(tr("Gmail empties its Trash by itself after 30 days: MailALM does not delete Gmail messages for good."));
-            return;
-        }
-        let trash = state.and_then(|s| s.folder_with_role(FolderRole::Trash)).map(|f| f.path.clone());
-        match trash {
-            Some(trash) if !in_trash => self.move_to(&key, trash),
-            // In the Trash, or no Trash at all: deleted for good, after a confirmation.
-            _ => self.confirm_delete = Some(key),
-        }
-    }
-
-    fn set_flag(&mut self, flagged: bool) {
-        let Some(key) = self.selected.clone() else {
-            self.say(tr("Select a message first."));
-            return;
-        };
-        self.send(key.account, Command::Apply(Change::SetFlagged { folder: key.folder.clone(), uids: vec![key.uid], flagged }));
-        self.mark_hit(&key, |s| s.flags.flagged = flagged);
-    }
-
-    fn set_seen(&mut self, seen: bool) {
-        let Some(key) = self.selected.clone() else {
-            self.say(tr("Select a message first."));
-            return;
-        };
-        self.send(key.account, Command::Apply(Change::SetSeen { folder: key.folder.clone(), uids: vec![key.uid], seen }));
-        self.mark_hit(&key, |s| s.flags.seen = seen);
     }
 
     // ---- writing ----
@@ -745,6 +652,10 @@ impl MailApp {
     }
 
     fn reply(&mut self, all: bool, forward: bool) {
+        if self.selection.is_multiple() {
+            self.say(tr("Select only one message to answer or forward it."));
+            return;
+        }
         let Some(r) = &self.reading else {
             self.say(tr("Select a message first."));
             return;
@@ -849,6 +760,7 @@ impl MailApp {
         if self.selected.as_ref().is_some_and(|k| k.account == id) {
             self.selected = None;
             self.reading = None;
+            self.selection.clear();
         }
         self.composes.retain(|c| c.account != id);
         self.forget_sending(id);
@@ -870,6 +782,8 @@ impl eframe::App for MailApp {
         t::sync(ui.ctx());
         self.poll();
         self.mcp_tick(ui);
+        // The selection follows the message open, whoever changed it.
+        self.selection.follow(self.selected.as_ref());
         self.rebuild_list();
         self.keys(ui);
         self.title_bar(ui);
@@ -881,7 +795,11 @@ impl eframe::App for MailApp {
             Page::Mail if self.view == View::Snoozed => self.snoozed_page(ui),
             Page::Mail => {
                 self.message_list(ui);
-                self.reading_pane(ui);
+                if self.selection.is_multiple() {
+                    self.selection_pane(ui);
+                } else {
+                    self.reading_pane(ui);
+                }
             }
             Page::Settings => self.settings_page(ui),
             Page::Pim(p) => {
@@ -920,14 +838,22 @@ impl MailApp {
             return;
         }
         let (down, up, delete) = ctx.input(|i| (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::Delete)));
+        let (all, junk) = ctx.input(|i| (i.modifiers.command && i.key_pressed(Key::A), i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::J)));
         if down {
             self.move_selection(1);
         }
         if up {
             self.move_selection(-1);
         }
+        // Delete, and Ctrl+J (Report junk), act on every message selected.
         if delete && self.selected.is_some() {
             self.delete_selected();
+        }
+        if junk && self.selected.is_some() {
+            self.junk_action(0);
+        }
+        if all {
+            self.select_all();
         }
     }
 }
@@ -948,8 +874,9 @@ impl MailApp {
             Page::Pim(p) => p.title().to_owned(),
             _ => trf!("{view} · {count} unread", view = self.view_name(), count = unread),
         };
+        // The mockup's header: 4 points around 30-point buttons.
         egui::Panel::top("title-bar")
-            .exact_size(34.0)
+            .exact_size(38.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::new().fill(t::title()))
@@ -957,40 +884,48 @@ impl MailApp {
                 let bar = ui.max_rect();
                 window::title_bar_drag(ui, bar);
                 ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.add_space(12.0);
                     let (logo, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                     ui.painter().rect_filled(logo, 6.0, Color32::WHITE);
-                    ui.painter().text(logo.center(), Align2::CENTER_CENTER, "M", FontId::proportional(13.0), t::title());
-                    ui.add(egui::Label::new(RichText::new("MailALM").color(t::title_text()).strong().size(14.0)).selectable(false));
+                    ui.painter().text(logo.center(), Align2::CENTER_CENTER, "M", fonts::bold(12.0), t::title());
+                    ui.add(egui::Label::new(RichText::new("MailALM").color(t::title_text()).font(fonts::bold(14.0))).selectable(false));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        let size = vec2(44.0, 34.0);
-                        let hover = Color32::from_rgba_unmultiplied(255, 255, 255, 40);
+                        ui.add_space(4.0);
+                        let size = vec2(40.0, 30.0);
+                        let hover = Color32::from_white_alpha(40);
                         let ctx = ui.ctx().clone();
-                        if icons::button(ui, Icon::Close, size, t::title_text(), Color32::from_rgb(0xc4, 0x2b, 0x1c), tr("Close")).clicked() {
+                        if title_button(ui, Icon::Close, size, 14.0, 2.0, Color32::from_rgb(0xc4, 0x2b, 0x1c), tr("Close")).clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
-                        if icons::button(ui, Icon::Maximize, size, t::title_text(), hover, tr("Maximize or restore")).clicked() {
+                        if title_button(ui, Icon::Maximize, size, 13.0, 2.0, hover, tr("Maximize or restore")).clicked() {
                             window::toggle_maximized(&ctx);
                         }
-                        if icons::button(ui, Icon::Minimize, size, t::title_text(), hover, tr("Minimize")).clicked() {
+                        if title_button(ui, Icon::Minimize, size, 14.0, 2.0, hover, tr("Minimize")).clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                         }
-                        ui.add_space(6.0);
-                        let small = vec2(32.0, 28.0);
-                        if icons::button(ui, Icon::Sliders, small, t::title_text(), hover, tr("Settings")).clicked() {
+                        // The line between the window's buttons and MailALM's.
+                        ui.add_space(8.0);
+                        let (line, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+                        ui.painter().rect_filled(line, 0.0, Color32::from_white_alpha(77));
+                        ui.add_space(8.0);
+                        let small = vec2(32.0, 30.0);
+                        if title_button(ui, Icon::Sliders, small, 16.0, 1.8, hover, tr("Settings")).clicked() {
                             self.page = if self.page == Page::Settings { Page::Mail } else { Page::Settings };
                             self.create_menu = None;
                         }
-                        if icons::button(ui, Icon::Refresh, small, t::title_text(), hover, tr("Send and receive all")).clicked() {
+                        ui.add_space(10.0);
+                        if title_button(ui, Icon::Refresh, small, 16.0, 1.8, hover, tr("Send and receive all")).clicked() {
                             let ids: Vec<AccountId> = self.ws.accounts().iter().map(|a| a.id).collect();
                             for id in ids {
                                 self.engine.send(id, Command::SyncAll);
                             }
                             self.say(tr("Checking every account for new mail…"));
                         }
+                        ui.add_space(10.0);
                         ui.centered_and_justified(|ui| {
-                            ui.add(egui::Label::new(RichText::new(title).color(t::title_text()).size(12.0)).selectable(false).truncate());
+                            ui.add(egui::Label::new(RichText::new(title).color(t::title_text().gamma_multiply(0.92)).size(12.0)).selectable(false).truncate());
                         });
                     });
                 });
@@ -998,17 +933,72 @@ impl MailApp {
     }
 }
 
-// ---- command bar ------------------------------------------------------------------------------
-
-fn separator(ui: &mut Ui) {
-    ui.add_space(4.0);
-    let (r, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, t::line());
-    ui.add_space(4.0);
+/// A button of the title bar: its icon (`side` points, a line `width` wide in the 24 box) in
+/// white, `hover_fill` under it on hover, and its tooltip.
+fn title_button(ui: &mut Ui, icon: Icon, size: Vec2, side: f32, width: f32, hover_fill: Color32, tooltip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 6.0, hover_fill);
+    }
+    icons::paint_with(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)), icon, t::title_text(), width);
+    response.on_hover_text(tooltip)
 }
 
-fn flat(ui: &mut Ui, label: &str) -> Response {
-    ui.add(Button::new(RichText::new(label).color(t::text())).frame_when_inactive(false))
+// ---- command bar ------------------------------------------------------------------------------
+
+/// The line between groups of commands (1 x 22, 6 points on each side).
+fn separator(ui: &mut Ui) {
+    ui.add_space(2.0);
+    let (r, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, t::line());
+    ui.add_space(2.0);
+}
+
+/// A command of the bar: its 16-point icon and its label, flat until hovered.
+fn tool(ui: &mut Ui, icon: Icon, label: &str) -> Response {
+    ui.add(Button::new((icons::atom_sized(icon, 16.0), RichText::new(label).color(t::text()))).frame_when_inactive(false).gap(6.0))
+}
+
+/// Where a menu of commands is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuPlace {
+    /// In the command bar: a flat button, its icon, its label and a chevron.
+    Bar,
+    /// In the reading pane's row of actions: a framed button, its icon and its label.
+    Pane,
+    /// Inside another menu (the right-click one): a submenu.
+    Sub,
+}
+
+/// A menu of commands with its icon and label, drawn as `place` says.
+fn menu_of(ui: &mut Ui, place: MenuPlace, icon: Icon, label: &str, add_contents: impl FnOnce(&mut Ui)) -> Response {
+    match place {
+        MenuPlace::Bar => {
+            let button = Button::new((icons::atom_sized(icon, 16.0), RichText::new(label).color(t::text()), icons::atom(Icon::ChevronDown))).frame_when_inactive(false).gap(6.0);
+            egui::menu::MenuButton::from_button(button).ui(ui, add_contents).0
+        }
+        MenuPlace::Pane => {
+            let button = pane_button(icon, label);
+            egui::menu::MenuButton::from_button(button).ui(ui, add_contents).0
+        }
+        MenuPlace::Sub => ui.menu_button((icons::atom_sized(icon, 16.0), label), add_contents).response,
+    }
+}
+
+/// A button of the reading pane's row of actions: framed, raised, its 15-point icon.
+fn pane_button(icon: Icon, label: &str) -> Button<'static> {
+    let text = RichText::new(label.to_owned()).color(t::text());
+    let button = if label.is_empty() { Button::new(icons::atom_sized(icon, 15.0)) } else { Button::new((icons::atom_sized(icon, 15.0), text)) };
+    button.fill(t::raised()).stroke(Stroke::new(1.0, t::line())).corner_radius(6).gap(6.0)
+}
+
+/// A line of a menu: its icon and label; true when clicked (the menu is then closed).
+fn menu_item(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> bool {
+    let clicked = ui.add_enabled(enabled, Button::new((icons::atom_sized(icon, 16.0), label)).gap(10.0)).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
 }
 
 impl MailApp {
@@ -1024,133 +1014,47 @@ impl MailApp {
                         self.pim.commands(ui, p, &cx);
                         return;
                     }
+                    // The mockup's toolbar: 4 points between commands, 7 x 9 inside them.
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding = vec2(9.0, 7.0);
                     self.new_mail_button(ui);
                     separator(ui);
-                    if flat(ui, tr("Reply")).clicked() {
+                    if tool(ui, Icon::Reply, tr("Reply")).clicked() {
                         self.reply(false, false);
                     }
-                    if flat(ui, tr("Reply all")).clicked() {
+                    if tool(ui, Icon::ReplyAll, tr("Reply all")).clicked() {
                         self.reply(true, false);
                     }
-                    if flat(ui, tr("Forward")).clicked() {
+                    if tool(ui, Icon::Forward, tr("Forward")).clicked() {
                         self.reply(false, true);
                     }
                     separator(ui);
-                    if flat(ui, tr("Archive")).clicked() {
+                    if tool(ui, Icon::Archive, tr("Archive")).clicked() {
                         self.move_selected(FolderRole::Archive);
                     }
-                    if flat(ui, tr("Delete")).clicked() {
+                    if tool(ui, Icon::Trash, tr("Delete")).clicked() {
                         self.delete_selected();
                     }
-                    let mut junk: Option<usize> = None;
-                    let _ = ui.menu_button((tr("Junk"), icons::atom(Icon::ChevronDown)), |ui| {
-                        for (n, item) in [tr("Report junk"), tr("Not junk"), tr("Block sender"), tr("Never block sender")].into_iter().enumerate() {
-                            if ui.button(item).clicked() {
-                                junk = Some(n);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        ui.label(RichText::new(tr("Outlook: reported to Outlook.com, which moves the message.")).size(11.0).color(t::muted()));
-                        ui.label(RichText::new(tr("Gmail: reported to Gmail as spam; senders are blocked or allowed by Gmail filters.")).size(11.0).color(t::muted()));
-                        ui.label(RichText::new(tr("IMAP: moved to the server's Junk folder.")).size(11.0).color(t::muted()));
-                    });
-                    if let Some(n) = junk {
-                        self.junk_action(n);
-                    }
+                    self.junk_menu(ui, MenuPlace::Bar);
                     separator(ui);
-                    self.move_menu(ui);
-                    self.snooze_menu(ui);
-                    let mut flag: Option<bool> = None;
-                    let _ = ui.menu_button((tr("Flag"), icons::atom(Icon::ChevronDown)), |ui| {
-                        if ui.button(tr("Flag the message")).clicked() {
-                            flag = Some(true);
-                            ui.close();
-                        }
-                        if ui.button(tr("Clear the flag")).clicked() {
-                            flag = Some(false);
-                            ui.close();
-                        }
-                        ui.separator();
-                        self.follow_up_menu(ui);
-                        ui.separator();
-                        ui.label(RichText::new(tr("Categories")).color(t::faint()))
-                            .on_hover_text(tr("Setting Outlook categories and Gmail labels on a message isn't possible in MailALM yet: the search finds them (category:name)."));
-                    });
-                    if let Some(f) = flag {
-                        self.set_flag(f);
+                    self.move_menu(ui, MenuPlace::Bar);
+                    self.snooze_menu(ui, MenuPlace::Bar);
+                    self.flag_menu(ui, MenuPlace::Bar);
+                    self.more_menu(ui);
+                    // The search box takes the rest, up to 440 points, on the right.
+                    let width = (ui.available_width() - 4.0).clamp(220.0, 440.0);
+                    let gap = ui.available_width() - width;
+                    if gap > 0.0 {
+                        ui.add_space(gap);
                     }
-                    let mut more: Option<usize> = None;
-                    let _ = ui.menu_button((tr("More"), icons::atom(Icon::ChevronDown)), |ui| {
-                        for (n, item) in [tr("Mark as read"), tr("Mark as unread"), tr("Sync this folder now")].into_iter().enumerate() {
-                            if ui.button(item).clicked() {
-                                more = Some(n);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        self.export_menu(ui);
-                    });
-                    match more {
-                        Some(0) => self.set_seen(true),
-                        Some(1) => self.set_seen(false),
-                        Some(_) => {
-                            if let View::Folder(id, folder) = self.view.clone()
-                                && let Some(p) = self.folder_path(id, &folder)
-                            {
-                                self.send(id, Command::View(p));
-                            }
-                        }
-                        None => {}
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.search_bar(ui);
-                    });
+                    self.search_bar(ui, width);
                 });
             });
     }
 
-    fn move_menu(&mut self, ui: &mut Ui) {
-        let account = self.selected.as_ref().map(|k| k.account);
-        let current = self.selected.as_ref().map(|k| k.folder.clone());
-        let folders: Vec<(String, String, usize)> = account
-            .and_then(|a| self.boxes.account(a))
-            .map(|s| s.folders.iter().map(|f| (f.path.clone(), display_name(f.role, f.name()), f.depth())).collect())
-            .unwrap_or_default();
-        let mut chosen: Option<String> = None;
-        let mut make_rule = false;
-        let can_rule = account.is_some_and(|a| a != LOCAL);
-        let _ = ui.menu_button((tr("Move"), icons::atom(Icon::ChevronDown)), |ui| {
-            if folders.is_empty() {
-                ui.label(RichText::new(tr("Select a message first.")).color(t::faint()));
-                return;
-            }
-            ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                for (path, name, depth) in &folders {
-                    let label = format!("{}{}", "    ".repeat(*depth), name);
-                    if ui.add_enabled(current.as_deref() != Some(path.as_str()), Button::new(label)).clicked() {
-                        chosen = Some(path.clone());
-                        ui.close();
-                    }
-                }
-            });
-            if can_rule {
-                ui.separator();
-                if ui.button(tr("Create a rule from this message…")).on_hover_text(tr("A rule for this sender's messages, in Settings, Rules")).clicked() {
-                    make_rule = true;
-                    ui.close();
-                }
-            }
-        });
-        if let (Some(to), Some(key)) = (chosen, self.selected.clone()) {
-            self.move_to(&key, to);
-        }
-        if make_rule {
-            self.rule_from_message();
-        }
-    }
-
-    /// "New mail", with the focused account's name under it, and its arrow.
+    /// "New mail", with the focused account's name under it, and its arrow. Its width follows its
+    /// texts, measured in the language shown (the mockup's: 12 points, the 16-point plus, 8
+    /// points, the texts, 12 points; then the 27-point arrow).
     fn new_mail_button(&mut self, ui: &mut Ui) {
         let action = self.ws.new_mail();
         let sender = match action {
@@ -1160,29 +1064,30 @@ impl MailApp {
         let (main, arrow) = ui
             .scope(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let h = 38.0;
-                let (main_rect, main) = ui.allocate_exact_size(vec2(122.0, h), Sense::click());
-                let (arrow_rect, arrow) = ui.allocate_exact_size(vec2(26.0, h), Sense::click());
+                let ink = t::on_accent();
+                let title = ui.painter().layout_no_wrap(tr("New mail").to_owned(), fonts::semibold(13.0), ink);
+                let under = sender.as_ref().map(|name| ui.painter().layout_no_wrap(name.clone(), fonts::regular(11.0), ink));
+                // A very long account name is cut, not the button made huge.
+                let text_width = under.as_ref().map_or(0.0, |g| g.size().x).min(220.0).max(title.size().x);
+                let text_height = title.size().y + under.as_ref().map_or(0.0, |g| g.size().y);
+                let h = (text_height + 6.0).max(38.0);
+                let (main_rect, main) = ui.allocate_exact_size(vec2(12.0 + 16.0 + 8.0 + text_width.ceil() + 12.0, h), Sense::click());
+                let (arrow_rect, arrow) = ui.allocate_exact_size(vec2(27.0, h), Sense::click());
                 let p = ui.painter();
                 let fill = |r: &Response| if r.hovered() { t::accent_text() } else { t::accent() };
                 p.rect_filled(main_rect, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, fill(&main));
                 p.rect_filled(arrow_rect, CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 }, fill(&arrow));
-                p.line_segment(
-                    [arrow_rect.left_top() + vec2(0.0, 6.0), arrow_rect.left_bottom() - vec2(0.0, 6.0)],
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 70)),
-                );
-                icons::paint(p, Rect::from_center_size(pos2(main_rect.left() + 16.0, main_rect.center().y), Vec2::splat(14.0)), Icon::Plus, t::on_accent());
-                let text_x = main_rect.left() + 30.0;
-                match &sender {
-                    Some(name) => {
-                        p.text(pos2(text_x, main_rect.center().y - 7.0), Align2::LEFT_CENTER, tr("New mail"), FontId::proportional(13.5), t::on_accent());
-                        p.text(pos2(text_x, main_rect.center().y + 8.0), Align2::LEFT_CENTER, name, FontId::proportional(11.0), t::on_accent());
-                    }
-                    None => {
-                        p.text(pos2(text_x, main_rect.center().y), Align2::LEFT_CENTER, tr("New mail"), FontId::proportional(13.5), t::on_accent());
-                    }
+                p.line_segment([arrow_rect.left_top(), arrow_rect.left_bottom()], Stroke::new(1.0, Color32::from_black_alpha(64)));
+                icons::paint(p, Rect::from_center_size(pos2(main_rect.left() + 20.0, main_rect.center().y), Vec2::splat(16.0)), Icon::Plus, ink);
+                let text_x = main_rect.left() + 36.0;
+                let top = main_rect.center().y - text_height / 2.0;
+                let under_height = under.as_ref().map_or(0.0, |g| g.size().y);
+                p.galley(pos2(text_x, top), title, ink);
+                if let Some(g) = under {
+                    let clip = Rect::from_min_max(pos2(text_x, main_rect.top()), pos2(main_rect.right() - 12.0, main_rect.bottom()));
+                    p.with_clip_rect(clip).galley(pos2(text_x, top + text_height - under_height), g, ink);
                 }
-                icons::paint(p, Rect::from_center_size(arrow_rect.center(), Vec2::splat(14.0)), Icon::ChevronDown, t::on_accent());
+                icons::paint_with(p, Rect::from_center_size(arrow_rect.center(), Vec2::splat(13.0)), Icon::ChevronDown, ink, 2.2);
                 (main, arrow)
             })
             .inner;
@@ -1336,29 +1241,105 @@ fn menu_row(ui: &mut Ui, dot: Option<Color32>, label: &str, detail: &str, right:
 
 // ---- folder pane ------------------------------------------------------------------------------
 
-fn section(ui: &mut Ui, text: &str) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(text).size(11.0).strong().color(t::faint()));
-    ui.add_space(2.0);
+/// A text spaced out as the mockups' small capitals titles are (`letter-spacing: .05em` to
+/// `.06em`), placed at `pos` by `anchor`. Gives where it was drawn.
+fn spaced(painter: &Painter, pos: Pos2, anchor: Align2, text: &str, font: FontId, color: Color32) -> Rect {
+    let spacing = font.size * 0.06;
+    let job = LayoutJob::single_section(text.to_owned(), TextFormat { font_id: font, extra_letter_spacing: spacing, color, ..TextFormat::default() });
+    let galley = painter.layout_job(job);
+    let rect = anchor.anchor_size(pos, galley.size());
+    painter.galley(rect.min, galley, color);
+    rect
 }
 
-/// A folder line: `indent` from the left, selected or not, with its count on the right.
+/// A title of the folder pane ("FAVORITES", "SEARCH FOLDERS"): 11 points, semibold, spaced out.
+fn section(ui: &mut Ui, text: &str) {
+    ui.add_space(6.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    spaced(&ui.painter_at(rect), pos2(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, text, fonts::semibold(11.0), t::faint());
+}
+
+/// A folder line with the folder icon: `indent` from the left, selected or not, with its count
+/// on the right.
 fn folder_row(ui: &mut Ui, indent: f32, selected: bool, label: &str, count: u32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    folder_line(ui, FolderLine { indent, selected, icon: Icon::Folder, label, count, ..FolderLine::default() })
+}
+
+/// What a line of the folder pane shows.
+struct FolderLine<'a> {
+    /// Where its icon starts, from the line's left.
+    indent: f32,
+    selected: bool,
+    icon: Icon,
+    label: &'a str,
+    /// Its unread messages (none: 0), in the accent colour.
+    count: u32,
+    /// Semibold (a folder with unread messages, the unified inbox).
+    strong: bool,
+    /// The line's height (28: a folder; 32: a favourite) and its icon's size.
+    height: f32,
+    icon_size: f32,
+    /// The colour dots of the accounts it covers (the unified inbox), before its count.
+    dots: Vec<Color32>,
+    /// The count drawn as a filled badge (the unified inbox's).
+    badge: bool,
+}
+
+impl Default for FolderLine<'_> {
+    fn default() -> Self {
+        Self { indent: 10.0, selected: false, icon: Icon::Folder, label: "", count: 0, strong: false, height: 28.0, icon_size: 15.0, dots: Vec::new(), badge: false }
+    }
+}
+
+/// A line of the folder pane, as the mockup draws them: icon, name, count; the current one on the
+/// selection colour.
+fn folder_line(ui: &mut Ui, l: FolderLine<'_>) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), l.height), Sense::click());
     let p = ui.painter_at(rect);
-    if selected {
+    if l.selected {
         p.rect_filled(rect, 6.0, t::sel());
     } else if response.hovered() {
         p.rect_filled(rect, 6.0, t::raised());
     }
-    let count_left = if count > 0 {
-        p.text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(12.5), t::accent_text()).left() - 6.0
-    } else {
-        rect.right() - 6.0
-    };
-    p.with_clip_rect(Rect::from_min_max(rect.min, pos2(count_left, rect.bottom())))
-        .text(pos2(rect.left() + indent, rect.center().y), Align2::LEFT_CENTER, label, FontId::proportional(13.0), t::text());
+    let y = rect.center().y;
+    let mut right = rect.right() - 10.0;
+    if l.count > 0 {
+        let text = l.count.to_string();
+        if l.badge {
+            let galley = p.layout_no_wrap(text, fonts::regular(11.0), t::on_accent());
+            let w = (galley.size().x + 12.0).max(20.0);
+            let badge = Rect::from_min_max(pos2(right - w, y - 8.0), pos2(right, y + 8.0));
+            p.rect_filled(badge, 8.0, t::accent());
+            p.galley(badge.center() - galley.size() / 2.0, galley, t::on_accent());
+            right = badge.left() - 8.0;
+        } else {
+            right = p.text(pos2(right, y), Align2::RIGHT_CENTER, text, fonts::regular(13.0), t::accent_text()).left() - 8.0;
+        }
+    }
+    for c in l.dots.iter().rev() {
+        p.circle_filled(pos2(right - 3.5, y), 3.5, *c);
+        right -= 10.0;
+    }
+    let icon_rect = Rect::from_min_size(pos2(rect.left() + l.indent, y - l.icon_size / 2.0), Vec2::splat(l.icon_size));
+    icons::paint_with(&p, icon_rect, l.icon, t::text(), 1.8);
+    let font = if l.strong { fonts::semibold(13.0) } else { fonts::regular(13.0) };
+    p.with_clip_rect(Rect::from_min_max(rect.min, pos2(right, rect.bottom()))).text(pos2(icon_rect.right() + 8.0, y), Align2::LEFT_CENTER, l.label, font, t::text());
     response
+}
+
+/// A folder's icon, by its role (the mockup's: inbox, file, send, archive, alert, trash), the
+/// clock for the folder snoozed messages wait in.
+fn folder_icon(f: &mailalm_model::Folder) -> Icon {
+    match f.role {
+        FolderRole::Inbox => Icon::Inbox,
+        FolderRole::Drafts => Icon::File,
+        FolderRole::Sent => Icon::Send,
+        FolderRole::Archive => Icon::Archive,
+        FolderRole::Junk => Icon::Alert,
+        FolderRole::Trash => Icon::Trash,
+        FolderRole::Other if mailalm_model::later::is_snooze_folder(f) => Icon::Clock,
+        FolderRole::Other => Icon::Folder,
+    }
 }
 
 /// The name a folder is shown with: the usual ones in the interface's language, the others as the
@@ -1392,60 +1373,97 @@ impl MailApp {
             .resizable(true)
             .default_size(FOLDERS_WIDTH)
             .size_range(200.0..=420.0)
-            .frame(Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(8, 8)))
+            .frame(Frame::new().fill(t::panel()))
             .show(ui, |ui| {
-                egui::Panel::bottom("modules").resizable(false).frame(Frame::new().inner_margin(Margin::symmetric(0, 6))).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let pages = [(tr("Mail"), Page::Mail), (tr("Calendar"), Page::Pim(PimPage::Calendar)), (tr("Contacts"), Page::Pim(PimPage::Contacts)), (tr("Tasks"), Page::Pim(PimPage::Tasks))];
-                        for (label, page) in pages {
-                            let active = self.page == page || (page == Page::Mail && self.page == Page::Settings);
-                            if ui.add(Button::selectable(active, label)).clicked() && !active {
-                                self.page = page;
-                                self.create_menu = None;
-                            }
+                // Mail, Calendar, Contacts, Tasks: 40 x 36 icons spread along the bottom.
+                egui::Panel::bottom("modules").resizable(false).frame(Frame::new().fill(t::panel()).inner_margin(Margin::same(8))).show(ui, |ui| {
+                    let pages = [
+                        (tr("Mail"), Icon::Mail, Page::Mail),
+                        (tr("Calendar"), Icon::Calendar, Page::Pim(PimPage::Calendar)),
+                        (tr("Contacts"), Icon::Users, Page::Pim(PimPage::Contacts)),
+                        (tr("Tasks"), Icon::Tasks, Page::Pim(PimPage::Tasks)),
+                    ];
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+                    let step = row.width() / pages.len() as f32;
+                    for (n, (label, icon, page)) in pages.into_iter().enumerate() {
+                        let active = self.page == page || (page == Page::Mail && self.page == Page::Settings);
+                        let rect = Rect::from_center_size(pos2(row.left() + step * (n as f32 + 0.5), row.center().y), vec2(40.0, 36.0));
+                        let response = ui.interact(rect, ui.id().with(("mailalm-module", n)), Sense::click()).on_hover_text(label);
+                        if active {
+                            ui.painter().rect_filled(rect, 8.0, t::sel());
+                        } else if response.hovered() {
+                            ui.painter().rect_filled(rect, 8.0, t::raised());
                         }
-                    });
+                        let color = if active { t::accent_text() } else { t::muted() };
+                        icons::paint_with(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(19.0)), icon, color, 1.8);
+                        if response.clicked() && !active {
+                            self.page = page;
+                            self.create_menu = None;
+                        }
+                    }
                 });
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    if let Page::Pim(p) = self.page {
-                        let cx = Ctx { ws: &self.ws, engine: &self.engine };
-                        self.pim.sidebar(ui, p, &cx);
-                        return;
-                    }
-                    if self.ws.accounts().is_empty() {
-                        section(ui, tr("ACCOUNTS"));
-                        if ui.button(tr("Add an account…")).clicked() {
-                            self.form = Some(AccountForm::new());
-                        }
-                        self.local_pane(ui);
-                        return;
-                    }
-                    if self.ws.unified_available() {
-                        section(ui, tr("FAVORITES"));
-                        let unread: u32 = self.ws.accounts().iter().filter_map(|a| self.boxes.account(a.id)).map(|s| s.unread_inbox()).sum();
-                        if folder_row(ui, 10.0, self.view == View::Unified, tr("Unified inbox"), unread).clicked() {
-                            self.focus_unified();
-                        }
-                        if folder_row(ui, 10.0, self.view == View::Flagged, tr("Flagged, all accounts"), 0).clicked() {
-                            self.ws.focus_unified();
-                            self.set_view(View::Flagged);
-                        }
-                    }
-                    let ids: Vec<AccountId> = self.ws.accounts().iter().map(|a| a.id).collect();
-                    for id in ids {
-                        self.account_block(ui, id);
-                    }
-                    self.saved_searches_pane(ui);
-                    let snoozed: usize = self.boxes.accounts.values().map(|s| s.snoozed.len() + s.follow_ups.len()).sum();
-                    section(ui, tr("LATER"));
-                    let count = u32::try_from(snoozed).unwrap_or(u32::MAX);
-                    if folder_row(ui, 10.0, self.view == View::Snoozed, tr("Snoozed and follow-ups"), count).clicked() {
-                        self.open_snoozed();
-                    }
-                    self.local_pane(ui);
+                    Frame::new().inner_margin(Margin::symmetric(8, 10)).show(ui, |ui| self.folder_list(ui));
                 });
             });
+    }
+
+    /// The favourites, the accounts and their folders, the search folders, Later, and the mail
+    /// on this PC (or the agenda's own list).
+    fn folder_list(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        if let Page::Pim(p) = self.page {
+            let cx = Ctx { ws: &self.ws, engine: &self.engine };
+            self.pim.sidebar(ui, p, &cx);
+            return;
+        }
+        if self.ws.accounts().is_empty() {
+            section(ui, tr("ACCOUNTS"));
+            if ui.button(tr("Add an account…")).clicked() {
+                self.form = Some(AccountForm::new());
+            }
+            self.local_pane(ui);
+            return;
+        }
+        if self.ws.unified_available() {
+            section(ui, tr("FAVORITES"));
+            let unread: u32 = self.ws.accounts().iter().filter_map(|a| self.boxes.account(a.id)).map(|s| s.unread_inbox()).sum();
+            let dots: Vec<Color32> = self.ws.accounts().iter().map(|a| t::account(a.color)).collect();
+            let unified = FolderLine {
+                selected: self.view == View::Unified,
+                icon: Icon::Inbox,
+                label: tr("Unified inbox"),
+                count: unread,
+                strong: true,
+                height: 32.0,
+                icon_size: 16.0,
+                dots,
+                badge: true,
+                ..FolderLine::default()
+            };
+            if folder_line(ui, unified).clicked() {
+                self.focus_unified();
+            }
+            let flagged = FolderLine { selected: self.view == View::Flagged, icon: Icon::Flag, label: tr("Flagged, all accounts"), height: 32.0, icon_size: 16.0, ..FolderLine::default() };
+            if folder_line(ui, flagged).clicked() {
+                self.ws.focus_unified();
+                self.set_view(View::Flagged);
+            }
+        }
+        let ids: Vec<AccountId> = self.ws.accounts().iter().map(|a| a.id).collect();
+        for id in ids {
+            self.account_block(ui, id);
+        }
+        ui.add_space(8.0);
+        self.saved_searches_pane(ui);
+        let snoozed: usize = self.boxes.accounts.values().map(|s| s.snoozed.len() + s.follow_ups.len()).sum();
+        section(ui, tr("LATER"));
+        let count = u32::try_from(snoozed).unwrap_or(u32::MAX);
+        let later = FolderLine { selected: self.view == View::Snoozed, icon: Icon::Clock, label: tr("Snoozed and follow-ups"), count, ..FolderLine::default() };
+        if folder_line(ui, later).clicked() {
+            self.open_snoozed();
+        }
+        self.local_pane(ui);
     }
 
     /// An account: its header (click: focus, expand, collapse the others), then its folders when
@@ -1458,23 +1476,27 @@ impl MailApp {
         let state = self.boxes.account(id);
         let unread = state.map_or(0, |s| s.unread_inbox());
         let (link, detail) = state.map_or((Link::Idle, String::new()), |s| (s.link, s.link_detail.clone()));
+        // The mockup's account block: 8 points above it, a 3-point line of the account's colour on
+        // its left, and, open, the raised background behind its header and its folders.
         ui.add_space(6.0);
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+        let top = ui.cursor().top();
+        let background = ui.painter().add(Shape::Noop);
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
         let p = ui.painter_at(rect);
-        if expanded {
-            p.rect_filled(rect, 4.0, t::panel2());
-        } else if response.hovered() {
-            p.rect_filled(rect, 4.0, t::raised());
+        if !expanded && response.hovered() {
+            p.rect_filled(rect, 2.0, t::raised());
         }
-        p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1.0, color);
         let chevron = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
-        icons::paint(&p, Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), Vec2::splat(12.0)), chevron, t::muted());
-        let name_rect = p.text(pos2(rect.left() + 28.0, rect.top() + 13.0), Align2::LEFT_CENTER, &name, FontId::proportional(13.5), t::text());
-        p.circle_filled(pos2(name_rect.right() + 8.0, name_rect.center().y), 3.5, link_color(link));
-        p.text(pos2(rect.left() + 28.0, rect.top() + 29.0), Align2::LEFT_CENTER, &address, FontId::proportional(11.0), t::faint());
-        if unread > 0 {
-            p.text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, unread.to_string(), FontId::proportional(13.0), t::accent_text());
-        }
+        icons::paint(&p, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(14.0)), chevron, t::text());
+        let unread_left = if unread > 0 {
+            p.text(pos2(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, unread.to_string(), fonts::semibold(13.0), t::accent_text()).left() - 8.0
+        } else {
+            rect.right() - 8.0
+        };
+        let text = p.with_clip_rect(Rect::from_min_max(rect.min, pos2(unread_left, rect.bottom())));
+        let name_rect = text.text(pos2(rect.left() + 33.0, rect.top() + 16.0), Align2::LEFT_CENTER, &name, fonts::semibold(13.0), t::text());
+        text.circle_filled(pos2(name_rect.right() + 8.0, name_rect.center().y), 3.5, link_color(link));
+        text.text(pos2(rect.left() + 33.0, rect.top() + 33.0), Align2::LEFT_CENTER, &address, fonts::regular(11.0), t::faint());
         let status = match link {
             Link::Online => trf!("Connected to {detail}", detail = detail),
             Link::Connecting => detail.clone(),
@@ -1494,25 +1516,38 @@ impl MailApp {
             }
         }
         if expanded {
-            let folders: Vec<(String, String, usize, u32)> = self
+            let folders: Vec<(String, String, usize, u32, Icon)> = self
                 .boxes
                 .account(id)
-                .map(|s| s.folders.iter().map(|f| (f.path.clone(), display_name(f.role, f.name()), f.depth(), f.unread)).collect())
+                .map(|s| s.folders.iter().map(|f| (f.path.clone(), display_name(f.role, f.name()), f.depth(), f.unread, folder_icon(f))).collect())
                 .unwrap_or_default();
-            if folders.is_empty() {
-                ui.label(RichText::new(tr("  Waiting for the server…")).size(12.0).color(t::faint()));
-            }
             let current = match &self.view {
                 View::Folder(v, folder) if *v == id => self.folder_path(id, folder),
                 _ => None,
             };
-            for (path, label, depth, unread) in folders {
-                let selected = current.as_deref() == Some(path.as_str());
-                if folder_row(ui, 30.0 + 14.0 * depth as f32, selected, &label, unread).clicked() {
-                    self.set_view(View::Folder(id, Some(path)));
+            let mut open: Option<String> = None;
+            // The folders: 4 points in from the block, 26 before their icon.
+            Frame::new().inner_margin(Margin { left: 7, right: 4, top: 0, bottom: 6 }).show(ui, |ui| {
+                if folders.is_empty() {
+                    ui.label(RichText::new(tr("  Waiting for the server…")).size(12.0).color(t::faint()));
                 }
+                for (path, label, depth, unread, icon) in &folders {
+                    let selected = current.as_deref() == Some(path.as_str());
+                    let line = FolderLine { indent: 26.0 + 14.0 * *depth as f32, selected, icon: *icon, label, count: *unread, strong: *unread > 0, ..FolderLine::default() };
+                    if folder_line(ui, line).clicked() {
+                        open = Some(path.clone());
+                    }
+                }
+            });
+            if let Some(path) = open {
+                self.set_view(View::Folder(id, Some(path)));
             }
         }
+        let block = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), ui.min_rect().bottom().max(rect.bottom())));
+        if expanded {
+            ui.painter().set(background, Shape::rect_filled(block, 2.0, t::panel2()));
+        }
+        ui.painter().rect_filled(Rect::from_min_size(block.min, vec2(3.0, block.height())), 1.0, color);
     }
 }
 
@@ -1553,7 +1588,13 @@ impl MailApp {
         };
         // Search results always show their account's colour (a server's hits most of all).
         let mark_accounts = (self.ws.unified_available() && !matches!(self.view, View::Folder(..))) || self.view == View::Search;
-        let mut clicked: Option<MessageKey> = None;
+        let mut clicked: Option<(MessageKey, selection::Click)> = None;
+        let mut right_clicked: Option<MessageKey> = None;
+        // The rows shown, for their right-click menu (drawn once the list has its borrows back).
+        let mut shown: Vec<Response> = Vec::new();
+        let mut new_filter: Option<listing::Filter> = None;
+        let mut new_sort: Option<listing::Sort> = None;
+        let (filter, sort) = (self.filter, self.sort);
         // Resizable: the line between the list and the reading pane is a splitter.
         egui::Panel::left("messages")
             .resizable(true)
@@ -1561,18 +1602,32 @@ impl MailApp {
             .size_range(300.0..=720.0)
             .frame(Frame::new().fill(t::panel2()))
             .show(ui, |ui| {
-                Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().rect_filled(r, 3.0, swatch);
-                        ui.add(egui::Label::new(RichText::new(title).size(17.0).strong()).truncate());
+                Frame::new().inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 0 }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    list_title(ui, &title, &subtitle, swatch);
+                    // Where the mockup's Focused and Other tabs stand: their line.
+                    ui.add_space(10.0);
+                    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(line, 0.0, t::line());
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for f in listing::Filter::ALL {
+                            if chip(ui, tr(f.label()), filter == f).clicked() && filter != f {
+                                new_filter = Some(f);
+                            }
+                        }
+                        if let Some(s) = sort_menu(ui, sort) {
+                            new_sort = Some(s);
+                        }
                     });
-                    ui.label(RichText::new(subtitle).size(12.0).color(t::faint()));
+                    ui.add_space(8.0);
                 });
                 if self.list.rows.is_empty() {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| {
                         let text = match &self.view {
+                            _ if self.filter != listing::Filter::All => tr("No message matches this filter."),
                             View::Search => tr("Nothing found in the cached mail."),
                             View::Flagged => tr("No flagged message."),
                             _ => tr("No message here yet."),
@@ -1582,11 +1637,14 @@ impl MailApp {
                     return;
                 }
                 let total = self.list.tops.last().copied().unwrap_or(0.0);
+                let modifiers = ui.input(|i| i.modifiers);
+                let how = selection::Click::of(modifiers.command || modifiers.ctrl, modifiers.shift);
                 ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
                     ui.set_min_height(total);
                     let origin = ui.max_rect().min;
                     let width = ui.available_width();
-                    let first = self.list.tops.partition_point(|y| *y + ROW_HEIGHT < viewport.min.y);
+                    // The first row whose bottom is in sight (`tops[i + 1]` is row i's bottom).
+                    let first = self.list.tops.get(1..).map_or(0, |bottoms| bottoms.partition_point(|bottom| *bottom <= viewport.min.y));
                     for i in first..self.list.rows.len() {
                         let top = self.list.tops[i];
                         if top > viewport.max.y {
@@ -1594,87 +1652,215 @@ impl MailApp {
                         }
                         let height = self.list.tops.get(i + 1).copied().unwrap_or(top) - top;
                         let rect = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, height));
+                        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
                         match self.list.rows[i] {
                             Row::Group(g) => {
-                                ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, g.label(), FontId::proportional(11.0), t::faint());
+                                // The mockup's group title: 6 x 14 points around 11-point capitals.
+                                spaced(&painter, pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, g.label(), fonts::semibold(11.0), t::faint());
+                                painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, t::line()));
                             }
                             Row::Heading(text) => {
-                                ui.painter().rect_filled(rect, 0.0, t::raised());
-                                ui.painter().text(pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, tr(text), FontId::proportional(11.0), t::accent_text());
+                                painter.rect_filled(rect, 0.0, t::raised());
+                                spaced(&painter, pos2(rect.left() + 14.0, rect.center().y), Align2::LEFT_CENTER, tr(text), fonts::semibold(11.0), t::accent_text());
+                                painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, t::line()));
                             }
-                            Row::Message { source, pos } => {
+                            Row::Message { source, pos, no_reply } => {
                                 let Some((account, folder, s)) = self.lookup(&self.list.sources, source, pos) else { continue };
                                 let key = MessageKey { account, folder: folder.to_owned(), uid: s.uid };
                                 let response = ui.interact(rect, ui.scope_id().with(("mailalm-row", account.0, folder, s.uid)), Sense::click());
-                                let selected = self.selected.as_ref() == Some(&key);
+                                let selected = self.selection.contains(&key) || self.selected.as_ref() == Some(&key);
                                 let stripe = mark_accounts.then(|| self.color_of(account));
-                                message_row(ui.painter(), rect, s, selected, response.hovered(), stripe);
+                                message_row(&painter, rect, s, RowLook { selected, hovered: response.hovered(), stripe, no_reply });
                                 if response.clicked() {
-                                    clicked = Some(key);
+                                    clicked = Some((key.clone(), how));
                                 }
+                                if response.secondary_clicked() {
+                                    right_clicked = Some(key);
+                                }
+                                shown.push(response);
                             }
                         }
                     }
                 });
             });
-        if let Some(k) = clicked {
+        if let Some(f) = new_filter {
+            self.filter = f;
+        }
+        if let Some(s) = new_sort {
+            self.sort = s;
+        }
+        if let Some((k, how)) = clicked {
+            let current = self.selection.click(k, how, &self.list.order);
+            self.open_current(current);
+        }
+        // A right-click on a message outside the selection selects it first (as Outlook); on one
+        // of the selection, the menu acts on all of it.
+        if let Some(k) = right_clicked
+            && self.selection.context(&k)
+        {
+            self.select(k);
+        }
+        for response in &shown {
+            response.context_menu(|ui| self.message_menu(ui));
+        }
+    }
+
+    /// After a click in the list: the message to show as the current one. Alone, it opens (and
+    /// is marked read); one of several, it is only the current one (the pane shows the
+    /// selection); none, the pane is empty.
+    fn open_current(&mut self, current: Option<MessageKey>) {
+        match current {
+            None => {
+                self.selected = None;
+                self.reading = None;
+            }
+            Some(k) if self.selection.is_multiple() => {
+                self.selected = Some(k);
+                self.reading = None;
+            }
+            Some(k) => self.select(k),
+        }
+    }
+
+    /// Ctrl+A: every message of the list.
+    fn select_all(&mut self) {
+        let order = self.list.order.clone();
+        self.selection.all(&order);
+        if self.selection.is_multiple() {
+            let current = self.selected.clone().filter(|k| order.contains(k)).or_else(|| order.first().cloned());
+            self.open_current(current);
+        } else if let Some(k) = order.first().cloned() {
             self.select(k);
         }
     }
 }
 
-fn message_row(painter: &Painter, rect: Rect, m: &Summary, selected: bool, hovered: bool, stripe: Option<Color32>) {
-    let p = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-    if selected {
+/// The list's title (17 points, bold) after its colour, and its subtitle on the same line.
+fn list_title(ui: &mut Ui, title: &str, subtitle: &str, swatch: Color32) {
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let p = ui.painter_at(row);
+    let y = row.center().y;
+    p.rect_filled(Rect::from_center_size(pos2(row.left() + 5.0, y), Vec2::splat(10.0)), 3.0, swatch);
+    let x = row.left() + 18.0;
+    let head = p.layout_no_wrap(title.to_owned(), fonts::bold(17.0), t::text());
+    let head_width = head.size().x.min(row.right() - x);
+    let head_height = head.size().y;
+    p.with_clip_rect(Rect::from_min_max(pos2(x, row.top()), pos2(x + head_width, row.bottom()))).galley(pos2(x, y - head_height / 2.0), head, t::text());
+    let sub_x = x + head_width + 8.0;
+    if !subtitle.is_empty() && sub_x < row.right() {
+        let sub = p.layout_no_wrap(subtitle.to_owned(), fonts::regular(12.0), t::faint());
+        let sub_height = sub.size().y;
+        p.galley(pos2(sub_x, y - sub_height / 2.0), sub, t::faint());
+    }
+    // Cut when the list is narrow: the whole of it on hover.
+    if !subtitle.is_empty() {
+        response.on_hover_text(format!("{title} · {subtitle}"));
+    }
+}
+
+/// A quick filter's chip: 12 points, rounded; the one chosen in the accent colours.
+fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), fonts::regular(12.0), Color32::PLACEHOLDER);
+    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 22.0, 24.0), Sense::click());
+    let (fill, line, ink) = if on {
+        (t::sel(), t::accent(), t::accent_text())
+    } else if response.hovered() {
+        (t::raised(), t::line(), t::text())
+    } else {
+        (Color32::TRANSPARENT, t::line(), t::muted())
+    };
+    ui.painter().rect(rect, 12.0, fill, Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    let size = galley.size();
+    ui.painter().galley(rect.center() - size / 2.0, galley, ink);
+    response
+}
+
+/// "By date ▾", on the right of the chips: the list's order. Gives the order chosen.
+fn sort_menu(ui: &mut Ui, sort: listing::Sort) -> Option<listing::Sort> {
+    let galley = ui.painter().layout_no_wrap(sort.label().to_owned(), fonts::regular(12.0), Color32::PLACEHOLDER);
+    let width = galley.size().x + 4.0 + 12.0;
+    // Pushed to the right when the line has room for it.
+    let room = ui.available_width() - width;
+    if room > 0.0 {
+        ui.add_space(room);
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click());
+    let ink = if response.hovered() { t::text() } else { t::muted() };
+    let size = galley.size();
+    ui.painter().galley(pos2(rect.left(), rect.center().y - size.y / 2.0), galley, ink);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(rect.right() - 6.0, rect.center().y), Vec2::splat(12.0)), Icon::ChevronDown, ink);
+    let mut chosen = None;
+    egui::Popup::menu(&response).show(|ui| {
+        for s in listing::Sort::ALL {
+            if ui.add(Button::selectable(sort == s, s.label())).clicked() {
+                chosen = Some(s);
+                ui.close();
+            }
+        }
+    });
+    chosen
+}
+
+/// How a message's line is drawn.
+struct RowLook {
+    selected: bool,
+    hovered: bool,
+    /// The account's colour on the left (lists of several accounts).
+    stripe: Option<Color32>,
+    /// The chip "No reply yet" under it.
+    no_reply: bool,
+}
+
+/// A message's line, as the mockup draws it: 3 points of the account's colour, 9 points, the
+/// 32-point avatar, 10 points, then the sender and time, the subject with its clip and flag, the
+/// preview, and the chip of a follow-up without an answer; a line under it.
+fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
+    if look.selected {
         p.rect_filled(rect, 0.0, t::sel());
-    } else if hovered {
+    } else if look.hovered {
         p.rect_filled(rect, 0.0, t::raised());
     }
-    if let Some(c) = stripe {
+    if let Some(c) = look.stripe {
         p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 0.0, c);
     }
-    p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t::line()));
+    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, t::line()));
     let unread = !m.flags.seen;
     let from = m.from.display();
-    let avatar = pos2(rect.left() + 27.0, rect.top() + 24.0);
+    let avatar = pos2(rect.left() + 28.0, rect.top() + 25.0);
     p.circle_filled(avatar, 16.0, avatar_color(&m.from.address));
-    p.text(avatar, Align2::CENTER_CENTER, initials(from), FontId::proportional(12.0), Color32::WHITE);
-    if unread {
-        p.circle_filled(pos2(rect.left() + 7.0, rect.top() + 14.0), 3.0, t::accent_text());
-    }
+    p.text(avatar, Align2::CENTER_CENTER, initials(from), fonts::semibold(12.0), Color32::WHITE);
 
-    let x = rect.left() + 52.0;
-    let accent = if unread { t::accent_text() } else { t::text() };
-    let time_rect = p.text(pos2(rect.right() - 12.0, rect.top() + 14.0), Align2::RIGHT_CENTER, time::short(m.date), FontId::proportional(12.0), if unread { t::accent_text() } else { t::faint() });
-    let clip = |right: f32| -> Painter { p.with_clip_rect(Rect::from_min_max(pos2(x, rect.top()), pos2(right, rect.bottom())).intersect(p.clip_rect())) };
-    let from_font = if unread { FontId::proportional(13.5) } else { FontId::proportional(13.0) };
-    clip(time_rect.left() - 8.0).text(pos2(x, rect.top() + 14.0), Align2::LEFT_CENTER, from, from_font, t::text());
-    let mut marks = String::new();
-    if m.has_attachments {
-        marks.push('📎');
-    }
+    let x = rect.left() + 54.0;
+    let right = rect.right() - 12.0;
+    let (line1, line2, line3) = (rect.top() + 18.0, rect.top() + 37.0, rect.top() + 55.5);
+    let weight = |size: f32| if unread { fonts::semibold(size) } else { fonts::regular(size) };
+    let clip = |to: f32| -> Painter { p.with_clip_rect(Rect::from_min_max(pos2(x, rect.top()), pos2(to, rect.bottom())).intersect(p.clip_rect())) };
+    let time_rect = p.text(pos2(right, line1), Align2::RIGHT_CENTER, time::short(m.date), weight(12.0), if unread { t::accent_text() } else { t::faint() });
+    clip(time_rect.left() - 8.0).text(pos2(x, line1), Align2::LEFT_CENTER, from, weight(13.0), t::text());
+    // The flag, then the clip on its left, at the end of the subject's line.
+    let mut marks_left = right;
     if m.flags.flagged {
-        marks.push('⚑');
+        icons::paint(p, Rect::from_min_size(pos2(marks_left - 13.0, line2 - 6.5), Vec2::splat(13.0)), Icon::Flag, t::danger());
+        marks_left -= 19.0;
     }
-    let marks_left = if marks.is_empty() {
-        rect.right() - 12.0
-    } else {
-        let color = if m.flags.flagged { t::danger() } else { t::faint() };
-        p.text(pos2(rect.right() - 12.0, rect.top() + 32.0), Align2::RIGHT_CENTER, &marks, FontId::proportional(12.0), color).left() - 6.0
-    };
+    if m.has_attachments {
+        icons::paint(p, Rect::from_min_size(pos2(marks_left - 13.0, line2 - 6.5), Vec2::splat(13.0)), Icon::Clip, t::faint());
+        marks_left -= 19.0;
+    }
     let subject = if m.subject.is_empty() { tr("(no subject)") } else { m.subject.as_str() };
-    clip(marks_left).text(pos2(x, rect.top() + 32.0), Align2::LEFT_CENTER, subject, FontId::proportional(13.0), accent);
-    clip(rect.right() - 12.0).text(pos2(x, rect.top() + 49.0), Align2::LEFT_CENTER, &m.preview, FontId::proportional(12.0), t::faint());
+    clip(marks_left).text(pos2(x, line2), Align2::LEFT_CENTER, subject, weight(13.0), if unread { t::accent_text() } else { t::text() });
+    clip(right).text(pos2(x, line3), Align2::LEFT_CENTER, &m.preview, fonts::regular(12.0), t::faint());
+    if look.no_reply {
+        let text = p.layout_no_wrap(tr("No reply yet").to_owned(), fonts::regular(11.0), t::muted());
+        let chip = Rect::from_min_size(pos2(x, rect.top() + 67.0), vec2(7.0 + 11.0 + 4.0 + text.size().x + 7.0, 19.0));
+        p.rect(chip, 10.0, t::raised(), Stroke::new(1.0, t::line()), egui::StrokeKind::Inside);
+        icons::paint(p, Rect::from_center_size(pos2(chip.left() + 12.5, chip.center().y), Vec2::splat(11.0)), Icon::Flag, t::muted());
+        let text_height = text.size().y;
+        p.galley(pos2(chip.left() + 22.0, chip.center().y - text_height / 2.0), text, t::muted());
+    }
 }
 
 // ---- reading pane -----------------------------------------------------------------------------
-
-/// A rounded label on a coloured background.
-fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
-    Frame::new().fill(bg).corner_radius(6).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
-        ui.label(RichText::new(text).size(12.0).color(fg));
-    });
-}
 
 fn people(list: &[Person]) -> String {
     list.iter().map(mailalm_mime::format_person).collect::<Vec<_>>().join(", ")
@@ -1889,13 +2075,15 @@ impl MailApp {
                 }
             }
         }
-        if let Some(key) = self.confirm_delete.clone() {
+        if let Some(keys) = self.confirm_delete.clone() {
             let mut answer: Option<bool> = None;
             let m = egui::Modal::new(Id::unique("mailalm-confirm-delete")).show(&ctx, |ui| {
                 ui.set_width(420.0);
                 ui.heading(tr("Delete for good?"));
                 ui.add_space(6.0);
-                if key.account == LOCAL {
+                if keys.len() > 1 {
+                    ui.label(trf!("The {count} messages are removed from the server (or from this PC). They cannot be brought back.", count = keys.len()));
+                } else if keys.first().is_some_and(|k| k.account == LOCAL) {
                     ui.label(tr("The message is removed from this PC. It cannot be brought back."));
                 } else {
                     ui.label(tr("The message is removed from the server. It cannot be brought back."));
@@ -1916,9 +2104,7 @@ impl MailApp {
             if let Some(yes) = answer {
                 self.confirm_delete = None;
                 if yes {
-                    self.select_after_removal(&key);
-                    self.send(key.account, Command::Apply(Change::Delete { folder: key.folder.clone(), uids: vec![key.uid] }));
-                    self.drop_hit(&key);
+                    self.delete_for_good(&keys);
                 }
             }
         }

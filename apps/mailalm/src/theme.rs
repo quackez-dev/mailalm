@@ -48,6 +48,8 @@ struct Palette {
     title_text: Color32,
     sel: Color32,
     ok: Color32,
+    /// Behind good news (the sender verified, the mockups' `--ok-bg`).
+    ok_bg: Color32,
     warn: Color32,
     warn_bg: Color32,
     danger: Color32,
@@ -72,6 +74,7 @@ const DARK: Palette = Palette {
     title_text: Color32::WHITE,
     sel: Color32::from_rgb(0x1c, 0x3a, 0x3b),
     ok: Color32::from_rgb(0x7d, 0xd7, 0xa1),
+    ok_bg: Color32::from_rgb(0x16, 0x31, 0x26),
     warn: Color32::from_rgb(0xf4, 0xc4, 0x6a),
     warn_bg: Color32::from_rgb(0x3b, 0x2c, 0x10),
     danger: Color32::from_rgb(0xff, 0x9d, 0x96),
@@ -94,6 +97,7 @@ const LIGHT: Palette = Palette {
     title_text: Color32::WHITE,
     sel: Color32::from_rgb(0xd2, 0xec, 0xea),
     ok: Color32::from_rgb(0x1e, 0x7d, 0x45),
+    ok_bg: Color32::from_rgb(0xe2, 0xf5, 0xea),
     warn: Color32::from_rgb(0x8f, 0x5b, 0x00),
     warn_bg: Color32::from_rgb(0xfb, 0xef, 0xd2),
     danger: Color32::from_rgb(0xb8, 0x32, 0x27),
@@ -149,6 +153,9 @@ pub fn sel() -> Color32 {
 }
 pub fn ok() -> Color32 {
     palette().ok
+}
+pub fn ok_bg() -> Color32 {
+    palette().ok_bg
 }
 pub fn warn() -> Color32 {
     palette().warn

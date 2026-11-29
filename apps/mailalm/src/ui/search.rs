@@ -3,11 +3,11 @@
 //! servers asked too), the operators' hint, the server's results below the cache's, and the
 //! searches kept as search folders in the folder pane (opened, renamed, deleted).
 
-use egui::{Id, Key, RichText, TextEdit, Ui};
+use egui::{Align, Button, Color32, Frame, Id, Key, Layout, Margin, RichText, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2};
 use mailalm_engine::Command;
 use mailalm_model::{AccountId, FolderScope, Summary};
 
-use super::{MailApp, Page, SearchState, View, folder_row, section};
+use super::{FolderLine, MailApp, Page, SearchState, View, folder_line, section};
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::local::{LOCAL, LOCAL_NAME};
@@ -77,31 +77,81 @@ impl MailApp {
         label
     }
 
-    /// The search box and its scope menu, right to left in the command bar.
-    pub(super) fn search_bar(&mut self, ui: &mut Ui) {
-        if self.search_state.is_some() && ui.small_button(tr("Clear")).on_hover_text(tr("Back to the folder")).clicked() {
-            self.clear_search();
+    /// The colours of the accounts the scope covers now: the dots on its button.
+    fn scope_dots(&self) -> Vec<Color32> {
+        let color = |id: AccountId| if id == LOCAL { t::faint() } else { self.color_of(id) };
+        let mut ids: Vec<AccountId> = self.search_targets().into_iter().map(|(id, _)| id).collect();
+        ids.dedup();
+        ids.into_iter().take(6).map(color).collect()
+    }
+
+    /// The search box of the command bar, `width` wide: its scope (the accounts' colours and its
+    /// name), the magnifier, the text; while a search is shown, Keep… and the cross that clears it.
+    pub(super) fn search_bar(&mut self, ui: &mut Ui, width: f32) {
+        let showing = self.search_state.is_some();
+        let can_keep = self.search_state.as_ref().is_some_and(|s| s.name.is_none());
+        let mut clear = false;
+        let mut keep = false;
+        let mut run = false;
+        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).show(ui, |ui| {
+            ui.set_width(width - 2.0);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                self.scope_menu(ui);
+                // The line between the scope and the text.
+                let (line, _) = ui.allocate_exact_size(vec2(1.0, 30.0), Sense::hover());
+                ui.painter().rect_filled(line, 0.0, t::line());
+                ui.add_space(10.0);
+                let (glass, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                icons::paint(ui.painter(), glass, Icon::Search, t::faint());
+                // Room left for the text, after Keep… and the cross.
+                let extras = if showing { 28.0 } else { 0.0 } + if can_keep { 56.0 } else { 0.0 };
+                let edit = TextEdit::singleline(&mut self.search)
+                    .hint_text(RichText::new(tr("Search — from:, subject:, has:attachment")).color(t::faint()))
+                    .frame(Frame::NONE.inner_margin(Margin::symmetric(10, 7)))
+                    .desired_width((ui.available_width() - extras - 20.0).max(60.0));
+                let edit = ui.add(edit).on_hover_text(tr(OPERATORS));
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    run = true;
+                }
+                if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    clear = true;
+                }
+                if can_keep && ui.add(Button::new(RichText::new(tr("Keep…")).size(12.0).color(t::accent_text())).frame_when_inactive(false)).on_hover_text(tr("Keep this search as a search folder")).clicked() {
+                    keep = true;
+                }
+                if showing && icons::button(ui, Icon::Close, vec2(26.0, 26.0), t::muted(), t::raised(), tr("Clear")).on_hover_text(tr("Back to the folder")).clicked() {
+                    clear = true;
+                }
+            });
+        });
+        if run {
+            self.run_search();
         }
-        if self.search_state.as_ref().is_some_and(|s| s.name.is_none()) && ui.small_button(tr("Keep…")).on_hover_text(tr("Keep this search as a search folder")).clicked() {
+        if keep {
             self.search_ui.saving = Some(String::new());
             self.search_ui.error = None;
         }
-        self.scope_menu(ui);
-        let edit = ui.add(TextEdit::singleline(&mut self.search).hint_text(tr("Search — from:, subject:, has:attachment")).desired_width(240.0)).on_hover_text(tr(OPERATORS));
-        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            self.run_search();
-        }
-        if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        if clear {
             self.clear_search();
         }
     }
 
+    /// The scope's button (the accounts' colour dots, its name, a chevron) and its menu.
     fn scope_menu(&mut self, ui: &mut Ui) {
         let label = self.scope_label();
+        let dots = self.scope_dots();
         let accounts: Vec<(AccountId, String)> = self.searchable().into_iter().map(|id| (id, self.name_of(id))).collect();
         let in_folder = matches!(self.view, View::Folder(..));
         let scope = &mut self.search_ui.scope;
-        let _ = ui.menu_button((RichText::new(label).size(12.0).color(t::muted()), icons::atom(Icon::ChevronDown)), |ui| {
+        let dots_width = dots.len() as f32 * 8.0;
+        let dots_atom = egui::Atom::paint(vec2(dots_width.max(1.0), 6.0), move |ui, args| {
+            for (n, c) in dots.iter().enumerate() {
+                ui.painter().circle_filled(pos2(args.rect.left() + 3.0 + 8.0 * n as f32, args.rect.center().y), 3.0, *c);
+            }
+        });
+        let button = Button::new((dots_atom, RichText::new(label).size(12.0).color(t::text()), icons::atom(Icon::ChevronDown))).frame_when_inactive(false).gap(6.0).min_size(vec2(0.0, 30.0));
+        let _ = egui::menu::MenuButton::from_button(button).ui(ui, |ui| {
             ui.label(RichText::new(tr("ACCOUNTS")).size(11.0).strong().color(t::faint()));
             ui.radio_value(&mut scope.accounts, AccountsChoice::Current, tr("The current account"));
             ui.radio_value(&mut scope.accounts, AccountsChoice::Chosen, tr("The accounts ticked below"));
@@ -248,7 +298,8 @@ impl MailApp {
         let mut open: Option<usize> = None;
         let mut delete: Option<usize> = None;
         for (i, name) in names.iter().enumerate() {
-            let row = folder_row(ui, 10.0, open_name.as_deref() == Some(name.as_str()), name, 0).on_hover_text(tr("A search folder: right-click to rename or delete it"));
+            let line = FolderLine { selected: open_name.as_deref() == Some(name.as_str()), icon: Icon::Search, label: name, ..FolderLine::default() };
+            let row = folder_line(ui, line).on_hover_text(tr("A search folder: right-click to rename or delete it"));
             if row.clicked() {
                 open = Some(i);
             }
