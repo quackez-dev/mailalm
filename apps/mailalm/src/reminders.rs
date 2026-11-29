@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use egui::{Align, ComboBox, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, UserAttentionType, ViewportBuilder, ViewportCommand, ViewportId, vec2};
+use egui::{Align, ComboBox, Frame, Layout, Margin, RichText, ScrollArea, Sense, UserAttentionType, ViewportBuilder, ViewportCommand, ViewportId, vec2};
 use mailalm_engine::agenda::{self, Due, Reminded, ReminderState};
 use serde::{Deserialize, Serialize};
 
-use crate::agenda::{Ctx, Pim, sources};
+use crate::agenda::{Ctx, Pim, link_domain, look, open_link, sources};
+use crate::fonts;
 use crate::i18n::{tr, tr_key, trf};
 use crate::settings::Settings;
 use crate::theme as t;
@@ -149,39 +150,72 @@ impl Pim {
         let mut snooze: Vec<(Due, i64)> = Vec::new();
         let mut dismiss: Vec<Due> = Vec::new();
         let mut closed = false;
+        let mut join: Option<String> = None;
+        // The online meeting of each event reminded of, joined on a click only.
+        let links: HashMap<String, String> = self
+            .reminders
+            .due
+            .iter()
+            .filter_map(|d| match &d.what {
+                Reminded::Event { event, .. } => {
+                    let o = self.data.get(&d.account)?.events.get(*event)?.online.as_ref()?;
+                    link_domain(&o.url).map(|_| (d.key.clone(), o.url.clone()))
+                }
+                Reminded::Task { .. } => None,
+            })
+            .collect();
         let r = &mut self.reminders;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("mailalm-reminders"), builder, |ui, _class| {
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 closed = true;
             }
-            egui::CentralPanel::default().frame(Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(14, 12))).show(ui, |ui| {
-                egui::Panel::bottom("mailalm-reminders-all").frame(Frame::new().inner_margin(Margin::symmetric(0, 8))).show(ui, |ui| {
+            egui::CentralPanel::default().frame(Frame::new().fill(t::raised()).inner_margin(Margin::ZERO)).show(ui, |ui| {
+                // The heading: a bell, "Reminders · 2" (600), a line under it.
+                egui::Panel::top("mailalm-reminders-head").frame(Frame::new().fill(t::raised()).inner_margin(Margin::symmetric(14, 10))).show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (b, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        crate::icons::paint(ui.painter(), b, crate::icons::Icon::Bell, t::text());
+                        ui.label(RichText::new(trf!("Reminders · {count}", count = n)).font(fonts::semibold(13.0)).color(t::text()));
+                    });
+                });
+                egui::Panel::bottom("mailalm-reminders-all").frame(Frame::new().fill(t::panel2()).inner_margin(Margin::symmetric(14, 10))).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(tr("Snooze all for")).size(12.0).color(t::muted()));
                         ComboBox::from_id_salt("mailalm-reminders-snooze-all").selected_text(SNOOZES.get(r.all).map_or(tr("5 minutes"), |s| tr(s.0))).show_ui(ui, |ui| {
                             for (i, (label, _)) in SNOOZES.iter().enumerate() {
                                 ui.selectable_value(&mut r.all, i, tr(*label));
                             }
                         });
-                        if ui.button(tr("Snooze all")).clicked() {
+                        if look::outline(ui, true, None, tr("Snooze all")).clicked() {
                             let secs = SNOOZES.get(r.all).map_or(300, |s| s.1);
                             snooze.extend(r.due.iter().map(|d| (d.clone(), now + secs)));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button(tr("Dismiss all")).clicked() {
+                            if look::outline(ui, true, None, tr("Dismiss all")).clicked() {
                                 dismiss.extend(r.due.iter().cloned());
                             }
                         });
                     });
                 });
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    for d in &r.due {
-                        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                    Frame::new().inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (k, d) in r.due.iter().enumerate() {
+                            if k > 0 {
+                                ui.add_space(6.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                            }
+                            // The event: a bar of its account's colour, its title (600), when it is.
                             ui.horizontal(|ui| {
-                                let (bar, _) = ui.allocate_exact_size(vec2(4.0, 34.0), Sense::hover());
-                                ui.painter().rect_filled(bar, 1.0, cx.color(d.account));
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let (bar, _) = ui.allocate_exact_size(vec2(4.0, 36.0), Sense::hover());
+                                ui.painter().rect_filled(bar, 2.0, cx.color(d.account));
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(if d.title.is_empty() { tr("(no title)") } else { d.title.as_str() }).strong());
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(RichText::new(if d.title.is_empty() { tr("(no title)") } else { d.title.as_str() }).font(fonts::semibold(13.0)).color(t::text()));
                                     let mut line = format!("{} · {}", when(d, now), cx.name(d.account));
                                     if let Reminded::Event { location, .. } = &d.what
                                         && !location.is_empty()
@@ -190,27 +224,45 @@ impl Pim {
                                     }
                                     ui.label(RichText::new(line).size(12.0).color(t::muted()));
                                 });
+                            });
+                            ui.add_space(6.0);
+                            // Snooze for [5 minutes] [Snooze] … [Dismiss]
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new(tr("Snooze for")).size(12.0).color(t::muted()));
+                                let choice = r.chosen.entry(d.key.clone()).or_insert(0);
+                                ComboBox::from_id_salt(("mailalm-reminder-snooze", d.key.as_str())).width(110.0).selected_text(SNOOZES.get(*choice).map_or(tr("5 minutes"), |s| tr(s.0))).show_ui(ui, |ui| {
+                                    for (i, (label, _)) in SNOOZES.iter().enumerate() {
+                                        ui.selectable_value(choice, i, tr(*label));
+                                    }
+                                });
+                                if look::outline(ui, true, None, tr("Snooze")).clicked() {
+                                    snooze.push((d.clone(), now + SNOOZES.get(*choice).map_or(300, |s| s.1)));
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button(tr("Dismiss")).clicked() {
+                                    if look::primary(ui, true, None, tr("Dismiss")).clicked() {
                                         dismiss.push(d.clone());
                                     }
-                                    let choice = r.chosen.entry(d.key.clone()).or_insert(0);
-                                    if ui.button(tr("Snooze")).clicked() {
-                                        snooze.push((d.clone(), now + SNOOZES.get(*choice).map_or(300, |s| s.1)));
-                                    }
-                                    ComboBox::from_id_salt(("mailalm-reminder-snooze", d.key.as_str())).width(100.0).selected_text(SNOOZES.get(*choice).map_or(tr("5 minutes"), |s| tr(s.0))).show_ui(ui, |ui| {
-                                        for (i, (label, _)) in SNOOZES.iter().enumerate() {
-                                            ui.selectable_value(choice, i, tr(*label));
-                                        }
-                                    });
                                 });
                             });
-                        });
-                        ui.add_space(4.0);
-                    }
+                            if let Some(url) = links.get(&d.key)
+                                && let Some(domain) = link_domain(url)
+                            {
+                                let link = RichText::new(trf!("Join the online meeting ({domain})", domain = domain)).size(12.0).color(t::accent_text());
+                                if ui.link(link).on_hover_text(url.as_str()).clicked() {
+                                    join = Some(url.clone());
+                                }
+                            }
+                        }
+                    });
                 });
             });
         });
+        if let Some(url) = join
+            && let Err(e) = open_link(&url)
+        {
+            self.warn(e);
+        }
         let r = &mut self.reminders;
         if closed {
             r.open = false;

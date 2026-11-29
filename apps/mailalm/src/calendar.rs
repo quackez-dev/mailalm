@@ -8,25 +8,27 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use egui::{Align2, Button, Color32, FontId, Frame, Id, Margin, Painter, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align, Align2, Atom, Button, Color32, CornerRadius, Frame, Id, Layout, Margin, Painter, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use mailalm_engine::PimCommand;
 use mailalm_model::AccountId;
 use mailalm_model::pim::{BusyBlock, BusyStatus, Event as CalendarEvent, Freq, Recurrence, Response, Until, occurrences};
 use mailalm_model::query::{civil_from_days, days_from_civil};
 
+use crate::agenda::look;
 use crate::agenda::{AccountPim, Ctx, Pim, calendar_color, link_domain, open_link, sources};
+use crate::fonts;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::theme as t;
 use crate::time;
 use crate::zones::TzRules;
 
-/// An hour's height in the day and week views; the time column's width; the day header's height;
-/// an all-day line's height, and the most such lines shown.
-const HOUR_H: f32 = 44.0;
+/// An hour's height in the day and week views (the mockup's 52 px); the time column's width; the
+/// day header's height; an all-day line's height, and the most such lines shown.
+const HOUR_H: f32 = 52.0;
 const TIME_W: f32 = 56.0;
-const HEAD_H: f32 = 40.0;
-const ALL_DAY_H: f32 = 20.0;
+const HEAD_H: f32 = 48.0;
+const ALL_DAY_H: f32 = 22.0;
 const MAX_ALL_DAY: usize = 4;
 /// How many days the list view shows.
 const LIST_DAYS: i64 = 60;
@@ -79,6 +81,10 @@ struct Item {
     calendar: String,
     /// Not answered yet, or answered "tentative": drawn lighter.
     tentative: bool,
+    /// It takes the user's time (not free, cancelled or declined): it can clash.
+    takes_time: bool,
+    /// Its place, shown under its title.
+    location: String,
 }
 
 impl Item {
@@ -115,11 +121,15 @@ pub struct CalendarView {
     busy: Vec<BusyBlock>,
     busy_key: Option<(u64, i64, i64)>,
     scrolled: bool,
+    /// The month the small calendar of the folder pane shows (its first day), when the user
+    /// moved it; else the month of the days shown.
+    mini: Option<i64>,
 }
 
 impl Default for CalendarView {
     fn default() -> Self {
         CalendarView {
+            mini: None,
             mode: Mode::Week,
             day: time::local_day(time::now()),
             hidden: HashSet::new(),
@@ -168,6 +178,37 @@ fn alpha(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+/// How many days a month has (given any day of it).
+fn days_in_month(day: i64) -> i64 {
+    let first = first_of_month(day);
+    add_months(first, 1) - first
+}
+
+/// A UTC offset in seconds as the calendar's header shows it: "UTC−5", "UTC+5:30", "UTC".
+fn utc_label(offset: i64) -> String {
+    if offset == 0 {
+        return "UTC".to_owned();
+    }
+    let sign = if offset < 0 { '\u{2212}' } else { '+' };
+    let minutes = offset.abs() / 60;
+    let (h, m) = (minutes / 60, minutes % 60);
+    if m == 0 { format!("UTC{sign}{h}") } else { format!("UTC{sign}{h}:{m:02}") }
+}
+
+/// How many pairs of timed events of different accounts overlap: `(account, start, end)`, those
+/// that take the user's time only.
+fn cross_account_conflicts(events: &[(AccountId, i64, i64)]) -> usize {
+    let mut n = 0;
+    for (i, a) in events.iter().enumerate() {
+        for b in events.iter().skip(i + 1) {
+            if a.0 != b.0 && a.1 < b.2 && b.1 < a.2 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// How a rule repeats, in words.
 pub fn repeat_text(r: &Recurrence) -> String {
     let n = r.interval;
@@ -211,6 +252,16 @@ pub fn response_label(r: Response) -> &'static str {
     }
 }
 
+/// The colour of a guest's answer: accepted, declined, tentative, not answered.
+pub fn response_color(r: Response) -> Color32 {
+    match r {
+        Response::Accepted => t::ok(),
+        Response::Declined => t::danger(),
+        Response::Tentative => t::warn(),
+        Response::NeedsAction => t::faint(),
+    }
+}
+
 /// The colour of time taken, by how it is taken.
 pub fn busy_color(b: BusyStatus) -> Color32 {
     match b {
@@ -243,6 +294,7 @@ impl CalendarView {
     }
 
     fn step(&mut self, forward: bool) {
+        self.mini = None;
         let s = if forward { 1 } else { -1 };
         self.day = match self.mode {
             Mode::Day => self.day + s,
@@ -314,6 +366,8 @@ impl CalendarView {
                         title: e.title.clone(),
                         calendar: e.calendar.clone(),
                         tentative: matches!(e.my_response, Some(Response::NeedsAction | Response::Tentative)) || e.busy == BusyStatus::Tentative,
+                        takes_time: e.takes_time(),
+                        location: e.location.clone(),
                     };
                     let (a_day, b_day) = item.days();
                     if a_day < first + n && b_day >= first {
@@ -344,55 +398,108 @@ impl CalendarView {
         let cal = data.get(&it.account).and_then(|d| d.calendar(&it.calendar));
         (cx.color(it.account), calendar_color(cx, it.account, cal))
     }
+
+    /// How many pairs of timed events of different accounts overlap in the days shown.
+    fn conflicts(&self) -> usize {
+        let timed: Vec<(AccountId, i64, i64)> = self.items.iter().filter(|i| !i.all_day && i.takes_time).map(|i| (i.account, i.start, i.end)).collect();
+        cross_account_conflicts(&timed)
+    }
 }
 
-/// An event's block: its colours, title and time, outlined when selected.
+/// An event's block, as the mockup draws it: its account's colour mixed into the panel, a bar of
+/// its calendar's colour on the left, its title (600) and a line under it; outlined when
+/// selected. Not answered yet (or tentative): a dashed outline on the panel, its title muted.
 fn chip(p: &Painter, rect: Rect, colors: (Color32, Color32), title: &str, sub: &str, selected: bool, tentative: bool) {
     let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    p.rect_filled(rect, 4.0, alpha(colors.0, if tentative { 40 } else { 90 }));
-    p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), 1.0, colors.1);
+    if tentative {
+        look::dashed_rect(&p, rect, colors.1, 1.5);
+    } else {
+        p.rect_filled(rect, 6.0, look::mix(colors.0, t::panel(), 0.2));
+    }
+    p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, colors.1);
     if selected {
-        p.rect_stroke(rect, 4.0, Stroke::new(1.5, t::text()), StrokeKind::Inside);
+        p.rect_stroke(rect, 6.0, Stroke::new(1.5, t::accent_text()), StrokeKind::Inside);
     }
-    p.text(pos2(rect.left() + 7.0, rect.top() + 3.0), Align2::LEFT_TOP, title, FontId::proportional(12.5), t::text());
-    if !sub.is_empty() && rect.height() >= 34.0 {
-        p.text(pos2(rect.left() + 7.0, rect.top() + 19.0), Align2::LEFT_TOP, sub, FontId::proportional(11.0), t::muted());
+    let width = rect.width() - 14.0;
+    let title_color = if tentative { t::muted() } else { t::text() };
+    look::text_cut(&p, pos2(rect.left() + 9.0, rect.top() + 4.0), Align2::LEFT_TOP, title, fonts::semibold(12.0), title_color, width);
+    if !sub.is_empty() && rect.height() >= 36.0 {
+        look::text_cut(&p, pos2(rect.left() + 9.0, rect.top() + 20.0), Align2::LEFT_TOP, sub, fonts::regular(11.0), t::muted(), width);
     }
+}
+
+/// The colour the availability of every calendar is striped in, by how the time is taken.
+fn overlay_color(b: BusyStatus) -> Color32 {
+    match b {
+        BusyStatus::Busy | BusyStatus::Free => t::muted(),
+        other => busy_color(other),
+    }
+}
+
+/// The view buttons, side by side in one outlined group (Day, Work week, Week, Month, List).
+fn view_group(ui: &mut Ui, view: &mut CalendarView) {
+    Frame::new().stroke(Stroke::new(1.0, t::line())).corner_radius(8).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.horizontal(|ui| {
+            let last = Mode::ALL.len() - 1;
+            for (i, m) in Mode::ALL.into_iter().enumerate() {
+                let on = view.mode == m;
+                let (l, r) = (if i == 0 { 7 } else { 0 }, if i == last { 7 } else { 0 });
+                let radius = CornerRadius { nw: l, sw: l, ne: r, se: r };
+                let text = RichText::new(m.label()).font(if on { fonts::semibold(13.0) } else { fonts::regular(13.0) }).color(if on { t::accent_text() } else { t::text() });
+                let b = if on { Button::new(text).fill(t::sel()) } else { Button::new(text).frame_when_inactive(false) };
+                if look::add(ui, true, vec2(10.0, 5.0), b.corner_radius(radius)).clicked() {
+                    view.mode = m;
+                }
+            }
+        });
+    });
+}
+
+/// The striped square of the availability button.
+fn busy_swatch() -> Atom<'static> {
+    Atom::paint(Vec2::splat(14.0), |ui, args| {
+        let p = ui.painter().with_clip_rect(args.rect);
+        look::hatch(&p, args.rect, t::muted(), 5.0, 2.0);
+    })
 }
 
 impl Pim {
     /// The calendar's commands, in the command bar: new event or meeting, today, previous, next,
     /// the period shown, the views, and the availability of every calendar.
     pub fn calendar_commands(&mut self, ui: &mut Ui, cx: &Ctx<'_>) {
+        ui.spacing_mut().item_spacing.x = 4.0;
         let mut new: Option<bool> = None;
-        if ui.add(Button::new(RichText::new(tr("New event")).strong().color(t::on_accent())).fill(t::accent())).clicked() {
+        if look::primary(ui, true, Some(Icon::Plus), tr("New event")).clicked() {
             new = Some(false);
         }
-        if ui.button(tr("New meeting")).clicked() {
+        if look::flat(ui, true, Some(Icon::Video), tr("New meeting")).clicked() {
             new = Some(true);
         }
-        ui.separator();
+        look::separator(ui);
         let v = &mut self.calendar;
-        if ui.button(tr("Today")).clicked() {
+        if look::outline(ui, true, None, tr("Today")).clicked() {
             v.day = time::local_day(time::now());
+            v.mini = None;
         }
-        if icons::button(ui, Icon::ChevronLeft, vec2(26.0, 24.0), t::text(), t::raised(), tr("Previous")).clicked() {
+        if look::icon_button(ui, Icon::ChevronLeft, 30.0, 16.0, tr("Previous")).clicked() {
             v.step(false);
         }
-        if icons::button(ui, Icon::ChevronRight, vec2(26.0, 24.0), t::text(), t::raised(), tr("Next")).clicked() {
+        if look::icon_button(ui, Icon::ChevronRight, 30.0, 16.0, tr("Next")).clicked() {
             v.step(true);
         }
-        ui.label(RichText::new(v.title()).size(15.0).strong());
-        ui.separator();
-        for m in Mode::ALL {
-            if ui.add(Button::selectable(v.mode == m, m.label())).clicked() {
-                v.mode = m;
-            }
+        look::separator(ui);
+        view_group(ui, v);
+        ui.add_space(4.0);
+        let on = v.overlay;
+        let text = RichText::new(tr("Availability: all accounts")).font(fonts::regular(13.0)).color(if on { t::accent_text() } else { t::text() });
+        let b = Button::new((busy_swatch(), text)).corner_radius(8).stroke(Stroke::new(1.0, if on { t::accent() } else { t::line() }));
+        let b = if on { b.fill(t::sel()) } else { b.frame_when_inactive(false) };
+        if look::add(ui, true, vec2(10.0, 5.0), b).on_hover_text(tr("Draws the time taken in every calendar of every account, hidden ones too, beside each day.")).clicked() {
+            v.overlay = !v.overlay;
         }
-        ui.separator();
-        ui.checkbox(&mut v.overlay, tr("Availability, all accounts")).on_hover_text(tr("Draws the time taken in every calendar of every account, hidden ones too, beside each day."));
         let due = self.reminders.due.len();
-        if due > 0 && !self.reminders.open && ui.button(trf!("Reminders ({count})", count = due)).clicked() {
+        if due > 0 && !self.reminders.open && look::flat(ui, true, Some(Icon::Bell), &trf!("Reminders ({count})", count = due)).clicked() {
             self.show_reminders();
         }
         if let Some(meeting) = new {
@@ -404,13 +511,14 @@ impl Pim {
     /// The calendars of every account, in the folder pane: each shown or hidden.
     pub fn calendar_sidebar(&mut self, ui: &mut Ui, cx: &Ctx<'_>) {
         ui.add_space(6.0);
-        ui.label(RichText::new(tr("CALENDARS")).size(11.0).strong().color(t::faint()));
+        mini_month(ui, &mut self.calendar);
+        ui.add_space(6.0);
         for a in cx.ws.accounts() {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(4.0, 16.0), Sense::hover());
-                ui.painter().rect_filled(r, 1.0, t::account(a.color));
-                ui.label(RichText::new(&a.name).strong());
+                ui.spacing_mut().item_spacing.x = 6.0;
+                look::dot(ui, t::account(a.color), 8.0);
+                ui.label(look::caps(&a.name));
             });
             let calendars = self.data.get(&a.id).map(|d| d.calendars.clone()).unwrap_or_default();
             if calendars.is_empty() {
@@ -421,10 +529,13 @@ impl Pim {
                 let mut shown = !self.calendar.hidden.contains(&key);
                 let color = calendar_color(cx, a.id, Some(&c));
                 ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().rect_filled(r, 2.0, color);
-                    if ui.checkbox(&mut shown, c.name.as_str()).changed() {
+                    ui.add_space(14.0);
+                    let changed = look::check(ui, &mut shown, c.name.as_str()).changed();
+                    // A calendar of its own colour (Google's) shows it.
+                    if color != t::account(a.color) {
+                        look::dot(ui, color, 7.0);
+                    }
+                    if changed {
                         if shown {
                             self.calendar.hidden.remove(&key);
                         } else {
@@ -435,25 +546,27 @@ impl Pim {
                 });
             }
         }
-        ui.add_space(12.0);
-        ui.separator();
+        ui.add_space(14.0);
         ui.label(RichText::new(tr("IMAP accounts keep their calendar on this computer; invitations are sent and answered by mail.")).size(11.0).color(t::faint()));
     }
 
-    /// The calendar page: the view chosen, and the details of the event selected.
+    /// The calendar page: the period shown and its clashes, the view chosen, and the details of
+    /// the event selected.
     pub fn calendar_page(&mut self, ui: &mut Ui, cx: &Ctx<'_>) {
         self.calendar.ask(cx);
         self.calendar.refresh(&self.data, cx, self.generation);
         let mut actions: Vec<Action> = Vec::new();
-        egui::CentralPanel::default().frame(Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(10, 8))).show(ui, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().fill(t::panel()).inner_margin(Margin { left: 18, right: 18, top: 12, bottom: 12 })).show(ui, |ui| {
             if let Some(sel) = self.calendar.selected.clone() {
                 egui::Panel::right("mailalm-calendar-details")
                     .resizable(true)
                     .default_size(320.0)
                     .size_range(240.0..=520.0)
-                    .frame(Frame::new().fill(t::panel2()).inner_margin(Margin::symmetric(14, 12)))
+                    .frame(Frame::new().fill(t::panel2()).inner_margin(Margin::symmetric(16, 14)))
                     .show(ui, |ui| details(ui, &self.data, cx, &sel, &mut self.calendar.confirm_delete, &mut actions));
             }
+            page_header(ui, &self.calendar);
+            ui.add_space(8.0);
             let (first, n) = self.calendar.days();
             match self.calendar.mode {
                 Mode::Day | Mode::WorkWeek | Mode::Week => grid(ui, &mut self.calendar, &self.data, cx, first, n, &mut actions),
@@ -504,6 +617,86 @@ impl Pim {
     }
 }
 
+/// The page's heading: the period shown (20, bold), the time zone, and how many events of
+/// different accounts clash in it.
+fn page_header(ui: &mut Ui, view: &CalendarView) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(RichText::new(view.title()).font(fonts::bold(20.0)).color(t::text()));
+        ui.label(RichText::new(format!("{} ({})", time::zone_name(), utc_label(time::offset(time::now())))).size(13.0).color(t::faint()));
+        let clashes = if matches!(view.mode, Mode::List) { 0 } else { view.conflicts() };
+        if clashes > 0 {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let text = if clashes == 1 { tr("1 conflict between accounts").to_owned() } else { trf!("{count} conflicts between accounts", count = clashes) };
+                look::pill(ui, Some(Icon::Alert), &text, t::warn(), t::warn_bg()).on_hover_text(tr("Events of different accounts at the same time, in the days shown."));
+            });
+        }
+    });
+}
+
+/// The small calendar of the folder pane: a month (moved with its arrows), today in the accent,
+/// the days shown in the selection colour; a click shows that day.
+fn mini_month(ui: &mut Ui, view: &mut CalendarView) {
+    let month_first = view.mini.unwrap_or_else(|| first_of_month(view.day));
+    let (y, m, _) = civil_from_days(month_first);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{} {y}", time::month_name(m))).font(fonts::semibold(13.0)).color(t::text()));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if look::icon_button(ui, Icon::ChevronRight, 24.0, 13.0, tr("Next month")).clicked() {
+                view.mini = Some(add_months(month_first, 1));
+            }
+            if look::icon_button(ui, Icon::ChevronLeft, 24.0, 13.0, tr("Previous month")).clicked() {
+                view.mini = Some(add_months(month_first, -1));
+            }
+        });
+    });
+    ui.add_space(4.0);
+    let start = monday(month_first);
+    let weeks = (month_first - start + days_in_month(month_first) + 6) / 7;
+    let width = ui.available_width();
+    let gap = 2.0;
+    let cell_w = ((width - 6.0 * gap) / 7.0).max(14.0);
+    let (head_h, row_h) = (16.0, 22.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, head_h + weeks as f32 * (row_h + gap)), Sense::hover());
+    let today = time::local_day(time::now());
+    let (shown_first, shown_n) = view.days();
+    let in_view = |d: i64| !matches!(view.mode, Mode::Month | Mode::List) && d >= shown_first && d < shown_first + shown_n;
+    let mut picked: Option<i64> = None;
+    for i in 0..7 {
+        let x = rect.left() + i as f32 * (cell_w + gap) + cell_w / 2.0;
+        let letter: String = time::day_short(start + i).chars().take(1).collect::<String>().to_uppercase();
+        ui.painter().text(pos2(x, rect.top() + head_h / 2.0), Align2::CENTER_CENTER, letter, fonts::regular(11.0), t::faint());
+    }
+    for w in 0..weeks {
+        for i in 0..7 {
+            let d = start + w * 7 + i;
+            let cell = Rect::from_min_size(pos2(rect.left() + i as f32 * (cell_w + gap), rect.top() + head_h + w as f32 * (row_h + gap)), vec2(cell_w, row_h));
+            let response = ui.interact(cell, Id::unique(("mailalm-mini-month", d)), Sense::click());
+            let (_, dm, dd) = civil_from_days(d);
+            let (bg, fg, strong) = if d == today {
+                (t::accent(), t::on_accent(), true)
+            } else if in_view(d) {
+                (t::sel(), t::text(), true)
+            } else if response.hovered() {
+                (t::raised(), if dm == m { t::text() } else { t::faint() }, false)
+            } else {
+                (Color32::TRANSPARENT, if dm == m { t::text() } else { t::faint() }, false)
+            };
+            let p = ui.painter();
+            p.rect_filled(cell, 4.0, bg);
+            p.text(cell.center(), Align2::CENTER_CENTER, dd.to_string(), if strong { fonts::semibold(11.0) } else { fonts::regular(11.0) }, fg);
+            if response.clicked() {
+                picked = Some(d);
+            }
+        }
+    }
+    if let Some(d) = picked {
+        view.day = d;
+        view.mini = None;
+    }
+}
+
 /// The next half hour from now, for a new event.
 pub fn next_half_hour(now: i64) -> i64 {
     let local = time::local(now);
@@ -519,18 +712,29 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
     let today = time::local_day(time::now());
     let mut goto_day: Option<i64> = None;
 
-    // The days.
+    // The days: the weekday in capitals (11, faint), the day's number (18, 600); today's in an
+    // accent circle. Each column has a line on its left; a line under the header.
     let (head, _) = ui.allocate_exact_size(vec2(width, HEAD_H), Sense::hover());
+    ui.painter().hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, t::line()));
     for i in 0..n {
         let d = first + i;
         let x = head.left() + TIME_W + i as f32 * col_w;
-        let (_, m, dd) = civil_from_days(d);
-        let color = if d == today { t::accent_text() } else { t::muted() };
-        let p = ui.painter();
-        p.text(pos2(x + 6.0, head.top() + 11.0), Align2::LEFT_CENTER, time::day_short(d), FontId::proportional(11.5), color);
-        p.text(pos2(x + 6.0, head.top() + 28.0), Align2::LEFT_CENTER, format!("{dd} {}", time::month_short(m)), FontId::proportional(15.0), if d == today { t::accent_text() } else { t::text() });
+        let (_, _, dd) = civil_from_days(d);
         let r = Rect::from_min_size(pos2(x, head.top()), vec2(col_w, HEAD_H));
-        if ui.interact(r, Id::unique(("mailalm-calendar-head", d)), Sense::click()).on_hover_text(tr("Show this day")).clicked() {
+        let response = ui.interact(r, Id::unique(("mailalm-calendar-head", d)), Sense::click()).on_hover_text(tr("Show this day"));
+        let p = ui.painter();
+        if response.hovered() {
+            p.rect_filled(r.shrink2(vec2(1.0, 0.0)), 0.0, t::panel2());
+        }
+        p.vline(x + 0.5, head.y_range(), Stroke::new(1.0, t::line()));
+        let is_today = d == today;
+        p.text(pos2(x + 9.0, head.top() + 13.0), Align2::LEFT_CENTER, time::day_short(d).to_uppercase(), fonts::regular(11.0), if is_today { t::accent_text() } else { t::faint() });
+        let number = pos2(x + 9.0 + 13.0, head.top() + 32.0);
+        if is_today {
+            p.circle_filled(number, 13.0, t::accent());
+        }
+        p.text(number, Align2::CENTER_CENTER, dd.to_string(), fonts::semibold(18.0), if is_today { t::on_accent() } else { t::text() });
+        if response.clicked() {
             goto_day = Some(d);
         }
     }
@@ -545,7 +749,8 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
     let rows = per_day.iter().map(Vec::len).max().unwrap_or(0);
     if rows > 0 {
         let (band, _) = ui.allocate_exact_size(vec2(width, rows as f32 * ALL_DAY_H + 4.0), Sense::hover());
-        ui.painter().text(pos2(band.left() + 4.0, band.top() + 10.0), Align2::LEFT_CENTER, tr("all day"), FontId::proportional(10.5), t::faint());
+        ui.painter().text(pos2(band.left() + TIME_W - 8.0, band.top() + 12.0), Align2::RIGHT_CENTER, tr("all day"), fonts::regular(11.0), t::faint());
+        ui.painter().hline(band.x_range(), band.bottom() - 0.5, Stroke::new(1.0, t::line()));
         for (i, list) in per_day.iter().enumerate() {
             for (row, k) in list.iter().enumerate() {
                 let Some(it) = view.items.get(*k) else { continue };
@@ -560,20 +765,23 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
     // The hours.
     let mut area = ScrollArea::vertical().id_salt("mailalm-calendar-grid").auto_shrink([false, false]);
     if !view.scrolled {
-        area = area.vertical_scroll_offset(7.0 * HOUR_H);
+        // The mockup's working day, from 08:00.
+        area = area.vertical_scroll_offset(8.0 * HOUR_H);
         view.scrolled = true;
     }
     area.show(ui, |ui| {
         let (rect, bg) = ui.allocate_exact_size(vec2(width, 24.0 * HOUR_H), Sense::click());
         let p = ui.painter_at(rect);
+        // A line every hour, its time beside it (11, faint), a line on each column's left.
         for h in 0..24 {
             let y = rect.top() + h as f32 * HOUR_H;
-            p.line_segment([pos2(rect.left() + TIME_W, y), pos2(rect.right(), y)], Stroke::new(1.0, t::line()));
-            p.text(pos2(rect.left() + TIME_W - 8.0, y + 2.0), Align2::RIGHT_TOP, format!("{h:02}:00"), FontId::proportional(11.0), t::faint());
+            p.hline(rect.left() + TIME_W..=rect.right(), y + 0.5, Stroke::new(1.0, t::line()));
+            let (at, anchor) = if h == 0 { (y + 2.0, Align2::RIGHT_TOP) } else { (y, Align2::RIGHT_CENTER) };
+            p.text(pos2(rect.left() + TIME_W - 8.0, at), anchor, format!("{h:02}:00"), fonts::regular(11.0), t::faint());
         }
-        for i in 0..=n {
+        for i in 0..n {
             let x = rect.left() + TIME_W + i as f32 * col_w;
-            p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, t::line()));
+            p.vline(x + 0.5, rect.y_range(), Stroke::new(1.0, t::line()));
         }
         let now = time::now();
         // y of an instant in a day's column.
@@ -581,19 +789,14 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
         for i in 0..n {
             let d = first + i;
             let x = rect.left() + TIME_W + i as f32 * col_w;
-            if d == today {
-                p.rect_filled(Rect::from_min_size(pos2(x, rect.top()), vec2(col_w, rect.height())), 0.0, alpha(t::accent(), 12));
-                let y = y_of(d, now);
-                p.line_segment([pos2(x, y), pos2(x + col_w, y)], Stroke::new(2.0, t::danger()));
-            }
-            // The time taken in every calendar, beside the day (A3).
+            // The time taken in every calendar, striped on the day's left edge (A3).
             if view.overlay {
                 let (ds, de) = (time::day_start(d), time::day_start(d + 1));
-                for b in view.busy.iter().filter(|b| b.start < de && b.end > ds) {
+                for (k, b) in view.busy.iter().enumerate().filter(|(_, b)| b.start < de && b.end > ds) {
                     let (y0, y1) = (y_of(d, b.start.max(ds)), y_of(d, b.end.min(de)));
-                    let r = Rect::from_min_max(pos2(x + 1.0, y0), pos2(x + col_w - 1.0, y1.max(y0 + 2.0)));
-                    p.rect_filled(r, 0.0, alpha(busy_color(b.status), 22));
-                    p.rect_filled(Rect::from_min_max(pos2(x + col_w - 6.0, y0), pos2(x + col_w - 1.0, y1.max(y0 + 2.0))), 1.0, busy_color(b.status));
+                    let strip = Rect::from_min_max(pos2(x + 1.0, y0), pos2(x + 6.0, y1.max(y0 + 2.0)));
+                    look::hatch(&p, strip, alpha(overlay_color(b.status), 180), 5.0, 2.0);
+                    ui.interact(strip, Id::unique(("mailalm-calendar-busy", d, k)), Sense::hover()).on_hover_text(trf!("{status} in one of your calendars", status = busy_label(b.status)));
                 }
             }
         }
@@ -622,20 +825,33 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
                 .filter(|(_, it)| !it.all_day && it.start < de && it.end.max(it.start + 1) > ds)
                 .map(|(k, it)| {
                     let y0 = y_of(d, it.start.max(ds));
-                    (k, y0, y_of(d, it.end.min(de)).max(y0 + 18.0))
+                    (k, y0, y_of(d, it.end.min(de)).max(y0 + 22.0))
                 })
                 .collect();
             segs.sort_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)));
             let lanes = lanes(&segs);
+            // The mockup's blocks: 8 px from the column's left (the availability stripe), 4 from
+            // its right, 3 between side-by-side ones.
+            let (left, right, between) = (8.0, 4.0, 3.0);
             for (n_seg, (k, y0, y1)) in segs.iter().enumerate() {
                 let Some(it) = view.items.get(*k) else { continue };
                 let (lane, count) = lanes.get(n_seg).copied().unwrap_or((0, 1));
-                let w = (col_w - 4.0) / count.max(1) as f32;
-                let r = Rect::from_min_max(pos2(x + 2.0 + lane as f32 * w, *y0 + 1.0), pos2(x + 2.0 + (lane + 1) as f32 * w - 1.0, *y1 - 1.0));
+                let count = count.max(1) as f32;
+                let w = ((col_w - left - right - between * (count - 1.0)) / count).max(6.0);
+                let x0 = x + left + lane as f32 * (w + between);
+                let r = Rect::from_min_max(pos2(x0, *y0 + 1.0), pos2(x0 + w, *y1 - 2.0));
                 let response = ui.interact(r, Id::unique(("mailalm-calendar-item", it.account.0, it.event, it.start, d)), Sense::click());
-                let sub = format!("{} – {}", time::clock(it.start), time::clock(it.end));
+                let span = format!("{} – {}", time::clock(it.start), time::clock(it.end));
+                let sub = if it.location.is_empty() { span.clone() } else { format!("{span} · {}", it.location) };
                 chip(&p, r, view.color(it, data, cx), it.shown_title(), &sub, view.is_selected(it, data), it.tentative);
+                let response = response.on_hover_text(format!("{}\n{}", it.shown_title(), sub));
                 item_clicks(&response, view, it, data, actions);
+            }
+            // Now, across today's column: a line and a dot.
+            if d == today {
+                let y = y_of(d, now);
+                p.hline(x..=x + col_w, y, Stroke::new(2.0, t::danger()));
+                p.circle_filled(pos2(x + 1.0, y), 4.0, t::danger());
             }
         }
     });
@@ -702,9 +918,9 @@ fn month(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Accoun
     let col_w = width / 7.0;
     let (_, this_month, _) = civil_from_days(view.day);
     let today = time::local_day(time::now());
-    let (head, _) = ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+    let (head, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
     for i in 0..7 {
-        ui.painter().text(pos2(head.left() + i as f32 * col_w + 6.0, head.center().y), Align2::LEFT_CENTER, time::day_short(first + i), FontId::proportional(11.5), t::muted());
+        ui.painter().text(pos2(head.left() + i as f32 * col_w + 8.0, head.center().y), Align2::LEFT_CENTER, time::day_short(first + i).to_uppercase(), fonts::regular(11.0), t::faint());
     }
     let height = ui.available_height().max(6.0 * 72.0);
     let row_h = height / 6.0;
@@ -721,28 +937,34 @@ fn month(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Accoun
                 p.rect_filled(cell, 0.0, t::panel2());
             }
             p.rect_stroke(cell, 0.0, Stroke::new(1.0, t::line()), StrokeKind::Inside);
-            let num_color = if d == today { t::accent_text() } else if m == this_month { t::text() } else { t::faint() };
-            let num = p.text(pos2(cell.left() + 6.0, cell.top() + 10.0), Align2::LEFT_CENTER, dd.to_string(), FontId::proportional(12.5), num_color);
+            let num_color = if d == today { t::on_accent() } else if m == this_month { t::text() } else { t::faint() };
+            let center = pos2(cell.left() + 15.0, cell.top() + 12.0);
+            if d == today {
+                p.circle_filled(center, 10.0, t::accent());
+            }
+            let num = p.text(center, Align2::CENTER_CENTER, dd.to_string(), fonts::semibold(12.0), num_color);
             if ui.interact(num.expand(3.0), Id::unique(("mailalm-calendar-month-day", d)), Sense::click()).on_hover_text(tr("Show this day")).clicked() {
                 goto_day = Some(d);
             }
             let here: Vec<usize> = view.items.iter().enumerate().filter(|(_, it)| it.days().0 <= d && d <= it.days().1).map(|(k, _)| k).collect();
             for (row, k) in here.iter().take(lines).enumerate() {
                 let Some(it) = view.items.get(*k) else { continue };
-                let line = Rect::from_min_size(pos2(cell.left() + 3.0, cell.top() + 22.0 + row as f32 * 16.0), vec2(col_w - 6.0, 15.0));
+                let line = Rect::from_min_size(pos2(cell.left() + 3.0, cell.top() + 24.0 + row as f32 * 16.0), vec2(col_w - 6.0, 15.0));
                 let response = ui.interact(line, Id::unique(("mailalm-calendar-month-item", it.account.0, it.event, it.start, d)), Sense::click());
                 let colors = view.color(it, data, cx);
                 let lp = p.with_clip_rect(line);
-                if view.is_selected(it, data) || response.hovered() {
-                    lp.rect_filled(line, 3.0, t::raised());
+                if view.is_selected(it, data) {
+                    lp.rect_filled(line, 4.0, t::sel());
+                } else if response.hovered() {
+                    lp.rect_filled(line, 4.0, t::raised());
                 }
-                lp.circle_filled(pos2(line.left() + 4.0, line.center().y), 3.5, colors.1);
+                lp.circle_filled(pos2(line.left() + 5.0, line.center().y), 3.5, colors.1);
                 let label = if it.all_day { it.shown_title().to_owned() } else { format!("{} {}", time::clock(it.start), it.shown_title()) };
-                lp.text(pos2(line.left() + 11.0, line.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.5), if it.tentative { t::muted() } else { t::text() });
+                look::text_cut(&lp, pos2(line.left() + 12.0, line.center().y), Align2::LEFT_CENTER, &label, fonts::regular(11.5), if it.tentative { t::muted() } else { t::text() }, line.width() - 14.0);
                 item_clicks(&response, view, it, data, actions);
             }
             if here.len() > lines {
-                let more = p.text(pos2(cell.left() + 8.0, cell.bottom() - 9.0), Align2::LEFT_CENTER, trf!("+{count} more", count = here.len() - lines), FontId::proportional(11.0), t::accent_text());
+                let more = p.text(pos2(cell.left() + 8.0, cell.bottom() - 9.0), Align2::LEFT_CENTER, trf!("+{count} more", count = here.len() - lines), fonts::medium(11.0), t::accent_text());
                 if ui.interact(more.expand(2.0), Id::unique(("mailalm-calendar-month-more", d)), Sense::click()).clicked() {
                     goto_day = Some(d);
                 }
@@ -775,22 +997,23 @@ fn list(ui: &mut Ui, view: &CalendarView, data: &BTreeMap<AccountId, AccountPim>
                 continue;
             }
             any = true;
-            ui.add_space(8.0);
-            ui.label(RichText::new(format!("{} {}", time::day_name(d), time::date(d))).strong().color(t::accent_text()));
+            ui.add_space(10.0);
+            ui.label(RichText::new(format!("{} {}", time::day_name(d), time::date(d))).font(fonts::semibold(13.0)).color(t::accent_text()));
+            ui.add_space(2.0);
             for it in here {
-                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                 let p = ui.painter_at(rect);
                 if view.is_selected(it, data) {
-                    p.rect_filled(rect, 4.0, t::sel());
+                    p.rect_filled(rect, 6.0, t::sel());
                 } else if response.hovered() {
-                    p.rect_filled(rect, 4.0, t::raised());
+                    p.rect_filled(rect, 6.0, t::raised());
                 }
                 let when = if it.all_day { tr("all day").to_owned() } else { format!("{} – {}", time::clock(it.start), time::clock(it.end)) };
-                p.text(pos2(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, when, FontId::proportional(12.0), t::muted());
+                p.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, when, fonts::regular(12.0), t::muted());
                 let colors = view.color(it, data, cx);
-                p.circle_filled(pos2(rect.left() + 118.0, rect.center().y), 4.0, colors.1);
-                let title = p.text(pos2(rect.left() + 130.0, rect.center().y), Align2::LEFT_CENTER, it.shown_title(), FontId::proportional(13.0), t::text());
-                p.text(pos2(title.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, cx.name(it.account), FontId::proportional(11.5), t::faint());
+                p.rect_filled(Rect::from_center_size(pos2(rect.left() + 122.0, rect.center().y), vec2(3.0, 18.0)), 1.0, colors.1);
+                let title = p.text(pos2(rect.left() + 132.0, rect.center().y), Align2::LEFT_CENTER, it.shown_title(), fonts::semibold(13.0), if it.tentative { t::muted() } else { t::text() });
+                p.text(pos2(title.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, cx.name(it.account), fonts::regular(11.5), t::faint());
                 item_clicks(&response, view, it, data, actions);
             }
         }
@@ -814,101 +1037,131 @@ fn details(ui: &mut Ui, data: &BTreeMap<AccountId, AccountPim>, cx: &Ctx<'_>, se
     let cal = d.calendar(&e.calendar);
     ScrollArea::vertical().id_salt("mailalm-calendar-details-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(if e.title.is_empty() { tr("(no title)") } else { e.title.as_str() }).size(17.0).strong()).wrap());
-        });
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-            ui.painter().rect_filled(r, 2.0, calendar_color(cx, sel.account, cal));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            look::dot(ui, calendar_color(cx, sel.account, cal), 8.0);
             ui.label(RichText::new(format!("{} · {}", cx.name(sel.account), cal.map_or(tr("Calendar"), |c| c.name.as_str()))).size(12.0).color(t::muted()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if look::icon_button(ui, Icon::Close, 26.0, 15.0, tr("Close")).clicked() {
+                    actions.push(Action::Select(None));
+                }
+            });
         });
-        ui.add_space(6.0);
-        ui.label(time::span(sel.start, sel.end, e.all_day));
+        ui.add_space(4.0);
+        ui.add(egui::Label::new(RichText::new(if e.title.is_empty() { tr("(no title)") } else { e.title.as_str() }).font(fonts::semibold(18.0)).color(t::text())).wrap());
+        ui.add_space(8.0);
+        let mut when = time::span(sel.start, sel.end, e.all_day);
         if let Some(r) = &e.recurrence {
-            ui.label(RichText::new(repeat_text(r)).size(12.0).color(t::muted()));
+            when = format!("{when}\n{}", repeat_text(r));
         } else if e.recurrence_id.is_some() {
-            ui.label(RichText::new(tr("One occurrence of a series")).size(12.0).color(t::muted()));
+            when = format!("{when}\n{}", tr("One occurrence of a series"));
         }
+        info_row(ui, Icon::Clock, &when);
         if !e.location.is_empty() {
-            ui.label(trf!("Where: {location}", location = e.location));
+            info_row(ui, Icon::Pin, &e.location);
         }
         if let Some(o) = &e.online {
             match link_domain(&o.url) {
                 Some(domain) => {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(trf!("Online meeting at {domain}", domain = domain));
-                        if ui.button(tr("Open in the browser")).on_hover_text(o.url.as_str()).clicked() {
+                    info_row(ui, Icon::Video, &trf!("Online meeting at {domain}", domain = domain));
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        if look::outline(ui, true, Some(Icon::External), tr("Open in the browser")).on_hover_text(o.url.as_str()).clicked() {
                             actions.push(Action::Open(o.url.clone()));
                         }
                     });
                 }
-                None => {
-                    ui.label(RichText::new(tr("Online meeting: the link is being made by the provider.")).size(12.0).color(t::faint()));
-                }
+                None => info_row(ui, Icon::Video, tr("Online meeting: the link is being made by the provider.")),
             }
         }
-        ui.label(RichText::new(trf!("Shows as: {status}", status = busy_label(e.busy))).size(12.0).color(t::muted()));
+        info_row(ui, Icon::Calendar, &trf!("Shows as: {status}", status = busy_label(e.busy)));
         if let Some(o) = &e.organizer {
-            ui.add_space(6.0);
-            ui.label(RichText::new(trf!("Organizer: {organizer}", organizer = if o.name.is_empty() { o.email.clone() } else { format!("{} <{}>", o.name, o.email) })).size(12.5));
+            info_row(ui, Icon::User, &trf!("Organizer: {organizer}", organizer = if o.name.is_empty() { o.email.clone() } else { format!("{} <{}>", o.name, o.email) }));
         }
         if !e.attendees.is_empty() {
-            ui.label(RichText::new(trf!("{count} guests", count = e.attendees.len())).size(12.0).color(t::faint()));
+            info_row(ui, Icon::Users, &trf!("{count} guests", count = e.attendees.len()));
             for a in e.attendees.iter().take(30) {
                 let who = if a.name.is_empty() { a.email.clone() } else { format!("{} <{}>", a.name, a.email) };
-                ui.label(RichText::new(format!("• {who} — {}", response_label(a.response))).size(12.0));
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    look::dot(ui, response_color(a.response), 7.0);
+                    ui.add(egui::Label::new(RichText::new(format!("{who} — {}", response_label(a.response))).size(12.0)).wrap());
+                });
             }
             if e.attendees.len() > 30 {
-                ui.label(RichText::new(trf!("… and {count} more", count = e.attendees.len() - 30)).size(12.0).color(t::faint()));
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(RichText::new(trf!("… and {count} more", count = e.attendees.len() - 30)).size(12.0).color(t::faint()));
+                });
             }
         }
         let can_edit = cal.is_some_and(|c| c.can_edit);
         if let Some(mine) = e.my_response.filter(|_| !e.is_organizer && can_edit) {
-            ui.add_space(8.0);
-            ui.label(RichText::new(trf!("Your answer: {response}", response = response_label(mine))).strong());
-            ui.horizontal(|ui| {
-                for (label, answer) in [(tr("Accept"), Response::Accepted), (tr("Tentative"), Response::Tentative), (tr("Decline"), Response::Declined)] {
-                    if ui.add_enabled(mine != answer, Button::new(label)).on_hover_text(tr("Answer, and tell the organizer")).clicked() {
+            ui.add_space(10.0);
+            ui.label(RichText::new(trf!("Your answer: {response}", response = response_label(mine))).font(fonts::semibold(13.0)));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for (label, answer, icon) in [(tr("Accept"), Response::Accepted, Icon::Check), (tr("Tentative"), Response::Tentative, Icon::Help), (tr("Decline"), Response::Declined, Icon::Close)] {
+                    let r = if answer == Response::Accepted { look::primary(ui, mine != answer, Some(icon), label) } else { look::raised(ui, mine != answer, Some(icon), label) };
+                    if r.on_hover_text(tr("Answer, and tell the organizer")).clicked() {
                         actions.push(Action::Respond(sel.clone(), answer));
                     }
                 }
             });
         }
         if !e.description.trim().is_empty() {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.separator();
+            ui.add_space(4.0);
             ui.add(egui::Label::new(RichText::new(&e.description).size(13.0)).selectable(true).wrap());
         }
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.separator();
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if can_edit && (e.is_organizer || !e.is_meeting()) && ui.button(tr("Edit…")).clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if can_edit && (e.is_organizer || !e.is_meeting()) && look::outline(ui, true, None, tr("Edit…")).clicked() {
                 actions.push(Action::Edit(sel.clone()));
             }
-            if can_edit && ui.button(tr("Delete…")).clicked() {
+            if can_edit && look::outline(ui, true, Some(Icon::Trash), tr("Delete…")).clicked() {
                 *confirm_delete = true;
-            }
-            if ui.button(tr("Close")).clicked() {
-                actions.push(Action::Select(None));
             }
         });
         if *confirm_delete {
-            Frame::new().fill(t::warn_bg()).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.add_space(8.0);
+            Frame::new().fill(t::warn_bg()).corner_radius(8).inner_margin(Margin::same(12)).show(ui, |ui| {
                 let question = if e.recurrence.is_some() { tr("Delete this event and every occurrence of its series?") } else { tr("Delete this event?") };
-                ui.label(RichText::new(question).color(t::warn()));
+                ui.horizontal_wrapped(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Alert, t::warn());
+                    ui.label(RichText::new(question).font(fonts::semibold(13.0)).color(t::warn()));
+                });
                 if e.is_organizer && e.is_meeting() {
                     ui.label(RichText::new(tr("Its guests are told it is cancelled.")).size(12.0).color(t::warn()));
                 }
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button(tr("Delete")).clicked() {
+                    if look::primary(ui, true, Some(Icon::Trash), tr("Delete")).clicked() {
                         actions.push(Action::Delete(sel.clone()));
                     }
-                    if ui.button(tr("Cancel")).clicked() {
+                    if look::outline(ui, true, None, tr("Cancel")).clicked() {
                         *confirm_delete = false;
                     }
                 });
             });
         }
     });
+}
+
+/// A line of an event's details: an icon (16, muted) and its text, wrapped.
+fn info_row(ui: &mut Ui, icon: Icon, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(15.0)), icon, t::muted());
+        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(t::text())).wrap());
+    });
+    ui.add_space(2.0);
 }
 
 #[cfg(test)]
@@ -932,5 +1185,25 @@ mod tests {
         assert_eq!(time::weekday_index(monday(nov25)), 0);
         let r = Recurrence { interval: 2, count: Some(5), ..Recurrence::new(Freq::Weekly) };
         assert_eq!(repeat_text(&r), "Repeats every 2 weeks, 5 times");
+        assert_eq!(days_in_month(nov25), 30);
+        assert_eq!(days_in_month(days_from_civil(2028, 2, 10)), 29);
+        assert_eq!(days_in_month(days_from_civil(2026, 12, 31)), 31);
+    }
+
+    #[test]
+    fn the_zone_shows_its_offset() {
+        assert_eq!(utc_label(0), "UTC");
+        assert_eq!(utc_label(-5 * 3600), "UTC\u{2212}5");
+        assert_eq!(utc_label(5 * 3600 + 1800), "UTC+5:30");
+    }
+
+    #[test]
+    fn only_overlaps_between_accounts_are_conflicts() {
+        let (a, b) = (AccountId(1), AccountId(2));
+        // a's two events overlap each other (not a conflict between accounts); b's meets the
+        // second at its end (not an overlap); b's second overlaps a's first.
+        let events = [(a, 0, 100), (a, 50, 150), (b, 150, 200), (b, 90, 95)];
+        assert_eq!(cross_account_conflicts(&events), 2, "b@90 overlaps both of a's");
+        assert_eq!(cross_account_conflicts(&events[..3]), 0);
     }
 }

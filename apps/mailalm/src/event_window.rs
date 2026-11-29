@@ -5,7 +5,7 @@
 //! the user's time. What it clashes with in every calendar of every account is shown while it is
 //! planned (A3).
 
-use egui::{Align, Button, ComboBox, Frame, Grid, Id, Layout, Margin, RichText, ScrollArea, TextEdit, Ui, ViewportBuilder, ViewportCommand, ViewportId};
+use egui::{Align, Align2, Color32, ComboBox, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2};
 use mailalm_engine::PimCommand;
 use mailalm_engine::agenda::{self, Clash, Source};
 use mailalm_model::pim::{
@@ -13,10 +13,13 @@ use mailalm_model::pim::{
 };
 use mailalm_model::{AccountId, Person, Provider};
 
+use crate::agenda::look::{self, Lead};
 use crate::agenda::{CalendarChoice, Ctx, Pim, choices, link_domain, sources};
 use crate::autocomplete;
 use crate::calendar::{busy_label, repeat_text};
+use crate::fonts;
 use crate::i18n::{tr, tr_key, trf};
+use crate::icons::{self, Icon};
 use crate::theme as t;
 use crate::time;
 use crate::zones::{self, TzRules};
@@ -102,7 +105,6 @@ pub struct EventEditor {
     online: Online,
     link: String,
     busy: BusyStatus,
-    notify: bool,
     error: Option<String>,
     confirm_delete: bool,
     confirm_close: bool,
@@ -110,6 +112,9 @@ pub struct EventEditor {
     initial: String,
     clashes: Vec<Clash>,
     clash_key: Option<(i64, i64, u64)>,
+    /// What takes the user's time on the event's day, every account (the scheduling assistant).
+    day_taken: Vec<Clash>,
+    day_key: Option<(i64, u64)>,
 }
 
 /// The wall-clock date and time of `t` in `zone` (the viewer's when empty).
@@ -147,13 +152,14 @@ impl EventEditor {
             online: Online::None,
             link: String::new(),
             busy: BusyStatus::Busy,
-            notify: true,
             error: None,
             confirm_delete: false,
             confirm_close: false,
             initial: String::new(),
             clashes: Vec::new(),
             clash_key: None,
+            day_taken: Vec::new(),
+            day_key: None,
         }
     }
 
@@ -350,9 +356,9 @@ impl EventEditor {
 
     /// Shows the window. `choices` are the calendars that can be changed, `sources` every
     /// account's calendars (for the clashes), `suggest` the addresses offered.
-    pub fn show(&mut self, ctx: &egui::Context, choices: &[CalendarChoice], sources: &[Source<'_>], generation: u64, suggest: &dyn Fn(&str) -> Vec<Person>) -> EditorAction {
+    pub fn show(&mut self, ctx: &egui::Context, choices: &[CalendarChoice], accounts: &[AccountLook], sources: &[Source<'_>], generation: u64, suggest: &dyn Fn(&str) -> Vec<Person>) -> EditorAction {
         let title = if self.title.trim().is_empty() { if self.original.is_some() { tr("Event") } else { tr("New event") }.to_owned() } else { self.title.trim().to_owned() };
-        let builder = ViewportBuilder::default().with_title(format!("{title} · MailALM")).with_app_id("mailalm").with_inner_size([660.0, 760.0]).with_min_inner_size([480.0, 420.0]);
+        let builder = ViewportBuilder::default().with_title(format!("{title} · MailALM")).with_app_id("mailalm").with_inner_size([1080.0, 780.0]).with_min_inner_size([520.0, 460.0]);
         ctx.show_viewport_immediate(ViewportId::from_hash_of(("mailalm-event", self.id)), builder, |ui, _class| {
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 if self.snapshot() == self.initial {
@@ -363,8 +369,8 @@ impl EventEditor {
             }
             self.update_clashes(sources, generation);
             let mut action = EditorAction::None;
-            egui::CentralPanel::default().frame(Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(18, 14))).show(ui, |ui| {
-                action = self.body(ui, choices, suggest);
+            egui::CentralPanel::default().frame(Frame::new().fill(t::panel()).inner_margin(Margin::ZERO)).show(ui, |ui| {
+                action = self.body(ui, choices, accounts, suggest);
             });
             action
         })
@@ -374,196 +380,287 @@ impl EventEditor {
         let Ok((start, end)) = self.times() else {
             self.clashes.clear();
             self.clash_key = None;
+            self.day_taken.clear();
+            self.day_key = None;
             return;
         };
-        if self.clash_key == Some((start, end, generation)) {
-            return;
-        }
         let uid = self.original.as_ref().map(|o| o.uid.clone()).unwrap_or_default();
-        self.clashes = agenda::clashes(sources, start, end, &uid, &TzRules);
-        self.clash_key = Some((start, end, generation));
+        if self.clash_key != Some((start, end, generation)) {
+            self.clashes = agenda::clashes(sources, start, end, &uid, &TzRules);
+            self.clash_key = Some((start, end, generation));
+        }
+        let day = time::local_day(start);
+        if self.day_key != Some((day, generation)) {
+            self.day_taken = agenda::clashes(sources, time::day_start(day), time::day_start(day + 1), &uid, &TzRules);
+            self.day_key = Some((day, generation));
+        }
     }
 
-    fn body(&mut self, ui: &mut Ui, choices: &[CalendarChoice], suggest: &dyn Fn(&str) -> Vec<Person>) -> EditorAction {
+    fn body(&mut self, ui: &mut Ui, choices: &[CalendarChoice], accounts: &[AccountLook], suggest: &dyn Fn(&str) -> Vec<Person>) -> EditorAction {
         let mut action = EditorAction::None;
         let choice = choices.iter().find(|c| c.account == self.account && c.calendar == self.calendar).cloned();
         let provider = choice.as_ref().map(|c| c.provider);
         let me = choice.as_ref().map(|c| c.address.clone()).unwrap_or_default();
         let is_meeting_guest = self.original.as_ref().is_some_and(|o| o.is_meeting() && !o.is_organizer);
-        ui.horizontal(|ui| {
-            let save = ui.add_enabled(choice.is_some() && !is_meeting_guest, Button::new(RichText::new(tr("Save")).strong().color(t::on_accent())).fill(t::accent()));
-            if save.clicked() {
-                match self.build(&me) {
-                    Ok(e) => {
-                        let notify = self.notify && e.is_meeting();
-                        action = EditorAction::Save(self.account, Box::new(e), notify);
-                    }
-                    Err(err) => self.error = Some(err),
-                }
-            }
-            if ui.button(tr("Cancel")).clicked() {
-                if self.snapshot() == self.initial {
-                    action = EditorAction::Close;
-                } else {
-                    self.confirm_close = true;
-                }
-            }
-            if self.original.is_some() && ui.button(tr("Delete…")).clicked() {
-                self.confirm_delete = true;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(c) = &choice {
-                    ui.label(RichText::new(&c.label).size(12.0).color(t::muted()));
-                }
-            });
-        });
-        if is_meeting_guest {
-            ui.label(RichText::new(tr("You are a guest of this meeting: only its organizer can change it. Answer it from the calendar.")).color(t::warn()));
-        }
-        if self.confirm_close {
-            warn_frame(ui, |ui| {
-                ui.label(RichText::new(tr("Close without saving? Your changes are lost.")).color(t::warn()));
-                if ui.button(tr("Close")).clicked() {
-                    action = EditorAction::Close;
-                }
-                if ui.button(tr("Keep editing")).clicked() {
-                    self.confirm_close = false;
-                }
-            });
-        }
-        if self.confirm_delete
-            && let Some(o) = &self.original
-        {
-            let tell = o.is_organizer && o.is_meeting();
-            warn_frame(ui, |ui| {
-                ui.label(RichText::new(if o.recurrence.is_some() { tr("Delete this event and every occurrence of its series?") } else { tr("Delete this event?") }).color(t::warn()));
-                if ui.button(tr("Delete")).clicked() {
-                    action = EditorAction::Delete(self.account, Box::new(o.clone()), tell);
-                }
-                if ui.button(tr("Keep it")).clicked() {
-                    self.confirm_delete = false;
-                }
-            });
-        }
-        if let Some(e) = &self.error {
-            ui.label(RichText::new(e.as_str()).color(t::danger()));
-        }
-        ui.add_space(8.0);
-        ScrollArea::vertical().id_salt(("mailalm-event-scroll", self.id)).auto_shrink([false, false]).show(ui, |ui| {
-            self.fields(ui, choices, provider, suggest);
-            self.clash_list(ui);
-        });
-        action
-    }
 
-    fn fields(&mut self, ui: &mut Ui, choices: &[CalendarChoice], provider: Option<Provider>, suggest: &dyn Fn(&str) -> Vec<Person>) {
-        let id = self.id;
-        Grid::new(("mailalm-event-fields", id)).num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            ui.label(RichText::new(tr("Calendar")).color(t::muted()));
-            let current = choices.iter().find(|c| c.account == self.account && c.calendar == self.calendar).map_or_else(|| tr("(a calendar that can't be changed)").to_owned(), |c| c.label.clone());
-            if self.original.is_some() {
-                ui.label(current);
-            } else {
-                let mut picked: Option<(AccountId, String)> = None;
-                ComboBox::from_id_salt(("mailalm-event-calendar", id)).selected_text(current).width(360.0).show_ui(ui, |ui| {
-                    for c in choices {
-                        let on = c.account == self.account && c.calendar == self.calendar;
-                        if ui.selectable_label(on, c.label.as_str()).clicked() {
-                            picked = Some((c.account, c.calendar.clone()));
+        // The commands, at the foot: Send invitations (or Save), Save without sending (an IMAP
+        // account sends the invitations itself: the providers always do), Cancel, Delete.
+        egui::Panel::bottom(Id::new(("mailalm-event-foot", self.id))).frame(Frame::new().fill(t::panel()).stroke(Stroke::new(1.0, t::line())).inner_margin(Margin::symmetric(24, 12))).show(ui, |ui| {
+            if is_meeting_guest {
+                ui.label(RichText::new(tr("You are a guest of this meeting: only its organizer can change it. Answer it from the calendar.")).color(t::warn()));
+                ui.add_space(6.0);
+            }
+            if self.confirm_close {
+                warn_frame(ui, |ui| {
+                    ui.label(RichText::new(tr("Close without saving? Your changes are lost.")).color(t::warn()));
+                    if look::primary(ui, true, None, tr("Close")).clicked() {
+                        action = EditorAction::Close;
+                    }
+                    if look::outline(ui, true, None, tr("Keep editing")).clicked() {
+                        self.confirm_close = false;
+                    }
+                });
+            }
+            if self.confirm_delete
+                && let Some(o) = &self.original
+            {
+                let tell = o.is_organizer && o.is_meeting();
+                warn_frame(ui, |ui| {
+                    ui.label(RichText::new(if o.recurrence.is_some() { tr("Delete this event and every occurrence of its series?") } else { tr("Delete this event?") }).color(t::warn()));
+                    if look::primary(ui, true, Some(Icon::Trash), tr("Delete")).clicked() {
+                        action = EditorAction::Delete(self.account, Box::new(o.clone()), tell);
+                    }
+                    if look::outline(ui, true, None, tr("Keep it")).clicked() {
+                        self.confirm_delete = false;
+                    }
+                });
+            }
+            if let Some(e) = &self.error {
+                ui.label(RichText::new(e.as_str()).color(t::danger()));
+                ui.add_space(4.0);
+            }
+            let can_save = choice.is_some() && !is_meeting_guest;
+            let has_guests = !self.guests.trim().is_empty();
+            let imap = matches!(provider, Some(Provider::Imap(_)));
+            let mut save: Option<bool> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if has_guests {
+                    let label = if self.original.is_some() { tr("Save and send the update") } else { tr("Send invitations") };
+                    if look::primary(ui, can_save, Some(Icon::Send), label).clicked() {
+                        save = Some(true);
+                    }
+                    if imap && look::outline(ui, can_save, None, tr("Save without sending")).clicked() {
+                        save = Some(false);
+                    }
+                } else if look::primary(ui, can_save, Some(Icon::Check), tr("Save")).clicked() {
+                    save = Some(false);
+                }
+                if look::flat(ui, true, None, tr("Cancel")).clicked() {
+                    if self.snapshot() == self.initial {
+                        action = EditorAction::Close;
+                    } else {
+                        self.confirm_close = true;
+                    }
+                }
+                if self.original.is_some() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if look::outline(ui, true, Some(Icon::Trash), tr("Delete…")).clicked() {
+                            self.confirm_delete = true;
                         }
-                    }
-                });
-                if let Some((a, c)) = picked {
-                    self.account = a;
-                    self.calendar = c;
-                    // A meeting made by one provider can't be asked of another.
-                    if matches!(self.online, Online::Meet | Online::Teams) {
-                        self.online = Online::None;
-                    }
-                }
-            }
-            ui.end_row();
-
-            ui.label(RichText::new(tr("Title")).color(t::muted()));
-            ui.add(TextEdit::singleline(&mut self.title).desired_width(f32::INFINITY).hint_text(tr("What is it?")));
-            ui.end_row();
-
-            ui.label("");
-            if ui.checkbox(&mut self.all_day, tr("All day")).changed() {
-                self.check_dates();
-            }
-            ui.end_row();
-
-            ui.label(RichText::new(tr("Starts")).color(t::muted()));
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.start_date).desired_width(100.0).hint_text("2026-11-25"));
-                if !self.all_day {
-                    ui.add(TextEdit::singleline(&mut self.start_time).desired_width(56.0).hint_text("14:00"));
+                    });
                 }
             });
-            ui.end_row();
-            ui.label(RichText::new(tr("Ends")).color(t::muted()));
-            ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.end_date).desired_width(100.0).hint_text("2026-11-25"));
-                if !self.all_day {
-                    ui.add(TextEdit::singleline(&mut self.end_time).desired_width(56.0).hint_text("15:00"));
-                }
-            });
-            ui.end_row();
-            if !self.all_day {
-                ui.label(RichText::new(tr("Time zone")).color(t::muted()));
-                ui.horizontal(|ui| {
-                    ui.add(TextEdit::singleline(&mut self.zone).desired_width(200.0).hint_text("America/Toronto"));
-                    let z = self.zone.trim();
-                    if !z.is_empty() && !zones::known(z) {
-                        ui.label(RichText::new(tr("unknown zone")).size(12.0).color(t::danger()));
-                    }
-                });
-                ui.end_row();
-            }
-
-            ui.label(RichText::new(tr("Location")).color(t::muted()));
-            ui.add(TextEdit::singleline(&mut self.location).desired_width(f32::INFINITY).hint_text(tr("A place, a room")));
-            ui.end_row();
-
-            ui.label(RichText::new(tr("Online meeting")).color(t::muted()));
-            ui.vertical(|ui| self.online_choice(ui, provider));
-            ui.end_row();
-
-            ui.label(RichText::new(tr("Guests")).color(t::muted()));
-            ui.vertical(|ui| {
-                let width = ui.available_width();
-                autocomplete::field(ui, Id::unique(("mailalm-event-guests", id)), &mut self.guests, width, tr("name@example.com, …"), suggest);
+            if has_guests {
                 let hint = match provider {
                     Some(Provider::Outlook) => tr("Outlook sends the invitations."),
                     Some(Provider::Gmail) => tr("Google Calendar sends the invitations."),
                     _ => tr("MailALM sends the invitations by mail from this account."),
                 };
-                ui.label(RichText::new(hint).size(11.5).color(t::faint()));
-            });
-            ui.end_row();
+                ui.add_space(4.0);
+                ui.label(RichText::new(hint).size(12.0).color(t::faint()));
+            }
+            if let Some(notify) = save {
+                match self.build(&me) {
+                    Ok(e) => {
+                        let notify = notify && e.is_meeting();
+                        action = EditorAction::Save(self.account, Box::new(e), notify);
+                    }
+                    Err(err) => self.error = Some(err),
+                }
+            }
+        });
 
-            ui.label(RichText::new(tr("Reminder")).color(t::muted()));
-            self.reminder_choice(ui, provider);
-            ui.end_row();
-
-            ui.label(RichText::new(tr("Repeat")).color(t::muted()));
-            ui.vertical(|ui| self.repeat_choice(ui));
-            ui.end_row();
-
-            ui.label(RichText::new(tr("Show as")).color(t::muted()));
-            ComboBox::from_id_salt(("mailalm-event-busy", id)).selected_text(busy_label(self.busy)).show_ui(ui, |ui| {
-                for b in [BusyStatus::Free, BusyStatus::Tentative, BusyStatus::Busy, BusyStatus::OutOfOffice] {
-                    ui.selectable_value(&mut self.busy, b, busy_label(b));
+        // The scheduling assistant beside the fields when the window is wide, under them else.
+        let wide = ui.available_width() >= 900.0;
+        if wide {
+            egui::Panel::right(Id::new(("mailalm-event-assistant", self.id)))
+                .resizable(false)
+                .exact_size((ui.available_width() - 640.0).max(380.0))
+                .frame(Frame::new().fill(t::panel2()).inner_margin(Margin::symmetric(24, 20)))
+                .show(ui, |ui| {
+                    ScrollArea::vertical().id_salt(("mailalm-event-assistant-scroll", self.id)).auto_shrink([false, false]).show(ui, |ui| {
+                        self.assistant(ui, accounts);
+                    });
+                });
+        }
+        ScrollArea::vertical().id_salt(("mailalm-event-scroll", self.id)).auto_shrink([false, false]).show(ui, |ui| {
+            Frame::new().inner_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
+                ui.set_max_width(620.0);
+                self.fields(ui, choices, accounts, provider, suggest);
+                if !wide {
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                    self.assistant(ui, accounts);
                 }
             });
-            ui.end_row();
         });
-        ui.add_space(8.0);
-        ui.label(RichText::new(tr("Description")).color(t::muted()));
-        ui.add(TextEdit::multiline(&mut self.description).desired_width(f32::INFINITY).desired_rows(6).hint_text(tr("Notes, plain text")));
-        if !self.guests.trim().is_empty() {
-            ui.checkbox(&mut self.notify, tr("Send the invitation (or its update) to the guests"));
+        action
+    }
+
+    /// The fields, one under the other as the mockup lays them out: title, organizer account,
+    /// guests, date and times, online meeting, location, reminder and calendar, repetition and
+    /// how it shows, description.
+    fn fields(&mut self, ui: &mut Ui, choices: &[CalendarChoice], accounts: &[AccountLook], provider: Option<Provider>, suggest: &dyn Fn(&str) -> Vec<Person>) {
+        let id = self.id;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let gap = 14.0;
+
+        look::field_label(ui, tr("Title"));
+        ui.add(TextEdit::singleline(&mut self.title).background_color(t::panel2()).margin(Margin::symmetric(12, 9)).font(fonts::semibold(16.0)).desired_width(f32::INFINITY).hint_text(tr("What is it?")));
+        ui.add_space(gap);
+
+        // The organizer account (a new event only: an event stays in its calendar).
+        if self.original.is_none() {
+            look::field_label(ui, tr("Organizer account"));
+            let mut picked: Option<AccountId> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for a in accounts.iter().filter(|a| choices.iter().any(|c| c.account == a.id)) {
+                    if look::choice(ui, true, a.id == self.account, Lead::Dot(a.color), &a.name, 8).clicked() {
+                        picked = Some(a.id);
+                    }
+                }
+            });
+            if let Some(a) = picked
+                && a != self.account
+                && let Some(c) = choices.iter().find(|c| c.account == a)
+            {
+                self.pick_calendar(c.account, c.calendar.clone());
+            }
+            ui.add_space(gap);
+        }
+
+        look::field_label(ui, tr("Guests"));
+        let width = ui.available_width();
+        autocomplete::field(ui, Id::unique(("mailalm-event-guests", id)), &mut self.guests, width, tr("name@example.com, …"), suggest);
+        ui.add_space(gap);
+
+        // Dates and times, side by side.
+        let all_day = self.all_day;
+        ui.columns(if all_day { 2 } else { 4 }, |cols| {
+            let mut col = 0;
+            let mut cell = |cols: &mut [Ui], label: &str, text: &mut String, hint: &str| {
+                if let Some(ui) = cols.get_mut(col) {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    look::field_label(ui, label);
+                    ui.add(look::field(text).desired_width(f32::INFINITY).hint_text(hint.to_owned()));
+                }
+                col += 1;
+            };
+            cell(cols, tr("Start date"), &mut self.start_date, "2026-11-25");
+            if !all_day {
+                cell(cols, tr("Start"), &mut self.start_time, "14:00");
+            }
+            cell(cols, tr("End date"), &mut self.end_date, "2026-11-25");
+            if !all_day {
+                cell(cols, tr("End"), &mut self.end_time, "15:00");
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if look::check(ui, &mut self.all_day, tr("All day")).changed() {
+                self.check_dates();
+            }
+            if !self.all_day {
+                ui.add_space(12.0);
+                ui.label(RichText::new(tr("Time zone")).size(12.0).color(t::muted()));
+                ui.add(look::field(&mut self.zone).desired_width(190.0).hint_text("America/Toronto"));
+                let z = self.zone.trim();
+                if !z.is_empty() && !zones::known(z) {
+                    ui.label(RichText::new(tr("unknown zone")).size(12.0).color(t::danger()));
+                }
+            }
+        });
+        ui.add_space(gap);
+
+        look::field_label(ui, tr("Online meeting"));
+        self.online_choice(ui, provider);
+        ui.add_space(gap);
+
+        look::field_label(ui, tr("Location"));
+        ui.add(look::field(&mut self.location).desired_width(f32::INFINITY).hint_text(tr("A place, a room")));
+        ui.add_space(gap);
+
+        ui.columns(2, |cols| {
+            if let [left, right] = cols {
+                left.spacing_mut().item_spacing.y = 4.0;
+                right.spacing_mut().item_spacing.y = 4.0;
+                look::field_label(left, tr("Reminder"));
+                self.reminder_choice(left, provider);
+                look::field_label(right, tr("Calendar"));
+                self.calendar_choice(right, choices);
+            }
+        });
+        ui.add_space(gap);
+
+        look::field_label(ui, tr("Repeat"));
+        self.repeat_choice(ui);
+        ui.add_space(gap);
+
+        look::field_label(ui, tr("Show as"));
+        ComboBox::from_id_salt(("mailalm-event-busy", id)).selected_text(busy_label(self.busy)).width(200.0).show_ui(ui, |ui| {
+            for b in [BusyStatus::Free, BusyStatus::Tentative, BusyStatus::Busy, BusyStatus::OutOfOffice] {
+                ui.selectable_value(&mut self.busy, b, busy_label(b));
+            }
+        });
+        ui.add_space(gap);
+
+        look::field_label(ui, tr("Description"));
+        ui.add(TextEdit::multiline(&mut self.description).background_color(t::panel2()).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(4).hint_text(tr("Notes, plain text")));
+    }
+
+    /// Moves a new event to another calendar.
+    fn pick_calendar(&mut self, account: AccountId, calendar: String) {
+        if account != self.account && matches!(self.online, Online::Meet | Online::Teams) {
+            // A meeting made by one provider can't be asked of another.
+            self.online = Online::None;
+        }
+        self.account = account;
+        self.calendar = calendar;
+    }
+
+    /// The calendar: the organizer account's calendars to choose from (a new event), else the
+    /// event's own.
+    fn calendar_choice(&mut self, ui: &mut Ui, choices: &[CalendarChoice]) {
+        let current = choices.iter().find(|c| c.account == self.account && c.calendar == self.calendar).map_or_else(|| tr("(a calendar that can't be changed)").to_owned(), |c| c.label.clone());
+        if self.original.is_some() {
+            ui.label(RichText::new(current).size(13.0));
+            return;
+        }
+        let mut picked: Option<(AccountId, String)> = None;
+        ComboBox::from_id_salt(("mailalm-event-calendar", self.id)).selected_text(current).width(ui.available_width()).show_ui(ui, |ui| {
+            for c in choices {
+                let on = c.account == self.account && c.calendar == self.calendar;
+                if ui.selectable_label(on, c.label.as_str()).clicked() {
+                    picked = Some((c.account, c.calendar.clone()));
+                }
+            }
+        });
+        if let Some((a, c)) = picked {
+            self.pick_calendar(a, c);
         }
     }
 
@@ -576,41 +673,56 @@ impl EventEditor {
         }
     }
 
+    /// The online meeting, as chips: in person only, the meeting the event has, Google Meet (a
+    /// Gmail organizer only), Microsoft Teams (an Outlook organizer only), another link.
     fn online_choice(&mut self, ui: &mut Ui, provider: Option<Provider>) {
-        let mut options: Vec<(Online, String)> = vec![(Online::None, tr("None").to_owned())];
+        let meet = provider == Some(Provider::Gmail);
+        let teams = provider == Some(Provider::Outlook);
+        let mut options: Vec<(Online, String, Icon, bool)> = vec![(Online::None, tr("In person only").to_owned(), Icon::Pin, true)];
         if let Some(o) = self.original.as_ref().and_then(|o| o.online.as_ref()).filter(|o| o.provider != MeetingProvider::Link) {
             let what = match link_domain(&o.url) {
                 Some(d) => trf!("Keep the meeting ({domain})", domain = d),
                 None => tr("Keep the meeting being made").to_owned(),
             };
-            options.push((Online::Kept, what));
+            options.push((Online::Kept, what, Icon::Video, true));
         }
-        match provider {
-            Some(Provider::Gmail) => options.push((Online::Meet, "Google Meet".to_owned())),
-            Some(Provider::Outlook) => options.push((Online::Teams, "Microsoft Teams".to_owned())),
-            _ => {}
-        }
-        options.push((Online::Link, tr("A link…").to_owned()));
-        let current = options.iter().find(|(o, _)| *o == self.online).map_or_else(|| tr("None").to_owned(), |(_, l)| l.clone());
-        ComboBox::from_id_salt(("mailalm-event-online", self.id)).selected_text(current).width(260.0).show_ui(ui, |ui| {
-            for (o, label) in &options {
-                ui.selectable_value(&mut self.online, *o, label.as_str());
-            }
-        });
-        match self.online {
-            Online::Teams => {
-                ui.label(RichText::new(tr("Microsoft makes the Teams link if this account offers it; if it doesn't, saving says so and nothing is made.")).size(11.5).color(t::faint()));
-            }
-            Online::Meet => {
-                ui.label(RichText::new(tr("Google makes the Meet link when the event is saved.")).size(11.5).color(t::faint()));
-            }
-            Online::Link => {
-                ui.add(TextEdit::singleline(&mut self.link).desired_width(f32::INFINITY).hint_text("https://…"));
-                if let Some(d) = link_domain(&self.link) {
-                    ui.label(RichText::new(trf!("Guests will see a link to {domain}.", domain = d)).size(11.5).color(t::faint()));
+        options.push((Online::Meet, "Google Meet".to_owned(), Icon::Video, meet));
+        options.push((Online::Teams, "Microsoft Teams".to_owned(), Icon::Video, teams));
+        options.push((Online::Link, tr("Other link").to_owned(), Icon::Link, true));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (o, label, icon, enabled) in &options {
+                let r = look::choice(ui, *enabled, self.online == *o, Lead::Icon(*icon), label, 8);
+                let r = match o {
+                    Online::Meet => r.on_disabled_hover_text(tr("Google Meet needs a Gmail organizer.")),
+                    Online::Teams => r.on_disabled_hover_text(tr("Teams needs an Outlook organizer.")),
+                    _ => r,
+                };
+                if r.clicked() {
+                    self.online = *o;
                 }
             }
-            Online::None | Online::Kept => {}
+        });
+        let note = match self.online {
+            Online::Teams => tr("Microsoft makes the Teams link if this account offers it; if it doesn't, saving says so and nothing is made."),
+            Online::Meet => tr("Google makes the Meet link when the event is saved."),
+            Online::None => tr("No online meeting. Location only."),
+            Online::Link => tr("Paste a link from any service. It is shown to guests as is."),
+            Online::Kept => "",
+        };
+        let need = match (meet, teams) {
+            (false, false) => tr(" Google Meet needs a Gmail organizer; Teams needs an Outlook organizer."),
+            (true, false) => tr(" Teams needs an Outlook organizer."),
+            _ => tr(" Google Meet needs a Gmail organizer."),
+        };
+        ui.add_space(2.0);
+        ui.label(RichText::new(format!("{note}{need}").trim()).size(12.0).color(t::muted()));
+        if self.online == Online::Link {
+            ui.add_space(4.0);
+            ui.add(look::field(&mut self.link).desired_width(f32::INFINITY).hint_text("https://…"));
+            if let Some(d) = link_domain(&self.link) {
+                ui.label(RichText::new(trf!("Guests will see a link to {domain}.", domain = d)).size(12.0).color(t::faint()));
+            }
         }
     }
 
@@ -703,31 +815,220 @@ impl EventEditor {
         }
     }
 
+    /// The scheduling assistant: the event's day from eight hours around it, the time taken in
+    /// every calendar of every account in one row (each in its account's colour), the guests
+    /// (whose availability MailALM does not ask for), the time chosen; then free times nearby to
+    /// pick, and what the event clashes with.
+    fn assistant(&mut self, ui: &mut Ui, accounts: &[AccountLook]) {
+        let Ok((start, end)) = self.times() else {
+            ui.label(RichText::new(tr("Scheduling assistant")).font(fonts::semibold(16.0)).color(t::text()));
+            ui.label(RichText::new(tr("Write a date and times to see your day.")).size(12.0).color(t::faint()));
+            return;
+        };
+        let day = time::local_day(start);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.label(RichText::new(trf!("Scheduling assistant · {weekday} {date}", weekday = time::day_short(day), date = time::date(day))).font(fonts::semibold(16.0)).color(t::text()));
+            let n = accounts.len();
+            let note = if n == 1 { tr("Your row shows your account").to_owned() } else { trf!("Your row combines all {count} accounts", count = n) };
+            ui.label(RichText::new(note).size(13.0).color(t::faint()));
+        });
+        ui.add_space(10.0);
+        if self.all_day {
+            ui.label(RichText::new(tr("An all-day event takes the whole day.")).size(12.0).color(t::faint()));
+        } else {
+            self.availability(ui, accounts, day, start, end);
+            self.suggestions(ui, day, start, end);
+        }
+        ui.add_space(12.0);
+        self.clash_list(ui);
+    }
+
+    /// The hours around the event, a row for the user and one for each guest.
+    fn availability(&self, ui: &mut Ui, accounts: &[AccountLook], day: i64, start: i64, end: i64) {
+        let hours = 8i64;
+        let start_hour = (time::local(start) - day * 86_400).div_euclid(3600);
+        let end_hour = (time::local(end) - day * 86_400 + 3599).div_euclid(3600);
+        let first = if start_hour >= 9 && end_hour <= 17 { 9 } else { (start_hour - 2).clamp(0, 24 - hours) };
+        let from = day * 86_400 + first * 3600;
+        let span = (hours * 3600) as f32;
+        let name_w = 150.0;
+        let width = ui.available_width();
+        let grid_w = (width - name_w).max(160.0);
+        // x of a local wall-clock time.
+        let x_of = |left: f32, local: i64| left + ((local - from) as f32 / span).clamp(0.0, 1.0) * grid_w;
+
+        // The hours.
+        let (head, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+        for h in 0..hours {
+            let x = head.left() + name_w + h as f32 * grid_w / hours as f32;
+            ui.painter().text(pos2(x, head.center().y), Align2::LEFT_CENTER, format!("{:02}:00", first + h), fonts::regular(11.0), t::faint());
+        }
+        let guests = mailalm_mime::parse_recipients(&self.guests).unwrap_or_default();
+        let mut rows: Vec<(String, String, bool)> = vec![(tr("You").to_owned(), if accounts.len() == 1 { tr("Your account").to_owned() } else { trf!("All {count} accounts", count = accounts.len()) }, true)];
+        rows.extend(guests.iter().take(12).map(|p| (if p.name.is_empty() { p.address.clone() } else { p.name.clone() }, tr("Not known").to_owned(), false)));
+        for (name, note, mine) in rows {
+            ui.add_space(6.0);
+            let (row, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+            let p = ui.painter();
+            look::text_cut(p, pos2(row.left(), row.top() + 2.0), Align2::LEFT_TOP, &name, fonts::semibold(12.0), t::text(), name_w - 10.0);
+            look::text_cut(p, pos2(row.left(), row.top() + 17.0), Align2::LEFT_TOP, &note, fonts::regular(11.0), t::faint(), name_w - 10.0);
+            let track = Rect::from_min_size(pos2(row.left() + name_w, row.top() + 1.0), vec2(grid_w, 30.0));
+            p.rect_filled(track, 4.0, t::panel());
+            for h in 1..hours {
+                let x = track.left() + h as f32 * grid_w / hours as f32;
+                p.vline(x, track.y_range(), Stroke::new(1.0, t::line()));
+            }
+            // The time chosen, across every row.
+            let (x0, x1) = (x_of(track.left(), time::local(start)), x_of(track.left(), time::local(end)));
+            if x1 > x0 {
+                let sel = Rect::from_min_max(pos2(x0, track.top()), pos2(x1, track.bottom()));
+                p.rect_filled(sel, 0.0, t::sel());
+                p.vline(x0 + 1.0, track.y_range(), Stroke::new(2.0, t::accent()));
+                p.vline(x1 - 1.0, track.y_range(), Stroke::new(2.0, t::accent()));
+            }
+            if mine {
+                for c in &self.day_taken {
+                    let (a, b) = (x_of(track.left(), time::local(c.start)), x_of(track.left(), time::local(c.end)));
+                    if b - a < 1.0 {
+                        continue;
+                    }
+                    let color = accounts.iter().find(|x| x.id == c.account).map_or(t::muted(), |x| x.color);
+                    let block = Rect::from_min_max(pos2(a, track.top() + 5.0), pos2(b, track.bottom() - 5.0));
+                    p.rect_filled(block, 4.0, alpha(color, 217));
+                }
+            } else {
+                look::hatch(p, track.shrink2(vec2(0.0, 4.0)), alpha(t::line(), 204), 7.0, 3.0);
+            }
+        }
+        ui.add_space(8.0);
+        // The legend.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let swatch = |ui: &mut Ui, kind: u8, text: &str| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 10.0), Sense::hover());
+                    let p = ui.painter();
+                    match kind {
+                        0 => {
+                            p.rect_filled(r, 2.0, t::muted());
+                        }
+                        1 => look::hatch(p, r, t::line(), 5.0, 2.0),
+                        _ => {
+                            p.rect(r, 2.0, t::sel(), Stroke::new(1.0, t::accent()), StrokeKind::Inside);
+                        }
+                    }
+                    ui.label(RichText::new(text).size(12.0).color(t::muted()));
+                });
+            };
+            swatch(ui, 0, tr("Busy"));
+            if !guests.is_empty() {
+                swatch(ui, 1, tr("Availability not known"));
+            }
+            swatch(ui, 2, tr("Selected time"));
+        });
+        if !guests.is_empty() {
+            ui.label(RichText::new(tr("MailALM does not ask the providers for your guests' availability.")).size(12.0).color(t::faint()));
+        }
+    }
+
+    /// Free times nearby on the event's day, between 08:00 and 18:00, to pick with a click.
+    fn suggestions(&mut self, ui: &mut Ui, day: i64, start: i64, end: i64) {
+        let length = end - start;
+        let taken: Vec<(i64, i64)> = self.day_taken.iter().map(|c| (c.start, c.end)).collect();
+        let candidates: Vec<i64> = (16..36i64).map(|k| day * 86_400 + k * 1800).filter(|l| l + length <= day * 86_400 + 18 * 3600).map(time::utc_of_local).collect();
+        let free = free_starts(&taken, &candidates, length, start, 3);
+        let clear = self.clashes.is_empty();
+        ui.add_space(12.0);
+        look::field_label(ui, tr("Suggested times"));
+        let mut picked: Option<i64> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            let label = |s: i64| format!("{} – {}", time::clock(s), time::clock(s + length));
+            look::choice(ui, true, true, Lead::None, &label(start), 16);
+            for s in &free {
+                if look::choice(ui, true, false, Lead::None, &label(*s), 16).clicked() {
+                    picked = Some(*s);
+                }
+            }
+        });
+        let note = match (clear, free.is_empty()) {
+            (true, false) => tr("No known conflict at these times."),
+            (true, true) => tr("No known conflict at this time."),
+            (false, false) => tr("The time chosen clashes with your calendars; the others are free."),
+            (false, true) => tr("The time chosen clashes with your calendars, and no other time is free that day."),
+        };
+        ui.label(RichText::new(note).size(12.0).color(if clear { t::faint() } else { t::warn() }));
+        if let Some(s) = picked {
+            let zone = self.zone.clone();
+            (self.start_date, self.start_time) = split(s, &zone);
+            (self.end_date, self.end_time) = split(s + length, &zone);
+        }
+    }
+
     /// What the event clashes with in every calendar of every account.
     fn clash_list(&self, ui: &mut Ui) {
-        ui.add_space(10.0);
-        ui.separator();
         if self.times().is_err() {
             return;
         }
         if self.clashes.is_empty() {
-            ui.label(RichText::new(tr("No clash in your calendars, all accounts.")).size(12.5).color(t::ok()));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::CheckCircle, t::ok());
+                ui.label(RichText::new(tr("No clash in your calendars, all accounts.")).size(12.5).color(t::ok()));
+            });
             return;
         }
         let n = self.clashes.len();
         let heading = if n > 1 { trf!("Clashes with {count} events in your calendars:", count = n) } else { trf!("Clashes with {count} event in your calendars:", count = n) };
-        ui.label(RichText::new(heading).color(t::warn()));
-        for c in self.clashes.iter().take(20) {
-            ui.label(RichText::new(format!("• {} — {} ({})", c.title, time::span(c.start, c.end, false), busy_label(c.status))).size(12.0));
-        }
+        Frame::new().fill(t::warn_bg()).corner_radius(8).inner_margin(Margin::same(12)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint(ui.painter(), r, Icon::Alert, t::warn());
+                ui.label(RichText::new(heading).font(fonts::semibold(13.0)).color(t::warn()));
+            });
+            for c in self.clashes.iter().take(20) {
+                ui.label(RichText::new(format!("• {} — {} ({})", c.title, time::span(c.start, c.end, false), busy_label(c.status))).size(12.0).color(t::warn()));
+            }
+        });
     }
 }
 
+/// An account as the event window shows it: its name and colour.
+pub struct AccountLook {
+    pub id: AccountId,
+    pub name: String,
+    pub color: Color32,
+}
+
+/// A colour made see-through.
+fn alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Up to `n` starts among `candidates` for an event `length` seconds long that clash with none
+/// of the `taken` spans, the nearest to `current` (left out) first chosen, then in time order.
+fn free_starts(taken: &[(i64, i64)], candidates: &[i64], length: i64, current: i64, n: usize) -> Vec<i64> {
+    let mut free: Vec<i64> = candidates.iter().copied().filter(|s| *s != current && taken.iter().all(|(a, b)| !(*s < *b && *a < *s + length))).collect();
+    free.sort_by_key(|s| ((s - current).abs(), *s));
+    free.truncate(n);
+    free.sort_unstable();
+    free
+}
+
 fn warn_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    ui.add_space(6.0);
-    Frame::new().fill(t::warn_bg()).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-        ui.horizontal_wrapped(add);
+    Frame::new().fill(t::warn_bg()).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            add(ui);
+        });
     });
+    ui.add_space(8.0);
 }
 
 impl Pim {
@@ -770,6 +1071,7 @@ impl Pim {
             return;
         }
         let list = choices(&self.data, cx.ws);
+        let accounts: Vec<AccountLook> = cx.ws.accounts().iter().map(|a| AccountLook { id: a.id, name: a.name.clone(), color: t::account(a.color) }).collect();
         let srcs = sources(&self.data, cx.ws);
         let book = &self.book;
         let suggest = |typed: &str| book.suggest(typed, 8);
@@ -777,7 +1079,7 @@ impl Pim {
         let mut done: Vec<usize> = Vec::new();
         let mut sends: Vec<(AccountId, PimCommand, &'static str)> = Vec::new();
         for (n, ed) in self.editors.iter_mut().enumerate() {
-            match ed.show(ctx, &list, &srcs, generation, &suggest) {
+            match ed.show(ctx, &list, &accounts, &srcs, generation, &suggest) {
                 EditorAction::None => {}
                 EditorAction::Close => done.push(n),
                 EditorAction::Save(account, event, notify) => {
@@ -849,6 +1151,20 @@ mod tests {
         assert!(ed.build("me@bell.net").is_err(), "https only");
         ed.link = "https://zoom.us/j/123".into();
         assert!(ed.build("me@bell.net").is_ok());
+    }
+
+    #[test]
+    fn free_times_are_the_nearest_clear_ones() {
+        // Half-hours from 0 to 8 (units of 1800 s), an hour-long event at 4; taken: [2, 3) and
+        // [5.5, 7).
+        let h = 1800;
+        let candidates: Vec<i64> = (0..=8).map(|k| k * h).collect();
+        let taken = [(2 * h, 3 * h), (11 * h / 2, 7 * h)];
+        // 3 (ends at 5, before 5.5) is free, 4 is the current one, 1 and 2 clash with [2, 3),
+        // 5 runs into [5.5, 7), 7 and 8 are clear; 0 clashes? No: it ends at 2.
+        assert_eq!(free_starts(&taken, &candidates, 2 * h, 4 * h, 3), vec![0, 3 * h, 7 * h]);
+        assert_eq!(free_starts(&taken, &candidates, 2 * h, 4 * h, 1), vec![3 * h]);
+        assert!(free_starts(&[(0, 9 * h)], &candidates, 2 * h, 4 * h, 3).is_empty());
     }
 
     #[test]
