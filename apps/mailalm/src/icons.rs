@@ -1,107 +1,449 @@
-//! Small line icons, drawn with the painter (no image or icon font to embed).
+//! The line icons of the validated mockups, drawn with egui's painter (no image, icon font or SVG
+//! library to embed).
 //!
-//! Symbols in text need a font that has them. egui's fonts have neither ▾ (U+25BE) nor ✓ (U+2713):
-//! they show as empty boxes. Such symbols are drawn here instead.
+//! Each icon is the SVG path the mockups use, in a 24 x 24 box ([`Icon::path`]). This module reads
+//! that path once (moves, lines, cubic and quadratic curves, arcs), turns it into polylines, and
+//! draws them with a round-ended line in the colour asked, at any size: the icons follow the theme.
 
-use egui::{Atom, Color32, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, vec2};
+use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
-    ChevronDown,
-    ChevronLeft,
-    ChevronRight,
-    Check,
-    Minimize,
-    Maximize,
-    Close,
-    Refresh,
-    Settings,
-    Lock,
-    Plus,
+use egui::epaint::PathShape;
+use egui::{Atom, Color32, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2};
+
+mod table;
+
+pub use table::Icon;
+
+/// The mockups' usual line width, in the 24 x 24 box.
+const LINE: f32 = 2.0;
+
+/// One piece of a path, in the 24 x 24 box.
+#[derive(Clone, Debug, PartialEq)]
+struct Piece {
+    points: Vec<Pos2>,
+    closed: bool,
 }
 
-/// Draws `icon` centred in `rect`.
-pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let c = rect.center();
-    let s = Stroke::new(1.6, color);
-    let line = |a: Pos2, b: Pos2| {
-        painter.line_segment([a, b], s);
-    };
-    match icon {
-        Icon::ChevronDown => {
-            line(c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0));
-            line(c + vec2(0.0, 2.0), c + vec2(4.0, -2.0));
+/// Every icon's pieces, read once, in the order of [`Icon::ALL`].
+fn outlines() -> &'static [Vec<Piece>] {
+    static OUTLINES: OnceLock<Vec<Vec<Piece>>> = OnceLock::new();
+    OUTLINES.get_or_init(|| Icon::ALL.iter().map(|icon| parse(icon.path())).collect())
+}
+
+fn pieces(icon: Icon) -> &'static [Piece] {
+    // `Icon::ALL` lists the variants in their order (checked by a test).
+    &outlines()[icon as usize]
+}
+
+/// Draws `icon` centred in `rect`, as big as its smaller side, with the mockups' line width.
+pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    paint_with(painter, rect, icon, color, LINE);
+}
+
+/// Draws `icon` centred in `rect` with a line `width` wide in the 24 x 24 box (the mockups use 1.8 to
+/// 2.6).
+pub fn paint_with(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f32) {
+    let side = rect.width().min(rect.height());
+    if side <= 0.0 {
+        return;
+    }
+    let scale = side / 24.0;
+    let origin = rect.center() - Vec2::splat(12.0 * scale);
+    let place = |p: Pos2| origin + p.to_vec2() * scale;
+    let w = (width * scale).max(1.0);
+    let stroke = Stroke::new(w, color);
+    for piece in pieces(icon) {
+        let points: Vec<Pos2> = piece.points.iter().map(|p| place(*p)).collect();
+        let span = points.iter().fold(Rect::NOTHING, |r, p| r.union(Rect::from_min_max(*p, *p)));
+        if span.width().max(span.height()) < 0.5 {
+            // A dot ("h.01"): a round end on its own.
+            painter.circle_filled(points[0], w / 2.0, color);
+            continue;
         }
-        Icon::ChevronLeft => {
-            line(c + vec2(2.0, -4.0), c + vec2(-2.0, 0.0));
-            line(c + vec2(-2.0, 0.0), c + vec2(2.0, 4.0));
-        }
-        Icon::ChevronRight => {
-            line(c + vec2(-2.0, -4.0), c + vec2(2.0, 0.0));
-            line(c + vec2(2.0, 0.0), c + vec2(-2.0, 4.0));
-        }
-        Icon::Check => {
-            line(c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0));
-            line(c + vec2(-1.0, 3.0), c + vec2(4.0, -3.0));
-        }
-        Icon::Minimize => line(c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0)),
-        Icon::Maximize => {
-            let r = Rect::from_center_size(c, Vec2::splat(9.0));
-            line(r.left_top(), r.right_top());
-            line(r.right_top(), r.right_bottom());
-            line(r.right_bottom(), r.left_bottom());
-            line(r.left_bottom(), r.left_top());
-        }
-        Icon::Close => {
-            line(c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0));
-            line(c + vec2(5.0, -5.0), c + vec2(-5.0, 5.0));
-        }
-        Icon::Refresh => {
-            // Most of a circle, then the arrow head where it ends.
-            let r = 6.0;
-            let mut prev = None;
-            for step in 0..=14 {
-                let a = 0.6 + step as f32 * (5.2 / 14.0);
-                let p = c + vec2(a.cos() * r, a.sin() * r);
-                if let Some(q) = prev {
-                    line(q, p);
-                }
-                prev = Some(p);
-            }
-            let tip = c + vec2(0.6f32.cos() * r, 0.6f32.sin() * r);
-            line(tip, tip + vec2(-4.0, 0.5));
-            line(tip, tip + vec2(0.5, -4.0));
-        }
-        Icon::Settings => {
-            for (dy, knob) in [(-4.0, 2.0), (0.0, -3.0), (4.0, 1.0)] {
-                line(c + vec2(-6.0, dy), c + vec2(6.0, dy));
-                painter.circle_filled(c + vec2(knob, dy), 1.8, color);
-            }
-        }
-        Icon::Lock => {
-            let body = Rect::from_min_size(c + vec2(-4.0, -1.0), vec2(8.0, 6.0));
-            painter.rect_filled(body, 1.0, color);
-            painter.circle_stroke(c + vec2(0.0, -2.5), 2.6, Stroke::new(1.4, color));
-        }
-        Icon::Plus => {
-            line(c + vec2(-5.0, 0.0), c + vec2(5.0, 0.0));
-            line(c + vec2(0.0, -5.0), c + vec2(0.0, 5.0));
+        if piece.closed {
+            painter.add(PathShape::closed_line(points, stroke));
+        } else {
+            // Round ends, as the mockups' `stroke-linecap: round`.
+            painter.circle_filled(points[0], w / 2.0, color);
+            painter.circle_filled(points[points.len() - 1], w / 2.0, color);
+            painter.add(PathShape::line(points, stroke));
         }
     }
 }
 
-/// The icon as a piece of a widget's label, e.g. `ui.menu_button(("Move", icons::atom(Icon::ChevronDown)), …)`.
-/// It takes the label's text colour.
+/// The icon as a piece of a widget's label, 12 points square (a menu's chevron, e.g.
+/// `ui.menu_button((tr("Move"), icons::atom(Icon::ChevronDown)), …)`). It takes the label's text
+/// colour. A toolbar button's icon is [`atom_sized`] at 16: `(icons::atom_sized(Icon::Reply, 16.0), tr("Reply"))`.
 pub fn atom(icon: Icon) -> Atom<'static> {
-    Atom::paint(Vec2::splat(10.0), move |ui, args| paint(ui.painter(), args.rect, icon, args.fallback_text_color))
+    atom_sized(icon, 12.0)
 }
 
-/// A flat icon button with a tooltip. `hover_fill` is drawn under the icon on hover.
+/// [`atom`] at another size.
+pub fn atom_sized(icon: Icon, size: f32) -> Atom<'static> {
+    Atom::paint(Vec2::splat(size), move |ui, args| paint(ui.painter(), args.rect, icon, args.fallback_text_color))
+}
+
+/// A flat icon button with a tooltip. `hover_fill` is drawn under the icon on hover. The icon is
+/// drawn at 16 points, or smaller when `size` is.
 pub fn button(ui: &mut Ui, icon: Icon, size: Vec2, color: Color32, hover_fill: Color32, tooltip: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, 4.0, hover_fill);
     }
-    paint(ui.painter(), rect, icon, color);
+    let side = size.x.min(size.y).min(16.0);
+    paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)), icon, color);
     response.on_hover_text(tooltip)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The SVG path reader.
+
+/// Steps for a curve, and for a full turn of an arc.
+const CURVE_STEPS: usize = 10;
+const TURN_STEPS: f32 = 32.0;
+
+/// Reads an SVG path (`d`) into polylines. Unknown letters end the reading: the pieces read so far
+/// are kept.
+fn parse(d: &str) -> Vec<Piece> {
+    let mut reader = Reader { s: d.as_bytes(), i: 0 };
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut current: Vec<Pos2> = Vec::new();
+    let mut pen = pos2(0.0, 0.0);
+    let mut start = pen;
+    // The second control point of the last curve, for S and T.
+    let mut last_cubic: Option<Pos2> = None;
+    let mut last_quad: Option<Pos2> = None;
+    let mut command = b'M';
+
+    let flush = |current: &mut Vec<Pos2>, pieces: &mut Vec<Piece>, closed: bool| {
+        if !current.is_empty() {
+            pieces.push(Piece { points: std::mem::take(current), closed });
+        }
+    };
+
+    loop {
+        reader.skip_separators();
+        let Some(c) = reader.peek() else { break };
+        if c.is_ascii_alphabetic() {
+            command = c;
+            reader.i += 1;
+            if command == b'Z' || command == b'z' {
+                flush(&mut current, &mut pieces, true);
+                pen = start;
+                last_cubic = None;
+                last_quad = None;
+                continue;
+            }
+        } else if !(c.is_ascii_digit() || c == b'-' || c == b'+' || c == b'.') {
+            break;
+        }
+        let relative = command.is_ascii_lowercase();
+        let base = if relative { pen.to_vec2() } else { Vec2::ZERO };
+        let point = |r: &mut Reader| -> Option<Pos2> { Some(pos2(r.number()?, r.number()?) + base) };
+        let mut cubic = None;
+        let mut quad = None;
+        match command.to_ascii_uppercase() {
+            b'M' => {
+                let Some(p) = point(&mut reader) else { break };
+                flush(&mut current, &mut pieces, false);
+                current.push(p);
+                pen = p;
+                start = p;
+                // More pairs after a move are lines.
+                command = if relative { b'l' } else { b'L' };
+            }
+            b'L' => {
+                let Some(p) = point(&mut reader) else { break };
+                line_to(&mut current, pen, p);
+                pen = p;
+            }
+            b'H' => {
+                let Some(x) = reader.number() else { break };
+                let p = pos2(x + base.x, pen.y);
+                line_to(&mut current, pen, p);
+                pen = p;
+            }
+            b'V' => {
+                let Some(y) = reader.number() else { break };
+                let p = pos2(pen.x, y + base.y);
+                line_to(&mut current, pen, p);
+                pen = p;
+            }
+            b'C' => {
+                let (Some(c1), Some(c2), Some(p)) = (point(&mut reader), point(&mut reader), point(&mut reader)) else { break };
+                cubic_to(&mut current, pen, c1, c2, p);
+                cubic = Some(c2);
+                pen = p;
+            }
+            b'S' => {
+                let (Some(c2), Some(p)) = (point(&mut reader), point(&mut reader)) else { break };
+                let c1 = last_cubic.map_or(pen, |c| pen + (pen - c));
+                cubic_to(&mut current, pen, c1, c2, p);
+                cubic = Some(c2);
+                pen = p;
+            }
+            b'Q' => {
+                let (Some(c1), Some(p)) = (point(&mut reader), point(&mut reader)) else { break };
+                quad_to(&mut current, pen, c1, p);
+                quad = Some(c1);
+                pen = p;
+            }
+            b'T' => {
+                let Some(p) = point(&mut reader) else { break };
+                let c1 = last_quad.map_or(pen, |c| pen + (pen - c));
+                quad_to(&mut current, pen, c1, p);
+                quad = Some(c1);
+                pen = p;
+            }
+            b'A' => {
+                let (Some(rx), Some(ry), Some(rotation)) = (reader.number(), reader.number(), reader.number()) else { break };
+                let (Some(large), Some(sweep)) = (reader.flag(), reader.flag()) else { break };
+                let Some(p) = point(&mut reader) else { break };
+                arc_to(&mut current, pen, rx, ry, rotation, large, sweep, p);
+                pen = p;
+            }
+            _ => break,
+        }
+        last_cubic = cubic;
+        last_quad = quad;
+    }
+    flush(&mut current, &mut pieces, false);
+    pieces
+}
+
+struct Reader<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Reader<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn skip_separators(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b',' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    /// A number: "-14.7", ".01", "4e-3". A second "." or a sign starts the next number ("0-14.7").
+    fn number(&mut self) -> Option<f32> {
+        self.skip_separators();
+        let begin = self.i;
+        if matches!(self.peek(), Some(b'-' | b'+')) {
+            self.i += 1;
+        }
+        let mut dot = false;
+        let mut digits = false;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                digits = true;
+            } else if c == b'.' && !dot {
+                dot = true;
+            } else {
+                break;
+            }
+            self.i += 1;
+        }
+        if digits && matches!(self.peek(), Some(b'e' | b'E')) {
+            let mark = self.i;
+            self.i += 1;
+            if matches!(self.peek(), Some(b'-' | b'+')) {
+                self.i += 1;
+            }
+            if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+            } else {
+                self.i = mark;
+            }
+        }
+        if !digits {
+            self.i = begin;
+            return None;
+        }
+        std::str::from_utf8(&self.s[begin..self.i]).ok()?.parse().ok()
+    }
+
+    /// An arc's flag: one "0" or "1", which may touch the next number ("a8 8 0 0114 4").
+    fn flag(&mut self) -> Option<bool> {
+        self.skip_separators();
+        let flag = match self.peek()? {
+            b'0' => false,
+            b'1' => true,
+            _ => return None,
+        };
+        self.i += 1;
+        Some(flag)
+    }
+}
+
+fn line_to(current: &mut Vec<Pos2>, pen: Pos2, p: Pos2) {
+    if current.is_empty() {
+        current.push(pen);
+    }
+    current.push(p);
+}
+
+fn cubic_to(current: &mut Vec<Pos2>, p0: Pos2, c1: Pos2, c2: Pos2, p3: Pos2) {
+    if current.is_empty() {
+        current.push(p0);
+    }
+    for step in 1..=CURVE_STEPS {
+        let t = step as f32 / CURVE_STEPS as f32;
+        let u = 1.0 - t;
+        let p = p0.to_vec2() * (u * u * u) + c1.to_vec2() * (3.0 * u * u * t) + c2.to_vec2() * (3.0 * u * t * t) + p3.to_vec2() * (t * t * t);
+        current.push(p.to_pos2());
+    }
+}
+
+fn quad_to(current: &mut Vec<Pos2>, p0: Pos2, c1: Pos2, p2: Pos2) {
+    if current.is_empty() {
+        current.push(p0);
+    }
+    for step in 1..=CURVE_STEPS {
+        let t = step as f32 / CURVE_STEPS as f32;
+        let u = 1.0 - t;
+        let p = p0.to_vec2() * (u * u) + c1.to_vec2() * (2.0 * u * t) + p2.to_vec2() * (t * t);
+        current.push(p.to_pos2());
+    }
+}
+
+/// An SVG arc from `p0` to `p1`, through its centre (SVG 1.1, appendix F.6.5).
+#[allow(clippy::too_many_arguments)]
+fn arc_to(current: &mut Vec<Pos2>, p0: Pos2, rx: f32, ry: f32, rotation: f32, large: bool, sweep: bool, p1: Pos2) {
+    if current.is_empty() {
+        current.push(p0);
+    }
+    let (mut rx, mut ry) = (rx.abs(), ry.abs());
+    if rx == 0.0 || ry == 0.0 || p0 == p1 {
+        current.push(p1);
+        return;
+    }
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let dx = (p0.x - p1.x) / 2.0;
+    let dy = (p0.y - p1.y) / 2.0;
+    let x1 = cos * dx + sin * dy;
+    let y1 = -sin * dx + cos * dy;
+    // Radii too small for the two points are scaled up.
+    let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
+    if lambda > 1.0 {
+        let k = lambda.sqrt();
+        rx *= k;
+        ry *= k;
+    }
+    let num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1;
+    let den = rx * rx * y1 * y1 + ry * ry * x1 * x1;
+    let mut root = if den == 0.0 { 0.0 } else { (num / den).max(0.0).sqrt() };
+    if large == sweep {
+        root = -root;
+    }
+    let cx1 = root * rx * y1 / ry;
+    let cy1 = -root * ry * x1 / rx;
+    let cx = cos * cx1 - sin * cy1 + (p0.x + p1.x) / 2.0;
+    let cy = sin * cx1 + cos * cy1 + (p0.y + p1.y) / 2.0;
+    let angle = |ux: f32, uy: f32| uy.atan2(ux);
+    let theta1 = angle((x1 - cx1) / rx, (y1 - cy1) / ry);
+    let theta2 = angle((-x1 - cx1) / rx, (-y1 - cy1) / ry);
+    let tau = std::f32::consts::TAU;
+    let mut delta = theta2 - theta1;
+    if sweep && delta < 0.0 {
+        delta += tau;
+    } else if !sweep && delta > 0.0 {
+        delta -= tau;
+    }
+    let steps = ((delta.abs() / tau) * TURN_STEPS).ceil().max(2.0) as usize;
+    for step in 1..=steps {
+        let t = theta1 + delta * step as f32 / steps as f32;
+        let (s, c) = t.sin_cos();
+        let x = cx + rx * c * cos - ry * s * sin;
+        let y = cy + rx * c * sin + ry * s * cos;
+        current.push(pos2(x, y));
+    }
+    // The last point is exactly where the path says.
+    if let Some(last) = current.last_mut() {
+        *last = p1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_is_in_the_order_of_the_variants() {
+        for (i, icon) in Icon::ALL.iter().enumerate() {
+            assert_eq!(*icon as usize, i, "{icon:?}");
+        }
+    }
+
+    #[test]
+    fn every_icon_is_read_whole_and_fits_its_box() {
+        for icon in Icon::ALL {
+            let pieces = parse(icon.path());
+            assert!(!pieces.is_empty(), "{icon:?}");
+            // As many pieces as moves: nothing was left unread.
+            let moves = icon.path().bytes().filter(|c| *c == b'M' || *c == b'm').count();
+            assert_eq!(pieces.len(), moves, "{icon:?}");
+            for piece in &pieces {
+                for p in &piece.points {
+                    assert!(p.x.is_finite() && p.y.is_finite(), "{icon:?}");
+                    assert!((-0.5..=24.5).contains(&p.x) && (-0.5..=24.5).contains(&p.y), "{icon:?}: {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_that_touch_are_split() {
+        let pieces = parse("M20 11a8 8 0 0 0-14.7-4.3L4 8");
+        assert_eq!(pieces.len(), 1);
+        let last = *pieces[0].points.last().unwrap();
+        assert_eq!(last, pos2(4.0, 8.0));
+        let arc_end = pieces[0].points.iter().find(|p| (p.x - 5.3).abs() < 1e-3 && (p.y - 6.7).abs() < 1e-3);
+        assert!(arc_end.is_some(), "{:?}", pieces[0].points);
+    }
+
+    #[test]
+    fn two_half_arcs_make_a_circle() {
+        // The mockups' circle: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18".
+        let pieces = parse("M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18");
+        assert_eq!(pieces.len(), 1);
+        for p in &pieces[0].points {
+            let r = (p.to_vec2() - Vec2::splat(12.0)).length();
+            assert!((r - 9.0).abs() < 0.01, "{p:?} is {r} from the centre");
+        }
+        // It goes round the left side first (sweep 0 from the top), then the right side.
+        assert!(pieces[0].points.iter().any(|p| p.x < 4.0));
+        assert!(pieces[0].points.iter().any(|p| p.x > 20.0));
+    }
+
+    #[test]
+    fn closed_paths_and_dots() {
+        let pieces = parse("M5 5h14v14H5zM12 17h.01");
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces[0].closed);
+        assert_eq!(pieces[0].points, vec![pos2(5.0, 5.0), pos2(19.0, 5.0), pos2(19.0, 19.0), pos2(5.0, 19.0)]);
+        assert!(!pieces[1].closed);
+        assert_eq!(pieces[1].points.len(), 2);
+    }
+
+    #[test]
+    fn smooth_curves_mirror_the_last_control_point() {
+        // "c0 4 4 4 4 0" bulges to y > 0; "s4-4 4 0" mirrors its second control point (4, 4) into
+        // (4, -4), so it bulges to y < 0.
+        let pieces = parse("M0 0c0 4 4 4 4 0s4-4 4 0");
+        let points = &pieces[0].points;
+        assert_eq!(*points.last().unwrap(), pos2(8.0, 0.0));
+        assert!(points.iter().any(|p| p.y > 2.0));
+        assert!(points.iter().any(|p| p.y < -2.0));
+    }
+
+    #[test]
+    fn relative_moves_after_a_move_are_lines() {
+        let pieces = parse("m2 2 3 0 0 3");
+        assert_eq!(pieces[0].points, vec![pos2(2.0, 2.0), pos2(5.0, 2.0), pos2(5.0, 5.0)]);
+    }
 }

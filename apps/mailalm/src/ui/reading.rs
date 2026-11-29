@@ -3,7 +3,7 @@
 //! its text (`crate::reading`); leaving its mailing list after a confirmation that says exactly
 //! what happens (S4).
 
-use egui::{Align, Align2, Color32, FontId, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
+use egui::{Align, Align2, Color32, FontId, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
 use mailalm_engine::{Command, UnsubscribeHow};
 use mailalm_mime::{AttachmentInfo, Outgoing, Unsubscribe};
 use mailalm_model::Person;
@@ -188,7 +188,7 @@ impl MailApp {
                                 ui.horizontal(|ui| {
                                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                                     ui.painter().rect_filled(rect, 6.0, if reviewed { t::raised() } else { t::warn_bg() });
-                                    icons::paint(ui.painter(), rect, if reviewed { Icon::Check } else { Icon::Lock }, attachments::lock_color(reviewed));
+                                    icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), if reviewed { Icon::Check } else { Icon::Lock }, attachments::lock_color(reviewed));
                                     ui.vertical(|ui| {
                                         ui.label(RichText::new(&a.name).strong());
                                         ui.label(RichText::new(trf!("{size} · {kind} (declared)", size = size_text(a.size), kind = a.declared_type)).size(12.0).color(t::faint()));

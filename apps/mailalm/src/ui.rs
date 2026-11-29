@@ -977,7 +977,7 @@ impl MailApp {
                         }
                         ui.add_space(6.0);
                         let small = vec2(32.0, 28.0);
-                        if icons::button(ui, Icon::Settings, small, t::title_text(), hover, tr("Settings")).clicked() {
+                        if icons::button(ui, Icon::Sliders, small, t::title_text(), hover, tr("Settings")).clicked() {
                             self.page = if self.page == Page::Settings { Page::Mail } else { Page::Settings };
                             self.create_menu = None;
                         }
@@ -1181,7 +1181,7 @@ impl MailApp {
                         p.text(pos2(text_x, main_rect.center().y), Align2::LEFT_CENTER, tr("New mail"), FontId::proportional(13.5), t::on_accent());
                     }
                 }
-                icons::paint(p, arrow_rect, Icon::ChevronDown, t::on_accent());
+                icons::paint(p, Rect::from_center_size(arrow_rect.center(), Vec2::splat(14.0)), Icon::ChevronDown, t::on_accent());
                 (main, arrow)
             })
             .inner;
