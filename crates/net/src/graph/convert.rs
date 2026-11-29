@@ -161,6 +161,27 @@ pub(super) fn summary_of(m: &Value) -> Summary {
     }
 }
 
+/// Which of the selected fields `m` carried. A sender counts if either `from` or `sender` is
+/// there; a date if either `receivedDateTime` or `sentDateTime` is.
+pub(super) fn present_of(m: &Value) -> super::Present {
+    let has = |k: &str| m.get(k).is_some();
+    super::Present {
+        subject: has("subject"),
+        from: has("from") || has("sender"),
+        to: has("toRecipients"),
+        cc: has("ccRecipients"),
+        date: has("receivedDateTime") || has("sentDateTime"),
+        is_read: has("isRead"),
+        flag: has("flag"),
+        is_draft: has("isDraft"),
+        has_attachments: has("hasAttachments"),
+        preview: has("bodyPreview"),
+        message_id: has("internetMessageId"),
+        thread: has("conversationId"),
+        categories: has("categories"),
+    }
+}
+
 /// Every error code in Graph's error (its `code`, and each `innerError`'s, a few levels deep).
 pub(super) fn error_codes(body: Option<&Value>) -> Vec<String> {
     let mut out = Vec::new();

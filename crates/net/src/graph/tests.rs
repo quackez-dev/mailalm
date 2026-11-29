@@ -195,6 +195,84 @@ fn delta_pages() {
     assert!(seen[1].starts_with("GET /v1.0/me/mailfolders('IN')/messages/delta?$skiptoken=abc "), "{}", seen[1]);
 }
 
+/// An updated message given with only its id and its read mark (as Outlook.com does once it is
+/// read elsewhere): the fields it left out keep the cached ones, they are not emptied.
+#[test]
+fn a_partial_entry_keeps_the_cached_fields() {
+    let (base, seen) = serve_with_links(|base| {
+        vec![ok(&json!({"value": [
+            message(),
+            {"id": "M1", "isRead": false},
+            {"id": "M1", "flag": {"flagStatus": "notFlagged"}, "categories": ["Blue"]},
+        ], "@odata.deltaLink": format!("{base}/v1.0/me/mailfolders('IN')/messages/delta?$deltatoken=xyz")}))]
+    });
+    let (_, mut c) = client(&base);
+    let mut page = c.delta("IN", None).unwrap();
+    assert!(matches!(page.next, DeltaNext::Done(_)));
+    assert_eq!(page.changed.len(), 3);
+    let flags_only = page.changed.pop().unwrap();
+    let read_only = page.changed.pop().unwrap();
+    let whole = page.changed.pop().unwrap();
+    // The sample message has no conversation id and no categories.
+    assert_eq!(whole.present, Present { thread: false, categories: false, ..Present::ALL });
+    assert!(whole.present.whole());
+    assert_eq!(read_only.present, Present { is_read: true, ..Present::default() });
+    assert!(!read_only.present.whole());
+
+    let mut cached = whole.summary.clone();
+    cached.uid = 7;
+    cached.preview = "A longer preview, taken from the whole message".into();
+    cached.flags.answered = true;
+    cached.in_reply_to = "parent@x.example".into();
+    let after_read = read_only.merged(&cached);
+    assert_eq!(after_read.uid, 7);
+    assert!(!after_read.flags.seen, "the read mark changed");
+    assert!(after_read.flags.flagged && after_read.flags.answered, "the marks it didn't give stay");
+    assert_eq!((after_read.from.address.as_str(), after_read.subject.as_str()), ("zoe@studio.example", "Hello  world"));
+    assert_eq!(after_read.date, cached.date);
+    assert_eq!(after_read.to, cached.to);
+    assert_eq!(after_read.preview, cached.preview);
+    assert_eq!(after_read.message_id, cached.message_id);
+    assert_eq!(after_read.in_reply_to, "parent@x.example");
+    assert!(after_read.has_attachments);
+
+    let after_flag = flags_only.merged(&after_read);
+    assert!(!after_flag.flags.flagged && !after_flag.flags.seen);
+    assert_eq!(after_flag.categories, ["Blue"]);
+    assert_eq!(after_flag.subject, "Hello  world");
+
+    // The whole entry replaces every field it has, its preview too; an empty preview from Graph
+    // doesn't replace one the cache has.
+    let mut old = cached.clone();
+    old.subject = "Old subject".into();
+    let again = whole.clone().merged(&old);
+    assert_eq!(again.subject, "Hello  world");
+    assert_eq!(again.preview, "Line one Line two");
+    let mut no_preview = whole.clone();
+    no_preview.summary.preview.clear();
+    assert_eq!(no_preview.merged(&cached).preview, cached.preview);
+    assert_eq!(seen.join().unwrap().len(), 1);
+}
+
+/// One message's fields, read whole for a message the cache has only in part.
+#[test]
+fn one_message_read_whole() {
+    let (base, seen) = serve_with_links(|_| {
+        vec![ok(&message()), answer("404 Not Found", r#"{"error":{"code":"ErrorItemNotFound","message":"gone"}}"#), ok(&json!([1, 2]))]
+    });
+    let (_, mut c) = client(&base);
+    let m = c.message("M1").unwrap().unwrap();
+    assert_eq!(m.id, "M1");
+    assert!(m.present.whole());
+    assert_eq!(m.summary.from.address, "zoe@studio.example");
+    assert_eq!(c.message("M2").unwrap(), None);
+    assert!(matches!(c.message("M3"), Err(NetError::Protocol(_))));
+    assert!(matches!(c.message("bad id"), Err(NetError::Invalid(_))));
+    let seen = seen.join().unwrap();
+    assert!(seen[0].starts_with(&format!("GET /v1.0/me/messages/M1?$select={DELTA_FIELDS} ")), "{}", seen[0]);
+    assert!(seen[0].contains("Prefer: IdType=\"ImmutableId\"\r\n"), "{}", seen[0]);
+}
+
 #[test]
 fn dates_from_graph() {
     let day = mailalm_model::query::days_from_civil(2026, 11, 23) * 86_400;

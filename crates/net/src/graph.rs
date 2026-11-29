@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use mailalm_model::{Folder, FolderRole, Summary};
+use mailalm_model::{Flags, Folder, FolderRole, Summary};
 use serde_json::{Value, json};
 
 use crate::http::{self, Agent, Request, Response};
@@ -99,8 +99,89 @@ pub enum DeltaNext {
 pub struct GraphMessage {
     /// Its immutable id.
     pub id: String,
-    /// What the message list needs (its `uid` is 0: the engine numbers messages).
+    /// What the message list needs (its `uid` is 0: the engine numbers messages). A field the
+    /// entry did not carry is empty here: see `present`.
     pub summary: Summary,
+    /// The fields the entry carried.
+    pub present: Present,
+}
+
+/// Which of the selected fields a message's entry carried. Graph may give an updated message in a
+/// delta page with only its id and the fields that changed (`isRead` after it was read
+/// elsewhere): the fields it left out keep the values the cache has, they are not emptied.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Present {
+    pub subject: bool,
+    pub from: bool,
+    pub to: bool,
+    pub cc: bool,
+    pub date: bool,
+    pub is_read: bool,
+    pub flag: bool,
+    pub is_draft: bool,
+    pub has_attachments: bool,
+    pub preview: bool,
+    pub message_id: bool,
+    pub thread: bool,
+    pub categories: bool,
+}
+
+impl Present {
+    /// Every field: the entry describes the whole message.
+    pub const ALL: Present = Present {
+        subject: true,
+        from: true,
+        to: true,
+        cc: true,
+        date: true,
+        is_read: true,
+        flag: true,
+        is_draft: true,
+        has_attachments: true,
+        preview: true,
+        message_id: true,
+        thread: true,
+        categories: true,
+    };
+
+    /// Enough to show the message in a list on its own: its date, sender and subject.
+    pub fn whole(&self) -> bool {
+        self.date && self.from && self.subject
+    }
+}
+
+impl GraphMessage {
+    /// The message's summary once this entry is applied to `old`, the one the cache has: each
+    /// field the entry carried replaces the old one, the others are kept. `uid` stays `old`'s. A
+    /// preview taken from the whole message stays when Graph's is empty; the "answered" mark,
+    /// which Graph doesn't list, stays too.
+    pub fn merged(self, old: &Summary) -> Summary {
+        let p = self.present;
+        let new = self.summary;
+        let keep_preview = !p.preview || (new.preview.is_empty() && !old.preview.is_empty());
+        Summary {
+            uid: old.uid,
+            from: if p.from { new.from } else { old.from.clone() },
+            to: if p.to { new.to } else { old.to.clone() },
+            cc: if p.cc { new.cc } else { old.cc.clone() },
+            subject: if p.subject { new.subject } else { old.subject.clone() },
+            date: if p.date && new.date != 0 { new.date } else { old.date },
+            flags: Flags {
+                seen: if p.is_read { new.flags.seen } else { old.flags.seen },
+                flagged: if p.flag { new.flags.flagged } else { old.flags.flagged },
+                answered: old.flags.answered,
+                draft: if p.is_draft { new.flags.draft } else { old.flags.draft },
+            },
+            size: old.size,
+            has_attachments: if p.has_attachments { new.has_attachments } else { old.has_attachments },
+            preview: if keep_preview { old.preview.clone() } else { new.preview },
+            message_id: if p.message_id && !new.message_id.is_empty() { new.message_id } else { old.message_id.clone() },
+            in_reply_to: old.in_reply_to.clone(),
+            references: old.references.clone(),
+            thread: if p.thread && !new.thread.is_empty() { new.thread } else { old.thread.clone() },
+            categories: if p.categories { new.categories } else { old.categories.clone() },
+        }
+    }
 }
 
 /// One request of a `$batch`: the method, the URL from the version on (`/me/messages/…`), a
@@ -253,7 +334,7 @@ impl GraphClient {
             if m.get("@removed").is_some() {
                 page.removed.push(id.to_string());
             } else {
-                page.changed.push(GraphMessage { id: id.to_string(), summary: convert::summary_of(m) });
+                page.changed.push(GraphMessage { id: id.to_string(), summary: convert::summary_of(m), present: convert::present_of(m) });
             }
         }
         let next = v.get("@odata.nextLink").and_then(Value::as_str);
@@ -279,6 +360,25 @@ impl GraphClient {
         }
         check(&resp).map_err(|e| self.hide(e))?;
         Ok(Some(resp.body))
+    }
+
+    /// One message's fields, as a full delta pass lists them (`/me/messages/{id}?$select=…`), for
+    /// a message the cache has only in part. `Ok(None)` when it is gone (404).
+    pub fn message(&mut self, id: &str) -> Result<Option<GraphMessage>> {
+        if !convert::id_ok(id) {
+            return Err(NetError::Invalid("not a message id".into()));
+        }
+        let url = format!("{}/me/messages/{}?$select={DELTA_FIELDS}", self.base, seg(id));
+        let resp = self.call(Request::get(&url, MAX_JSON), "application/json", PREFER)?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        check(&resp).map_err(|e| self.hide(e))?;
+        let m = json_of(&resp)?;
+        if !m.is_object() {
+            return Err(NetError::Protocol("Microsoft Graph sent a message that isn't a JSON object".into()));
+        }
+        Ok(Some(GraphMessage { id: id.to_owned(), summary: convert::summary_of(&m), present: convert::present_of(&m) }))
     }
 
     /// Mark messages read or unread.

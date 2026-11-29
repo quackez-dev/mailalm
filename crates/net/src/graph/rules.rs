@@ -352,7 +352,7 @@ impl GraphClient {
             .filter_map(|m| {
                 let id = m.get("id").and_then(Value::as_str).filter(|id| id_ok(id))?;
                 let folder_id = m.get("parentFolderId").and_then(Value::as_str).filter(|id| id_ok(id))?;
-                Some(Found { folder_id: folder_id.to_owned(), message: GraphMessage { id: id.to_owned(), summary: convert::summary_of(m) } })
+                Some(Found { folder_id: folder_id.to_owned(), message: GraphMessage { id: id.to_owned(), summary: convert::summary_of(m), present: convert::present_of(m) } })
             })
             .collect())
     }

@@ -39,6 +39,8 @@ const PREFETCH_OTHER: usize = 20;
 const SAVE_EVERY_PAGES: usize = 10;
 /// The most delta pages one sync of a folder reads (200 messages each).
 const MAX_PAGES: usize = 2_000;
+/// Messages read whole after a sync because the cache has them only in part (`repair`).
+const MAX_REPAIR: usize = 200;
 
 pub fn run(account: Account, start: Start) {
     let Start { base, commands, events, wake, zones } = start;
@@ -467,17 +469,18 @@ impl Outlook {
             for m in page.changed {
                 let uid = ids.number(&m.id);
                 listed.insert(uid);
-                let mut s = m.summary;
-                s.uid = uid;
                 match summaries.iter_mut().find(|o| o.uid == uid) {
-                    Some(old) => {
-                        // Graph's preview is short and plain; one taken from the whole message stays.
-                        if !old.preview.is_empty() && s.preview.is_empty() {
-                            s.preview = std::mem::take(&mut old.preview);
-                        }
-                        *old = s;
+                    // Graph may give only the fields that changed (its read mark…): the others
+                    // keep what the cache has. Graph's short preview doesn't replace one taken
+                    // from the whole message.
+                    Some(old) => *old = m.merged(old),
+                    // A message new to the cache. Given in part, its date is 0: it is read whole
+                    // below (`repair`).
+                    None => {
+                        let mut s = m.summary;
+                        s.uid = uid;
+                        summaries.push(s);
                     }
-                    None => summaries.push(s),
                 }
             }
             match page.next {
@@ -497,6 +500,10 @@ impl Outlook {
                 }
             }
         };
+
+        if done_link.is_some() {
+            self.repair(&path, &mut summaries, &mut ids);
+        }
 
         if full && done_link.is_some() {
             let gone: Vec<u32> = summaries.iter().map(|s| s.uid).filter(|u| !listed.contains(u)).collect();
@@ -521,6 +528,34 @@ impl Outlook {
             self.flush_pending();
             if folder.role == FolderRole::Inbox {
                 rules::run_new(self, &path);
+            }
+        }
+    }
+
+    /// Reads whole the messages the cache has only in part, at most [`MAX_REPAIR`] at a time: a
+    /// message Graph gave in part before the cache had it, and those MailALM 0.1.0 emptied by
+    /// putting such a part in place of the whole (no sender, no subject, date 0, so at the end of
+    /// the list). Their date is 0, which no message read whole has. A message gone from the server
+    /// is gone from the folder; an error leaves the rest for the next sync.
+    fn repair(&mut self, path: &str, summaries: &mut Vec<Summary>, ids: &mut Ids) {
+        let broken: Vec<(u32, String)> =
+            summaries.iter().filter(|s| s.date == 0).filter_map(|s| ids.by_uid.get(&s.uid).map(|id| (s.uid, id.clone()))).take(MAX_REPAIR).collect();
+        for (uid, id) in broken {
+            match self.call(|c| c.message(&id)) {
+                Ok(Some(m)) => {
+                    if let Some(old) = summaries.iter_mut().find(|s| s.uid == uid) {
+                        *old = m.merged(old);
+                    }
+                }
+                Ok(None) => {
+                    summaries.retain(|s| s.uid != uid);
+                    let _ = self.store.remove_messages(path, &[uid]);
+                    ids.forget(uid);
+                }
+                Err(_) => break,
+            }
+            if self.stop || !self.online() {
+                break;
             }
         }
     }
