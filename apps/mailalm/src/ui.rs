@@ -1613,6 +1613,14 @@ impl MailApp {
             .size_range(300.0..=720.0)
             .frame(Frame::new().fill(t::panel2()))
             .show(ui, |ui| {
+                // A resizable panel takes the width of what it holds: anything a little wider than
+                // the list (a line of chips, a long title) brought it back to its largest size at
+                // the next frame, whatever width the user gave it. The list is drawn in a box of
+                // the panel's own size, and only that box counts; what overflows it is cut.
+                let area = ui.max_rect();
+                ui.advance_cursor_after_rect(area);
+                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)));
+                ui.shrink_clip_rect(area);
                 Frame::new().inner_margin(Margin { left: 14, right: 14, top: 12, bottom: 0 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     list_title(ui, &title, &subtitle, swatch);
