@@ -107,7 +107,7 @@ MailALM is built and tested on GitHub Actions only ([build.yml](.github/workflow
 - egui and winit (storytold's forks) come from private mirrors at the audited commits;
 - tests and build run offline.
 
-A manual run or a `crafttools-v*` tag produces an unsigned MSI installer (made with WiX) with its
+A manual run or a `crafttools-v*` tag produces two unsigned MSI installers, French and English (an installation wizard made with WiX), with their
 SHA-256 sums, kept as a one-day artifact.
 
 ## License

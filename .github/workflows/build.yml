@@ -17,7 +17,7 @@
 # - Tests and build run offline.
 # - Windows only for now (PLAN.md, decision Q2).
 # - A push to main runs the tests and the release build. A `crafttools-v*` tag or a manual run also
-#   packages the MSI installer with its SHA256SUMS as a one-day artifact: this repository is public,
+#   packages the MSI installers (French and English) with their SHA256SUMS as a one-day artifact: this repository is public,
 #   so it is fetched to the PC and deleted right after the build. No release, no write token.
 name: MailALM build
 
@@ -108,17 +108,30 @@ jobs:
           # Only that folder as a source: nothing else is fetched.
           Set-Content -Path wixpkg\nuget.config -Encoding utf8 -Value '<?xml version="1.0" encoding="utf-8"?><configuration><packageSources><clear /><add key="checked" value="." /></packageSources></configuration>'
           dotnet tool install wix --version 5.0.2 --tool-path wixtool --configfile wixpkg\nuget.config
+          # Its UI extension (the installation wizard's dialogs), same release and commit as WiX (MS-RL), checked
+          # by its SHA-256 the same way (verification download of 2026-11-29), and given to wix.exe by its path:
+          # wix.exe fetches nothing.
+          Invoke-WebRequest -Uri https://www.nuget.org/api/v2/package/WixToolset.UI.wixext/5.0.2 -OutFile wixpkg\WixToolset.UI.wixext.5.0.2.zip
+          $hash = (Get-FileHash wixpkg\WixToolset.UI.wixext.5.0.2.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '5ef2c707614b9f70b6bbadd2d4abcb4124efee215e9b16bfbc80113079a604c7') { throw "the WiX UI extension is not the one checked: $hash" }
+          Expand-Archive wixpkg\WixToolset.UI.wixext.5.0.2.zip -DestinationPath wixui
+          if (-not (Test-Path wixui\wixext5\WixToolset.UI.wixext.dll)) { throw "the WiX UI extension has no wixext5 DLL" }
 
-      - name: Package (MSI, unsigned)
+      - name: Package (MSI in French and in English, unsigned)
         if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $name = "mailalm-$($env:GITHUB_REF_NAME -replace '[^A-Za-z0-9._-]', '-')-$($env:GITHUB_SHA.Substring(0, 8))-windows-x64"
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "([0-9]+\.[0-9]+\.[0-9]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force dist | Out-Null
-          .\wixtool\wix.exe build packaging\mailalm.wxs -arch x64 -d "Version=$version" -d "BinDir=target\x86_64-pc-windows-msvc\release" -o "dist\$name.msi"
-          if (-not (Test-Path "dist\$name.msi")) { throw "no MSI was made" }
-          Remove-Item "dist\$name.wixpdb" -ErrorAction SilentlyContinue
+          foreach ($l in @(@{ Culture = 'fr-FR'; Lang = '1036' }, @{ Culture = 'en-US'; Lang = '1033' })) {
+            $out = "dist\$name-$($l.Culture).msi"
+            .\wixtool\wix.exe build packaging\mailalm.wxs -arch x64 -ext wixui\wixext5\WixToolset.UI.wixext.dll `
+              -culture $l.Culture -loc "packaging\mailalm.$($l.Culture).wxl" -d "Lang=$($l.Lang)" `
+              -d "Version=$version" -d "BinDir=target\x86_64-pc-windows-msvc\release" -o $out
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $out)) { throw "no $($l.Culture) MSI was made" }
+          }
+          Remove-Item dist\*.wixpdb -ErrorAction SilentlyContinue
 
       - name: Checksums
         if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')
