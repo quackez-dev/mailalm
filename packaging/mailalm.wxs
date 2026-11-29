@@ -13,7 +13,8 @@
     shortcut (not put back by an update if the user deleted it). Uninstalled from Windows' settings.
   - The settings (%APPDATA%\MailALM), the cache (%LOCALAPPDATA%\MailALM) and the keychain entries stay when
     MailALM is uninstalled: removing an account in MailALM removes its data.
-  - The UpgradeCode never changes: a newer MSI (in either language) replaces the older one.
+  - The UpgradeCode never changes: a newer MSI, or one of the same version (in either language), replaces
+    the one installed.
   - One custom action only: "Launch MailALM" on the end page starts mailalm.exe as the user, if ticked.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
@@ -29,7 +30,9 @@
 
     <SummaryInformation Description="!(loc.Description)" />
 
-    <MajorUpgrade DowngradeErrorMessage="!(loc.DowngradeError)" />
+    <!-- The builds share their version number (0.1.0) until a release: an MSI of the same version
+         replaces the one installed too, instead of being installed beside it. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="!(loc.DowngradeError)" />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="MailALM.ico" SourceFile="apps\mailalm\windows\mailalm.ico" />
