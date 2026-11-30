@@ -39,6 +39,7 @@ use crate::time::{self, Group};
 use crate::window;
 
 mod actions;
+mod alert;
 mod appearance;
 pub(crate) mod controls;
 mod junk;
@@ -198,6 +199,8 @@ pub struct MailApp {
     rules: rules::RulesPage,
     /// Snooze and follow-ups: the date picked, the reminders due.
     later: later::LaterUi,
+    /// The new-mail popup in the screen's bottom-right corner.
+    popup: alert::NewMailPopup,
     /// The MCP access: its server, the journal, what waits for the user's confirmation.
     mcp: mcp::McpState,
     /// The import or export under way.
@@ -236,6 +239,7 @@ impl MailApp {
             page: Page::Mail,
             selected: None,
             selection: selection::Selection::default(),
+            popup: alert::NewMailPopup::default(),
             reading: None,
             list: ListCache::default(),
             filter: listing::Filter::default(),
@@ -422,6 +426,7 @@ impl MailApp {
                 Outcome::ServerResults { account, id, result } => self.server_results(account, id, result),
                 Outcome::RulePreview { account, id, hits } => self.rules.preview_arrived(account, id, hits),
                 Outcome::FollowUpDue { account, follow_up } => self.follow_up_due(account, *follow_up),
+                Outcome::NewMail { account, folder, summaries } => self.popup.arrived(account, folder, summaries),
             }
         }
         // A view on a folder the account no longer has falls back to its Inbox.
@@ -822,6 +827,7 @@ impl eframe::App for MailApp {
         self.compose_windows(ui);
         self.sending_tick(ui);
         self.pim_windows(ui);
+        self.new_mail_popup(ui);
         self.later_windows(ui);
         self.porting_window(ui);
         self.mcp_dialogs(ui);

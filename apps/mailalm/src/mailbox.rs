@@ -1,6 +1,6 @@
 //! What the interface knows of each account, kept up to date from the engine's events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mailalm_engine::{Event, Link, Reviewed, SenderRule};
 use mailalm_mime::{HtmlBody, Parsed};
@@ -111,6 +111,33 @@ pub enum Outcome {
     FollowUpDue { account: AccountId, follow_up: Box<FollowUp> },
     /// What a server's search found, or why it couldn't search.
     ServerResults { account: AccountId, id: u64, result: Result<Vec<(String, Summary)>, String> },
+    /// Unread messages new in an account's Inbox (see [`arrivals`]), newest first.
+    NewMail { account: AccountId, folder: String, summaries: Vec<Summary> },
+}
+
+/// How old a new message may be and still be announced: mail that waited on the server while
+/// MailALM was closed, a few days at most. A message dated earlier (one moved back to the Inbox,
+/// one the server lists again) is not news.
+const ANNOUNCED_WITHIN: i64 = 3 * 86_400;
+
+/// The messages of a folder's new listing that are news: unread, recent, neither their
+/// Message-ID nor their UID in the listing before (a UIDVALIDITY change keeps the Message-IDs; an
+/// Outlook message repaired from a partial entry keeps its UID). A first listing of the folder
+/// (`old` empty: the cache of a new account) announces nothing.
+pub(crate) fn arrivals(old: &[Summary], new: &[Summary], now: i64) -> Vec<Summary> {
+    if old.is_empty() {
+        return Vec::new();
+    }
+    let ids: HashSet<&str> = old.iter().map(|s| s.message_id.as_str()).filter(|id| !id.is_empty()).collect();
+    let uids: HashSet<u32> = old.iter().map(|s| s.uid).collect();
+    let mut fresh: Vec<Summary> = new
+        .iter()
+        .filter(|s| !s.flags.seen && !s.flags.draft && s.date >= now - ANNOUNCED_WITHIN)
+        .filter(|s| !uids.contains(&s.uid) && (s.message_id.is_empty() || !ids.contains(s.message_id.as_str())))
+        .cloned()
+        .collect();
+    fresh.sort_by(|a, b| b.date.cmp(&a.date));
+    fresh
 }
 
 impl Mailboxes {
@@ -134,9 +161,18 @@ impl Mailboxes {
                 Outcome::None
             }
             Event::Summaries { folder, summaries, .. } => {
-                state.summaries.insert(folder, summaries);
+                // New mail in the Inbox, for the popup (Settings, Notifications).
+                let fresh = match state.summaries.get(&folder) {
+                    Some(old) if state.inbox().is_some_and(|f| f.path == folder) => arrivals(old, &summaries, crate::time::now()),
+                    _ => Vec::new(),
+                };
+                state.summaries.insert(folder.clone(), summaries);
                 self.generation += 1;
-                Outcome::None
+                if fresh.is_empty() {
+                    Outcome::None
+                } else {
+                    Outcome::NewMail { account, folder, summaries: fresh }
+                }
             }
             Event::Message { folder, uid, parsed, html, .. } => Outcome::Message { key: MessageKey { account, folder, uid }, parsed, html },
             Event::Draft { compose, result, .. } => Outcome::Draft { compose, result },
@@ -177,5 +213,45 @@ impl Mailboxes {
             Event::FollowUpDue { follow_up, .. } => Outcome::FollowUpDue { account, follow_up },
             Event::ServerResults { id, result, .. } => Outcome::ServerResults { account, id, result },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mailalm_model::Flags;
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn mail(uid: u32, id: &str, date: i64, seen: bool) -> Summary {
+        Summary { uid, message_id: id.to_owned(), date, flags: Flags { seen, ..Flags::default() }, ..Summary::default() }
+    }
+
+    #[test]
+    fn only_unread_recent_unknown_messages_are_news() {
+        let old = vec![mail(1, "a@x", NOW - 600, false)];
+        let new = vec![
+            mail(1, "a@x", NOW - 600, false),
+            mail(2, "b@x", NOW - 60, false),
+            mail(3, "c@x", NOW - 30, true),
+            mail(4, "d@x", NOW - 10 * 86_400, false),
+            mail(5, "e@x", NOW - 5, false),
+        ];
+        let uids: Vec<u32> = arrivals(&old, &new, NOW).iter().map(|s| s.uid).collect();
+        assert_eq!(uids, vec![5, 2], "newest first; read and old messages are not news");
+    }
+
+    #[test]
+    fn a_first_listing_announces_nothing() {
+        assert!(arrivals(&[], &[mail(1, "a@x", NOW, false)], NOW).is_empty());
+    }
+
+    #[test]
+    fn a_message_known_by_its_id_or_its_uid_is_not_news() {
+        let old = vec![mail(1, "a@x", NOW, false), mail(2, "", NOW, false)];
+        // New UIDs after a UIDVALIDITY change; the Message-ID filled in by a repair.
+        let new = vec![mail(10, "a@x", NOW, false), mail(2, "b@x", NOW, false)];
+        assert!(arrivals(&old, &new, NOW).is_empty());
     }
 }

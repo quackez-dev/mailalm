@@ -2,10 +2,38 @@
 //! edges.
 
 use egui::viewport::ResizeDirection;
-use egui::{CursorIcon, Id, Rect, Sense, Ui, ViewportCommand};
+use egui::{Context, CursorIcon, Id, Pos2, Rect, Sense, Ui, Vec2, ViewportCommand, ViewportId, pos2, vec2};
 
 /// Width of the band along each edge that resizes the window.
 const EDGE: f32 = 5.0;
+/// Room left under a window put in the screen's bottom-right corner (Windows' taskbar), and at
+/// its right.
+const TASKBAR: f32 = 60.0;
+const SIDE: f32 = 12.0;
+
+/// Where a window of `size` (its outer size) goes in the bottom-right corner of the screen
+/// MailALM's window is on: the new-mail popup, the reminders. egui knows that screen's size but
+/// not where it starts: it is found from the main window's centre the last time it was on screen
+/// (a minimized window is far off), the screens taken as side by side and of one size; the
+/// primary screen until then. `None` while the screen's size is unknown.
+pub fn bottom_right(ctx: &Context, size: Vec2) -> Option<Pos2> {
+    let home = Id::unique("mailalm-screen-home");
+    let (monitor, minimized, outer) = ctx.input_for(ViewportId::ROOT, |i| {
+        let v = i.viewport();
+        (v.monitor_size, v.minimized.unwrap_or(false), v.outer_rect)
+    });
+    let monitor = monitor.filter(|m| m.x > 1.0 && m.y > 1.0)?;
+    if !minimized
+        && let Some(r) = outer
+        && r.center().x > -10_000.0
+        && r.center().y > -10_000.0
+    {
+        ctx.data_mut(|d| d.insert_temp(home, r.center()));
+    }
+    let centre: Option<Pos2> = ctx.data(|d| d.get_temp(home));
+    let origin = centre.map_or(Pos2::ZERO, |c| pos2((c.x / monitor.x).floor() * monitor.x, (c.y / monitor.y).floor() * monitor.y));
+    Some(origin + vec2(monitor.x - size.x - SIDE, monitor.y - size.y - TASKBAR))
+}
 
 /// Lets the user resize the window from its edges and corners. Call it last in the frame, so the
 /// bands are above everything else.

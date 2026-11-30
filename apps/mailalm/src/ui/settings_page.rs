@@ -215,7 +215,7 @@ impl MailApp {
                         Section::Junk => self.junk_section(ui),
                         Section::Writing => self.writing_section(ui),
                         Section::Calendar => self.calendar_section(ui),
-                        Section::Notifications => notifications_section(ui),
+                        Section::Notifications => self.notifications_section(ui),
                         Section::Appearance => self.appearance_section(ui),
                         Section::Security => self.security_section(ui),
                         Section::Mcp => self.mcp_section(ui, section.title(), section.lead()),
@@ -399,16 +399,77 @@ impl MailApp {
 
 // ---- notifications ----
 
-fn notifications_section(ui: &mut Ui) {
-    card(ui, |ui| {
-        card_title(ui, tr("New mail"));
-        muted(ui, tr("MailALM shows no Windows notifications: new mail shows in the unread counts of the folder pane, the title bar and the status bar."));
-    });
-    ui.add_space(16.0);
-    card(ui, |ui| {
-        card_title(ui, tr("Reminders"));
-        muted(ui, tr("When a reminder rings, its window opens and MailALM asks for your attention (Windows flashes it in the taskbar)."));
-    });
+impl MailApp {
+    /// The new-mail popup (as eM Client's) and the reminders.
+    fn notifications_section(&mut self, ui: &mut Ui) {
+        let mut changed = false;
+        let mut example = false;
+        let accounts: Vec<(AccountId, String, String)> = self.ws.accounts().iter().map(|a| (a.id, a.name.clone(), a.address.clone())).collect();
+        let p = &mut self.settings.popup;
+        card(ui, |ui| {
+            card_title(ui, tr("New mail"));
+            changed |= controls::switch_row(
+                ui,
+                &mut p.on,
+                tr("Show a popup for new mail"),
+                tr("In the bottom-right corner of the screen, over the other windows: the sender, the subject and the first words, with Reply, Flag and Delete. A click opens the message. Only for the Inbox, while MailALM runs."),
+            );
+            if p.on {
+                controls::row_line(ui);
+                changed |= controls::switch_row(
+                    ui,
+                    &mut p.when_in_front,
+                    tr("Also while MailALM is in front"),
+                    tr("Off: no popup while you are working in MailALM's window."),
+                );
+                controls::row_line(ui);
+                ui.label(RichText::new(tr("The popup hides itself after")).size(13.0).color(t::text()));
+                ui.add_space(4.0);
+                let labels: Vec<(u32, String)> = [5, 8, 15, 30].into_iter().map(|n| (n, trf!("{seconds} s", seconds = n))).chain([(0, tr("Until it is closed").to_owned())]).collect();
+                let options: Vec<(u32, &str)> = labels.iter().map(|(n, l)| (*n, l.as_str())).collect();
+                if let Some(n) = controls::segmented(ui, p.seconds, &options) {
+                    p.seconds = n;
+                    changed = true;
+                }
+                note(ui, tr("It stays while the mouse is over it."));
+                ui.add_space(8.0);
+                if controls::secondary(ui, tr("Show an example")).clicked() {
+                    example = true;
+                }
+            }
+        });
+        if self.settings.popup.on && !accounts.is_empty() {
+            ui.add_space(16.0);
+            let p = &mut self.settings.popup;
+            card(ui, |ui| {
+                card_title(ui, tr("Accounts with a popup"));
+                for (n, (id, name, address)) in accounts.iter().enumerate() {
+                    if n > 0 {
+                        controls::row_line(ui);
+                    }
+                    let mut on = !p.quiet.contains(id);
+                    if controls::switch_row(ui, &mut on, name, address) {
+                        p.quiet.retain(|q| q != id);
+                        if !on {
+                            p.quiet.push(*id);
+                        }
+                        changed = true;
+                    }
+                }
+            });
+        }
+        ui.add_space(16.0);
+        card(ui, |ui| {
+            card_title(ui, tr("Reminders"));
+            muted(ui, tr("When a reminder rings, its window opens in the bottom-right corner of the screen, over the other windows, and Windows flashes MailALM in the taskbar. Reminders ring only while MailALM runs."));
+        });
+        if example {
+            self.popup.example();
+        }
+        if changed && let Err(e) = self.settings.save() {
+            self.warn(e);
+        }
+    }
 }
 
 // ---- help and about ----

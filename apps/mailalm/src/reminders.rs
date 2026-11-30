@@ -141,12 +141,17 @@ impl Pim {
         let now = time::now();
         let n = self.reminders.due.len();
         let count = if n > 1 { trf!("{count} reminders", count = n) } else { trf!("{count} reminder", count = n) };
-        let builder = ViewportBuilder::default()
+        let mut builder = ViewportBuilder::default()
             .with_title(format!("{count} · MailALM"))
             .with_app_id("mailalm")
             .with_inner_size([560.0, 400.0])
             .with_min_inner_size([420.0, 240.0])
             .with_always_on_top();
+        // In the screen's bottom-right corner, as the new-mail popup (its frame and title bar
+        // around the 560 x 400 inside). Moved by the user, it stays where it was put.
+        if let Some(at) = crate::window::bottom_right(ctx, egui::vec2(576.0, 440.0)) {
+            builder = builder.with_position(at);
+        }
         let mut snooze: Vec<(Due, i64)> = Vec::new();
         let mut dismiss: Vec<Due> = Vec::new();
         let mut closed = false;

@@ -51,6 +51,29 @@ pub struct Settings {
     /// The accounts the MCP may not see.
     #[serde(default)]
     pub mcp_hidden: Vec<AccountId>,
+    /// The new-mail popup (Settings, Notifications).
+    #[serde(default)]
+    pub popup: Popup,
+}
+
+/// The new-mail popup, as eM Client's: on by default.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Popup {
+    /// New mail in an Inbox shows in the bottom-right corner of the screen.
+    pub on: bool,
+    /// Seconds before it hides itself; 0: it stays until it is closed.
+    pub seconds: u32,
+    /// It shows also while MailALM's window is in front.
+    pub when_in_front: bool,
+    /// The accounts whose new mail shows no popup.
+    pub quiet: Vec<AccountId>,
+}
+
+impl Default for Popup {
+    fn default() -> Self {
+        Self { on: true, seconds: 8, when_in_front: false, quiet: Vec::new() }
+    }
 }
 
 impl Settings {
