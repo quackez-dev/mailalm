@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use egui::{Align, Align2, Id, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 use mailalm_control::types::{ProposeTriage, TriageAction};
-use mailalm_control::{Call, Confirmation, ControlServer, Journal, JournalEntry, Kind, Outcome, PendingCall, Tool};
+use mailalm_control::{Call, Confirmation, ControlServer, Deferred, Journal, JournalEntry, Kind, Outcome, PendingCall, Tool};
+use mailalm_engine::RulesDone;
+use mailalm_model::AccountId;
 
 use super::controls::{self, Look, card, card_title, muted, note};
 use super::settings_page::Section;
@@ -48,6 +50,10 @@ pub(in crate::ui) struct McpState {
     ticked: Vec<bool>,
     /// Why the server could not start.
     error: Option<String>,
+    /// Calls waiting for an account's answer (a rule change, the rules listed), by ticket.
+    deferred: Vec<Deferred>,
+    /// The last ticket given.
+    next_ticket: u64,
 }
 
 /// The `mailalm-mcp` program beside MailALM's own.
@@ -81,13 +87,26 @@ impl MailApp {
             commands: &self.engine,
             zones: &zones,
             done: Vec::new(),
+            next_ticket: self.mcp.next_ticket,
+            deferred: Vec::new(),
         };
         let r = f(&mut backend, &mut self.mcp.journal);
         let done = std::mem::take(&mut backend.done);
+        let deferred = std::mem::take(&mut backend.deferred);
+        self.mcp.next_ticket = backend.next_ticket;
+        self.mcp.deferred.extend(deferred);
         for text in done {
             self.say(text);
         }
         r
+    }
+
+    /// An account told the outcome of a ticket: the call waiting for it is answered.
+    pub(super) fn mcp_rule_done(&mut self, account: AccountId, ticket: u64, result: Result<RulesDone, String>) {
+        let Some(i) = self.mcp.deferred.iter().position(|d| d.ticket() == ticket) else { return };
+        let d = self.mcp.deferred.swap_remove(i);
+        let answer = crate::mcp::rule_answer(d.tool(), account, result);
+        d.answer(&mut self.mcp.journal, answer);
     }
 
     /// Starts listening (MCP access turned on).
@@ -113,6 +132,9 @@ impl MailApp {
     fn stop_mcp(&mut self) {
         for p in std::mem::take(&mut self.mcp.pending) {
             p.decline(&mut self.mcp.journal);
+        }
+        for d in std::mem::take(&mut self.mcp.deferred) {
+            d.abandon(&mut self.mcp.journal, "MCP access was turned off before the account answered");
         }
         if let Some(s) = self.mcp.server.take() {
             s.stop();
@@ -144,6 +166,15 @@ impl MailApp {
             }
         }
         self.mcp.pending = kept;
+        // An account that never answered (stopped, removed): the agent has been told already.
+        let (stale, waiting): (Vec<Deferred>, Vec<Deferred>) = std::mem::take(&mut self.mcp.deferred).into_iter().partition(Deferred::is_stale);
+        self.mcp.deferred = waiting;
+        for d in stale {
+            d.abandon(&mut self.mcp.journal, "the account did not answer in time");
+        }
+        if !self.mcp.deferred.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_secs(5));
+        }
         if self.mcp.pending.len() < before {
             self.mcp.ticked.clear();
             self.say(tr("An agent stopped waiting for your answer: nothing was done."));

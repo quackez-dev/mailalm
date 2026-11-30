@@ -11,13 +11,15 @@
 //! Hidden accounts are enforced twice: a call that names one is refused, and whatever a backend
 //! returns about a hidden account (a search over every account, the calendar…) is dropped.
 
+use std::time::Instant;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::catalog::Tool;
 use crate::journal::{Confirmation, Journal, JournalEntry, Outcome};
-use crate::server::Incoming;
+use crate::server::{Incoming, RUN_WAIT};
 use crate::types::*;
 use crate::wire::{ErrorCode, ToolError};
 
@@ -34,6 +36,7 @@ pub enum Call {
     Availability(Availability),
     ListTasks(ListTasks),
     ListContacts(ListContacts),
+    ListRules(AccountArgs),
     CreateDraft(MessageDraft),
     MoveMessages(MoveMessages),
     MarkMessages(MarkMessages),
@@ -78,6 +81,7 @@ impl Call {
             Tool::Availability => Call::Availability(args(a)?),
             Tool::ListTasks => Call::ListTasks(args(a)?),
             Tool::ListContacts => Call::ListContacts(args(a)?),
+            Tool::ListRules => Call::ListRules(args(a)?),
             Tool::CreateDraft => Call::CreateDraft(args(a)?),
             Tool::MoveMessages => Call::MoveMessages(args(a)?),
             Tool::MarkMessages => Call::MarkMessages(args(a)?),
@@ -105,6 +109,7 @@ impl Call {
             Call::Availability(_) => Tool::Availability,
             Call::ListTasks(_) => Tool::ListTasks,
             Call::ListContacts(_) => Tool::ListContacts,
+            Call::ListRules(_) => Tool::ListRules,
             Call::CreateDraft(_) => Tool::CreateDraft,
             Call::MoveMessages(_) => Tool::MoveMessages,
             Call::MarkMessages(_) => Tool::MarkMessages,
@@ -125,7 +130,7 @@ impl Call {
     pub fn accounts(&self) -> Vec<u32> {
         let mut all: Vec<u32> = match self {
             Call::ListAccounts => Vec::new(),
-            Call::ListFolders(a) => vec![a.account],
+            Call::ListFolders(a) | Call::ListRules(a) => vec![a.account],
             Call::Search(s) => match &s.scope {
                 SearchScope::All => Vec::new(),
                 SearchScope::Accounts { accounts } => accounts.clone(),
@@ -162,6 +167,7 @@ impl Call {
         match self {
             Call::ListAccounts => "List the accounts".into(),
             Call::ListFolders(a) => format!("List the folders of account {}", a.account),
+            Call::ListRules(a) => format!("List the rules of account {}", a.account),
             Call::Search(s) => {
                 let scope = match &s.scope {
                     SearchScope::All => "every visible account".to_string(),
@@ -357,6 +363,9 @@ pub trait Backend {
     fn availability(&mut self, args: &Availability) -> Result<AvailabilityAnswer, ToolError>;
     fn list_tasks(&mut self, args: &ListTasks) -> Result<TasksAnswer, ToolError>;
     fn list_contacts(&mut self, args: &ListContacts) -> Result<ContactsAnswer, ToolError>;
+    /// The account's rules, read again from its server: answered later ([`Backend::defer`]),
+    /// with a [`RulesAnswer`].
+    fn list_rules(&mut self, args: &AccountArgs) -> Result<Later, ToolError>;
 
     fn create_draft(&mut self, args: &MessageDraft) -> Result<Done, ToolError>;
     fn move_messages(&mut self, args: &MoveMessages) -> Result<Done, ToolError>;
@@ -371,10 +380,89 @@ pub trait Backend {
     fn delete_messages(&mut self, args: &Messages, confirmed: &Confirmed) -> Result<Done, ToolError>;
     fn block_sender(&mut self, args: &BlockSender, confirmed: &Confirmed) -> Result<Done, ToolError>;
     fn answer_invitation(&mut self, args: &AnswerInvitation, confirmed: &Confirmed) -> Result<Done, ToolError>;
-    fn change_rule(&mut self, args: &ChangeRule, confirmed: &Confirmed) -> Result<Done, ToolError>;
+    /// Answered later, once the server has answered ([`Backend::defer`]), with a
+    /// [`RuleChangeAnswer`] or the server's error.
+    fn change_rule(&mut self, args: &ChangeRule, confirmed: &Confirmed) -> Result<Later, ToolError>;
     /// Apply the proposals the user accepted (`accepted`: their places in `args.proposals`,
     /// sorted, without repeats); the answer has an outcome for every proposal.
     fn apply_triage(&mut self, args: &ProposeTriage, accepted: &[usize], confirmed: &Confirmed) -> Result<TriageAnswer, ToolError>;
+
+    /// Keeps a call whose answer comes later (a method gave [`Later`]): the backend answers it
+    /// with [`Deferred::answer`] when the outcome of its ticket comes, or gives it up
+    /// ([`Deferred::is_stale`], [`Deferred::abandon`]).
+    fn defer(&mut self, call: Deferred);
+}
+
+/// A call the backend answers later, when a server has answered: its own number for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Later {
+    pub ticket: u64,
+}
+
+/// What running a call gave: its answer, or a ticket for an answer to come.
+enum Ran {
+    Now(Value),
+    Later(u64),
+}
+
+/// A call waiting for a server's answer (a rule change, the rules read again). The connection
+/// waits too, up to its limit ([`crate::server::RUN_WAIT`] in all); the journal gets its line
+/// when it is answered.
+#[derive(Debug)]
+pub struct Deferred {
+    incoming: Incoming,
+    ticket: u64,
+    tool: Tool,
+    accounts: Vec<u32>,
+    confirmation: Confirmation,
+    detail: String,
+    since: Instant,
+}
+
+impl Deferred {
+    /// The backend's number for the answer to come ([`Later::ticket`]).
+    pub fn ticket(&self) -> u64 {
+        self.ticket
+    }
+
+    pub fn tool(&self) -> Tool {
+        self.tool
+    }
+
+    /// Waiting longer than any connection does: the agent has been told already that the
+    /// outcome is unknown.
+    pub fn is_stale(&self) -> bool {
+        self.since.elapsed() > RUN_WAIT
+    }
+
+    /// The outcome came: the agent is told, and the journal keeps it.
+    pub fn answer(self, journal: &mut Journal, result: Result<Value, ToolError>) {
+        journal.record(entry(self.tool, self.accounts, &result, self.confirmation, self.detail));
+        self.incoming.answer(result);
+    }
+
+    /// No outcome will come (MailALM stops, the account went away): the agent is told it may
+    /// have been done.
+    pub fn abandon(self, journal: &mut Journal, why: &str) {
+        let result = Err(ToolError::new(ErrorCode::OutcomeUnknown, format!("{why}: it may have been done; check before trying again")));
+        self.answer(journal, result);
+    }
+}
+
+/// Answers a call that ran, or hands it to the backend to answer later.
+fn settle(backend: &mut dyn Backend, journal: &mut Journal, incoming: Incoming, call: &Call, result: Result<Ran, ToolError>, confirmation: Confirmation) {
+    let result = match result {
+        Ok(Ran::Later(ticket)) => {
+            let since = Instant::now();
+            let (tool, accounts, detail) = (call.tool(), call.accounts(), call.describe());
+            backend.defer(Deferred { incoming, ticket, tool, accounts, confirmation, detail, since });
+            return;
+        }
+        Ok(Ran::Now(v)) => Ok(v),
+        Err(e) => Err(e),
+    };
+    journal.record(entry(call.tool(), call.accounts(), &result, confirmation, call.describe()));
+    incoming.answer(result);
 }
 
 /// The user's approval of a pending call, and the triage lines accepted (`None`: all).
@@ -409,14 +497,28 @@ fn check_visible(backend: &dyn Backend, call: &Call) -> Result<(), ToolError> {
 
 /// Run a read or a safe write on `backend`: the accounts are checked first. A sensitive action or
 /// a triage is refused ([`ErrorCode::NeedsConfirmation`]): it goes through [`handle`] and an
-/// approval.
+/// approval. A call answered later (`list_rules`) is refused too: only [`handle`] can wait.
 pub fn dispatch(backend: &mut dyn Backend, call: &Call) -> Result<Value, ToolError> {
     check_visible(&*backend, call)?;
-    run(backend, call, None)
+    match run(backend, call, None)? {
+        Ran::Now(v) => Ok(v),
+        Ran::Later(_) => Err(ToolError::failed("this tool is answered later: it goes through `handle`")),
+    }
 }
 
-fn run(backend: &mut dyn Backend, call: &Call, approval: Option<&Approval>) -> Result<Value, ToolError> {
+/// Runs a call: its answer now, or a ticket for the answer to come (the rules, which wait for
+/// the server).
+fn run(backend: &mut dyn Backend, call: &Call, approval: Option<&Approval>) -> Result<Ran, ToolError> {
     match call {
+        Call::ListRules(x) => backend.list_rules(x).map(|l| Ran::Later(l.ticket)),
+        Call::ChangeRule(x) => backend.change_rule(x, confirmed(approval)?).map(|l| Ran::Later(l.ticket)),
+        _ => run_now(backend, call, approval).map(Ran::Now),
+    }
+}
+
+fn run_now(backend: &mut dyn Backend, call: &Call, approval: Option<&Approval>) -> Result<Value, ToolError> {
+    match call {
+        Call::ListRules(_) | Call::ChangeRule(_) => Err(ToolError::failed("this tool is answered later")),
         Call::ListAccounts => {
             let mut a = backend.list_accounts()?;
             a.accounts.retain(|x| backend.is_visible(x.account));
@@ -467,7 +569,6 @@ fn run(backend: &mut dyn Backend, call: &Call, approval: Option<&Approval>) -> R
         Call::DeleteMessages(x) => encode(&backend.delete_messages(x, confirmed(approval)?)?),
         Call::BlockSender(x) => encode(&backend.block_sender(x, confirmed(approval)?)?),
         Call::AnswerInvitation(x) => encode(&backend.answer_invitation(x, confirmed(approval)?)?),
-        Call::ChangeRule(x) => encode(&backend.change_rule(x, confirmed(approval)?)?),
         Call::ProposeTriage(x) => {
             let approval = approval.ok_or_else(needs_confirmation)?;
             let mut lines: Vec<usize> = match &approval.lines {
@@ -523,8 +624,7 @@ pub fn handle(backend: &mut dyn Backend, journal: &mut Journal, mut incoming: In
         return None;
     }
     let result = run(backend, &call, None);
-    journal.record(entry(tool, call.accounts(), &result, Confirmation::NotNeeded, call.describe()));
-    incoming.answer(result);
+    settle(backend, journal, incoming, &call, result, Confirmation::NotNeeded);
     None
 }
 
@@ -570,8 +670,8 @@ impl PendingCall {
     }
 
     fn finish(self, backend: &mut dyn Backend, journal: &mut Journal, lines: Option<Vec<usize>>) {
-        let (tool, accounts, detail) = (self.call.tool(), self.call.accounts(), self.call.describe());
         if !self.incoming.begin_run() {
+            let (tool, accounts, detail) = (self.call.tool(), self.call.accounts(), self.call.describe());
             journal.record(JournalEntry::now(tool, accounts, Outcome::Expired, Confirmation::Given, detail));
             return;
         }
@@ -580,8 +680,7 @@ impl PendingCall {
             Ok(()) => run(backend, &self.call, Some(&Approval { confirmed: Confirmed { _private: () }, lines })),
             Err(e) => Err(e),
         };
-        journal.record(entry(tool, accounts, &result, Confirmation::Given, detail));
-        self.incoming.answer(result);
+        settle(backend, journal, self.incoming, &self.call, result, Confirmation::Given);
     }
 }
 

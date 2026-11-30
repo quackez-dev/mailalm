@@ -498,6 +498,7 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("List accounts", "Lister les comptes"),
     ("List attachments", "Lister les pièces jointes"),
     ("List contacts", "Lister les contacts"),
+    ("List rules", "Lister les règles"),
     ("List folders", "Lister les dossiers"),
     ("List tasks", "Lister les tâches"),
     ("Listening on 127.0.0.1:{port} · key and port in {folder}", "À l'écoute sur 127.0.0.1:{port} · clé et port dans {folder}"),

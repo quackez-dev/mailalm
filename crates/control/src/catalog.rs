@@ -37,6 +37,7 @@ pub enum Tool {
     Availability,
     ListTasks,
     ListContacts,
+    ListRules,
     CreateDraft,
     MoveMessages,
     MarkMessages,
@@ -53,7 +54,7 @@ pub enum Tool {
 
 impl Tool {
     /// Every tool, in the order `tools/list` gives them.
-    pub const ALL: [Tool; 22] = [
+    pub const ALL: [Tool; 23] = [
         Tool::ListAccounts,
         Tool::ListFolders,
         Tool::Search,
@@ -64,6 +65,7 @@ impl Tool {
         Tool::Availability,
         Tool::ListTasks,
         Tool::ListContacts,
+        Tool::ListRules,
         Tool::CreateDraft,
         Tool::MoveMessages,
         Tool::MarkMessages,
@@ -91,6 +93,7 @@ impl Tool {
             Tool::Availability => "availability",
             Tool::ListTasks => "list_tasks",
             Tool::ListContacts => "list_contacts",
+            Tool::ListRules => "list_rules",
             Tool::CreateDraft => "create_draft",
             Tool::MoveMessages => "move_messages",
             Tool::MarkMessages => "mark_messages",
@@ -122,7 +125,8 @@ impl Tool {
             | Tool::ReadCalendar
             | Tool::Availability
             | Tool::ListTasks
-            | Tool::ListContacts => Kind::Read,
+            | Tool::ListContacts
+            | Tool::ListRules => Kind::Read,
             Tool::CreateDraft | Tool::MoveMessages | Tool::MarkMessages | Tool::AddCategory | Tool::CreateEvent | Tool::CreateTask => {
                 Kind::SafeWrite
             }
@@ -163,6 +167,7 @@ impl Tool {
             Tool::Availability => "Availability",
             Tool::ListTasks => "List tasks",
             Tool::ListContacts => "List contacts",
+            Tool::ListRules => "List rules",
             Tool::CreateDraft => "Create a draft",
             Tool::MoveMessages => "Move messages",
             Tool::MarkMessages => "Mark messages",
@@ -201,6 +206,11 @@ impl Tool {
             Tool::Availability => "When the user is taken between `start` and `end` (UTC Unix seconds), over every visible calendar or the accounts given: times and status only.",
             Tool::ListTasks => "Tasks (Microsoft To Do, Google Tasks, local), open ones unless `include_completed`.",
             Tool::ListContacts => "Contacts whose name or address contains `query`, of one account or every visible one.",
+            Tool::ListRules => {
+                "One account's rules, read again from its server now: Outlook.com rules or Gmail filters, then MailALM's own \
+                 (run by MailALM while it is open). Each has its id (what change_rule's update and delete take), name, place, \
+                 conditions and actions in words. `warning` says when the server's rules could not be read."
+            }
             Tool::CreateDraft => "Save a plain-text draft in the account's Drafts folder. Nothing is sent; the user reviews it in MailALM.",
             Tool::MoveMessages => "Move messages to another folder of the same account (classify, archive).",
             Tool::MarkMessages => "Mark messages read or unread, flagged or not.",
@@ -214,7 +224,11 @@ impl Tool {
             Tool::DeleteMessages => "Move messages to the trash. MailALM asks the user to confirm first.",
             Tool::BlockSender => "Block a sender on the account's server when the provider allows it. MailALM asks the user to confirm first.",
             Tool::AnswerInvitation => "Accept, tentatively accept or decline an invitation, telling the organizer unless `notify_organizer` is false. MailALM asks the user to confirm first.",
-            Tool::ChangeRule => "Create, change or delete a mail rule (move, mark read, flag, category, delete; never forward). MailALM asks the user to confirm first.",
+            Tool::ChangeRule => {
+                "Create, change or delete a mail rule (move, mark read, flag, category, delete; never forward). MailALM asks the \
+                 user to confirm first, then the call waits for the server: it answers with the rule as saved (with its id) and \
+                 the account's rules afterwards, or fails with the server's error."
+            }
             Tool::ProposeTriage => {
                 "Propose actions for messages (move, category, mark read, flag, delete, block the sender), each with a short \
                  reason. MailALM shows them as a list the user accepts line by line or all at once; the answer says which were \
@@ -227,7 +241,7 @@ impl Tool {
     pub fn input_schema(self) -> Value {
         match self {
             Tool::ListAccounts => object(json!({}), &[]),
-            Tool::ListFolders => object(json!({"account": account()}), &["account"]),
+            Tool::ListFolders | Tool::ListRules => object(json!({"account": account()}), &["account"]),
             Tool::Search => object(
                 json!({
                     "query": string("Words, and from:, to:, subject: terms"),

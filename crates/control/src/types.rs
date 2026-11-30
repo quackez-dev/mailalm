@@ -760,6 +760,53 @@ impl Validate for ChangeRule {
     }
 }
 
+/// A rule as the account keeps it, for `list_rules` and `change_rule`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleInfo {
+    /// What `change_rule`'s update and delete take.
+    pub id: String,
+    /// Its name; for a Gmail filter (Gmail names none), what it does.
+    pub name: String,
+    /// "server" (an Outlook.com rule, a Gmail filter) or "mailalm" (run by MailALM while it is
+    /// open).
+    pub place: String,
+    pub enabled: bool,
+    /// Every condition, in words; all must hold.
+    pub conditions: Vec<String>,
+    /// Every action, in words.
+    pub actions: Vec<String>,
+    /// Later rules do not run on a message this one matched.
+    pub stop: bool,
+    /// What it has that MailALM can't show or change (made elsewhere): it can't be updated here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported: Vec<String>,
+}
+
+/// `list_rules`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesAnswer {
+    pub account: u32,
+    pub rules: Vec<RuleInfo>,
+    /// Why the server's rules could not be read: only MailALM's own are listed then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// `change_rule`, once the server has answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleChangeAnswer {
+    /// One sentence for the agent.
+    pub summary: String,
+    /// The rule made or changed, as it is kept now (a new one has its id); none for a deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<RuleInfo>,
+    /// The account's rules afterwards, read again from the server.
+    pub rules: Vec<RuleInfo>,
+    /// Why the server's rules could not be read afterwards (the change itself was made).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Assisted triage (M2)
 

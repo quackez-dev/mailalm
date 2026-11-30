@@ -8,6 +8,8 @@ use serde_json::json;
 struct Fake {
     calls: Vec<String>,
     triage_lines: Vec<usize>,
+    /// Calls answered later, as the app keeps them.
+    deferred: Vec<Deferred>,
 }
 
 fn summary(account: u32) -> MessageSummary {
@@ -110,9 +112,16 @@ impl Backend for Fake {
         self.note("answer_invitation");
         Ok(done("answered"))
     }
-    fn change_rule(&mut self, _: &ChangeRule, _: &Confirmed) -> Result<Done, ToolError> {
+    fn list_rules(&mut self, _: &AccountArgs) -> Result<Later, ToolError> {
+        self.note("list_rules");
+        Ok(Later { ticket: 5 })
+    }
+    fn change_rule(&mut self, _: &ChangeRule, _: &Confirmed) -> Result<Later, ToolError> {
         self.note("change_rule");
-        Ok(done("rule changed"))
+        Ok(Later { ticket: 6 })
+    }
+    fn defer(&mut self, call: Deferred) {
+        self.deferred.push(call);
     }
     fn apply_triage(&mut self, args: &ProposeTriage, accepted: &[usize], _: &Confirmed) -> Result<TriageAnswer, ToolError> {
         self.note("apply_triage");
@@ -149,6 +158,7 @@ fn sample(tool: Tool) -> Value {
         Tool::ReadCalendar | Tool::Availability => json!({"accounts": [1, 2], "start": 0, "end": 86_400}),
         Tool::ListTasks => json!({"account": 1, "include_completed": true}),
         Tool::ListContacts => json!({"query": "ann", "limit": 3}),
+        Tool::ListRules => json!({"account": 1}),
         Tool::CreateDraft | Tool::SendMessage => json!({
             "account": 1, "to": ["a@b.ca"], "cc": ["c@d.ca"], "bcc": [], "subject": "Hi", "body": "Hello", "in_reply_to": msg(1)
         }),
@@ -331,6 +341,46 @@ fn a_triage_applies_the_accepted_lines_only() {
     let (incoming, _waiter) = request(Tool::ProposeTriage, sample(Tool::ProposeTriage));
     handle(&mut b, &mut j, incoming).unwrap().approve(&mut b, &mut j);
     assert_eq!(b.triage_lines, vec![0, 1, 2]);
+}
+
+#[test]
+fn rules_are_answered_once_the_server_has_answered() {
+    let (mut b, mut j) = (Fake::default(), Journal::default());
+    // A rule change: confirmed, then it waits for the server.
+    let (incoming, waiter) = request(Tool::ChangeRule, sample(Tool::ChangeRule));
+    handle(&mut b, &mut j, incoming).unwrap().approve(&mut b, &mut j);
+    assert_eq!(b.calls, vec!["change_rule"]);
+    assert!(waiter.rx.try_recv().is_err(), "the agent waits for the server's answer");
+    assert_eq!(j.entries().count(), 0, "journaled once answered");
+    let d = b.deferred.pop().unwrap();
+    assert_eq!((d.ticket(), d.tool()), (6, Tool::ChangeRule));
+    assert!(!d.is_stale());
+    d.answer(&mut j, Err(ToolError::failed("The rule could not be saved: Gmail refused the filter")));
+    let e = answer_of(&waiter).into_result().unwrap_err();
+    assert!(e.message.contains("Gmail refused"), "{}", e.message);
+    let line = j.entries().last().unwrap();
+    assert_eq!((line.tool, line.outcome, line.confirmation), (Tool::ChangeRule, Outcome::Error(ErrorCode::Failed), Confirmation::Given));
+
+    // The rules listed: a read, without confirmation, answered later too.
+    let (incoming, waiter) = request(Tool::ListRules, json!({"account": 2}));
+    assert!(handle(&mut b, &mut j, incoming).is_none());
+    let d = b.deferred.pop().unwrap();
+    assert_eq!(d.ticket(), 5);
+    d.answer(&mut j, Ok(json!({"account": 2, "rules": []})));
+    assert_eq!(answer_of(&waiter).into_result().unwrap()["account"], 2);
+
+    // Given up: the agent hears that it may have been done.
+    let (incoming, waiter) = request(Tool::ListRules, json!({"account": 1}));
+    handle(&mut b, &mut j, incoming);
+    b.deferred.pop().unwrap().abandon(&mut j, "MailALM stopped");
+    assert_eq!(answer_of(&waiter).into_result().unwrap_err().code, ErrorCode::OutcomeUnknown);
+    // A hidden account's rules are refused before the backend sees the call.
+    let (incoming, waiter) = request(Tool::ListRules, json!({"account": 3}));
+    handle(&mut b, &mut j, incoming);
+    assert_eq!(answer_of(&waiter).into_result().unwrap_err().code, ErrorCode::AccountHidden);
+    // And dispatch cannot wait.
+    let call = Call::parse(Tool::ListRules, json!({"account": 1})).unwrap();
+    assert_eq!(dispatch(&mut b, &call).unwrap_err().code, ErrorCode::Failed);
 }
 
 #[test]

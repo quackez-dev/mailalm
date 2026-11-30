@@ -157,6 +157,22 @@ pub enum RuleCommand {
     /// The cached messages the rule would touch, in these folders (the Inbox, usually: rules act
     /// on mail arriving there): [`Event::RulePreview`] with `id`.
     Preview { id: u64, rule: Box<Rule>, folders: FolderScope },
+    /// A [`RuleCommand::List`], [`RuleCommand::Save`] or [`RuleCommand::Delete`] whose outcome is
+    /// told back with [`Event::RuleDone`] and this `ticket`, besides the usual [`Event::Rules`]
+    /// (an MCP call waits for it).
+    Tracked { ticket: u64, command: Box<RuleCommand> },
+}
+
+/// What a [`RuleCommand::Tracked`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RulesDone {
+    /// The rule saved, as it is kept now (a new server rule has the server's id); `None` for a
+    /// deletion or a listing.
+    pub saved: Option<Rule>,
+    /// The account's rules afterwards: the server's (read again now) then MailALM's own.
+    pub rules: Vec<Rule>,
+    /// Why the server's rules could not be read (they are missing from `rules` then).
+    pub unlisted: Option<String>,
 }
 
 /// What is asked about snoozed messages and follow-ups (C2). Every change ends with
@@ -272,6 +288,9 @@ pub enum Event {
     Rules { account: AccountId, rules: Vec<Rule> },
     /// The cached messages a rule would touch ([`RuleCommand::Preview`]), newest first.
     RulePreview { account: AccountId, id: u64, hits: Vec<(String, Summary)> },
+    /// The outcome of a [`RuleCommand::Tracked`]: done, or why not (the error is also told with
+    /// [`Event::Error`]).
+    RuleDone { account: AccountId, ticket: u64, result: Result<RulesDone, String> },
     /// The account's snoozed messages and follow-ups.
     Later { account: AccountId, snoozed: Vec<Snoozed>, follow_ups: Vec<FollowUp> },
     /// No answer came in a followed message's thread by its date: the reminder to show. It stays
@@ -349,6 +368,7 @@ impl Event {
             | Event::Notice { account, .. }
             | Event::Rules { account, .. }
             | Event::RulePreview { account, .. }
+            | Event::RuleDone { account, .. }
             | Event::Later { account, .. }
             | Event::FollowUpDue { account, .. }
             | Event::ServerResults { account, .. }

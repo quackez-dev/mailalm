@@ -236,6 +236,33 @@ fn rules_are_listed_saved_deleted_and_previewed() {
 }
 
 #[test]
+fn a_tracked_rule_change_tells_its_outcome() {
+    let mut f = Fake::new("rules-tracked");
+    let server = Rule { place: Where::Server, ..news_rule() };
+    rules::handle(&mut f, RuleCommand::Tracked { ticket: 7, command: Box::new(RuleCommand::Save(Box::new(server))) });
+    match f.told().pop() {
+        Some(Event::RuleDone { ticket: 7, result: Ok(done), .. }) => {
+            assert_eq!(done.saved.map(|r| r.id), Some("srv-1".to_owned()));
+            assert_eq!(done.rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["srv-1"]);
+            assert_eq!(done.unlisted, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Refused: the error comes back with the ticket, and is said in MailALM too.
+    let fwd = Rule { actions: vec![Action::Forward(vec!["me@elsewhere.example".into()])], forward_confirmed: true, ..news_rule() };
+    rules::handle(&mut f, RuleCommand::Tracked { ticket: 8, command: Box::new(RuleCommand::Save(Box::new(fwd))) });
+    let told = f.told();
+    assert!(told.iter().any(|e| matches!(e, Event::Error { text, .. } if text.contains("never forward"))), "{told:?}");
+    assert!(matches!(told.last(), Some(Event::RuleDone { ticket: 8, result: Err(e), .. }) if e.contains("never forward")), "{told:?}");
+    // A listing, followed.
+    rules::handle(&mut f, RuleCommand::Tracked { ticket: 9, command: Box::new(RuleCommand::List) });
+    match f.told().pop() {
+        Some(Event::RuleDone { ticket: 9, result: Ok(done), .. }) => assert!(done.saved.is_none() && done.rules.len() == 1),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn snoozed_messages_come_back_unread() {
     let mut f = Fake::new("snooze");
     let (_tx, commands) = mpsc::channel::<Command>();

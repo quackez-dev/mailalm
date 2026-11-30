@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use mailalm_control::types::{self as ct, External};
-use mailalm_control::{Backend, Confirmed, Confirmation, JournalEntry, Outcome, ToolError};
-use mailalm_engine::{Command, Engine, PimCommand, RuleCommand, SenderCommand};
+use mailalm_control::{Backend, Confirmed, Confirmation, Deferred, JournalEntry, Later, Outcome, ToolError};
+use mailalm_engine::{Command, Engine, PimCommand, RuleCommand, RulesDone, SenderCommand};
 use mailalm_mime::Outgoing;
 use mailalm_model::pim::{BusyStatus, Event as CalendarEvent, EventStatus, Response, Task, ZoneRules, busy_blocks, occurrences};
 use mailalm_model::rules::{self as mr, LOCAL_PREFIX, Where};
@@ -96,6 +96,11 @@ pub struct AppBackend<'a> {
     pub zones: &'a dyn ZoneRules,
     /// What was done, for the status bar.
     pub done: Vec<String>,
+    /// The number of the next call answered later (a rule change, the rules listed).
+    pub next_ticket: u64,
+    /// The calls answered later, for the interface to keep until their outcome comes
+    /// ([`mailalm_engine::Event::RuleDone`]).
+    pub deferred: Vec<Deferred>,
 }
 
 fn role_name(role: FolderRole) -> &'static str {
@@ -272,6 +277,68 @@ pub fn rule_of(r: &ct::Rule, id: &str, place: Where, provider: Provider) -> mr::
     mr::Rule { id: id.to_owned(), stop: r.stop, ..mr::Rule::new(&r.name, place, conditions, actions) }
 }
 
+/// A rule as the agent reads it: its conditions and actions in words (in English, as every
+/// answer of the MCP).
+pub fn rule_info(r: &mr::Rule) -> ct::RuleInfo {
+    let words = |w: &[String]| w.iter().map(|x| format!("“{x}”")).collect::<Vec<_>>().join(" or ");
+    let conditions = r
+        .conditions
+        .iter()
+        .map(|c| match c {
+            mr::Condition::From(w) => format!("from contains {}", words(w)),
+            mr::Condition::To(w) => format!("to or cc contains {}", words(w)),
+            mr::Condition::Subject(w) => format!("subject contains {}", words(w)),
+            mr::Condition::Body(w) => format!("text contains {}", words(w)),
+            mr::Condition::Words(w) => format!("has the words {}", words(w)),
+            mr::Condition::HasAttachment => "has an attachment".to_owned(),
+        })
+        .collect();
+    let actions = r
+        .actions
+        .iter()
+        .map(|a| match a {
+            mr::Action::MoveTo(folder) => format!("move to “{folder}”"),
+            mr::Action::MarkRead => "mark read".to_owned(),
+            mr::Action::Flag => "flag".to_owned(),
+            mr::Action::Category(c) => format!("add the category “{c}”"),
+            mr::Action::Delete => "delete (to the trash)".to_owned(),
+            mr::Action::Forward(to) => format!("forward to {}", to.join(", ")),
+        })
+        .collect();
+    let place = match r.place {
+        Where::Server => "server",
+        Where::Local => "mailalm",
+    };
+    ct::RuleInfo {
+        id: r.id.clone(),
+        name: r.title(),
+        place: place.to_owned(),
+        enabled: r.enabled,
+        conditions,
+        actions,
+        stop: r.stop,
+        unsupported: r.unsupported.clone(),
+    }
+}
+
+/// The answer to `list_rules` or `change_rule`, once the account's worker has told the outcome
+/// of its ticket: the rules read again, or the server's error.
+pub fn rule_answer(tool: mailalm_control::Tool, account: AccountId, outcome: Result<RulesDone, String>) -> Result<serde_json::Value, ToolError> {
+    let done = outcome.map_err(ToolError::failed)?;
+    let rules: Vec<ct::RuleInfo> = done.rules.iter().map(rule_info).collect();
+    let value = if tool == mailalm_control::Tool::ChangeRule {
+        let summary = match &done.saved {
+            Some(r) if r.place == Where::Server => format!("The rule “{}” is saved on the account's server (id {})", r.title(), r.id),
+            Some(r) => format!("The rule “{}” is saved in MailALM, which runs it while it is open (id {})", r.title(), r.id),
+            None => "The rule is deleted".to_owned(),
+        };
+        serde_json::to_value(ct::RuleChangeAnswer { summary, rule: done.saved.as_ref().map(rule_info), rules, warning: done.unlisted })
+    } else {
+        serde_json::to_value(ct::RulesAnswer { account: account.0, rules, warning: done.unlisted })
+    };
+    value.map_err(|e| ToolError::failed(format!("cannot encode the answer: {e}")))
+}
+
 /// Where a rule of the account runs, from its id: MailALM's own rules have theirs.
 fn place_of_id(id: &str) -> Where {
     if id.starts_with(LOCAL_PREFIX) { Where::Local } else { Where::Server }
@@ -284,6 +351,12 @@ impl AppBackend<'_> {
 
     fn visible_ids(&self) -> Vec<AccountId> {
         self.accounts.iter().map(|a| a.id).filter(|id| self.is_visible(id.0)).collect()
+    }
+
+    /// A new number for a call answered later.
+    fn ticket(&mut self) -> u64 {
+        self.next_ticket += 1;
+        self.next_ticket
     }
 
     fn send(&self, account: AccountId, command: Command) -> Result<(), ToolError> {
@@ -717,7 +790,7 @@ impl Backend for AppBackend<'_> {
         Ok(done("The invitation was answered"))
     }
 
-    fn change_rule(&mut self, args: &ct::ChangeRule, _confirmed: &Confirmed) -> Result<ct::Done, ToolError> {
+    fn change_rule(&mut self, args: &ct::ChangeRule, _confirmed: &Confirmed) -> Result<Later, ToolError> {
         let a = self.account(args.account)?;
         let (id, provider) = (a.id, a.provider);
         let host = crate::rule_form::host_of(provider);
@@ -740,9 +813,22 @@ impl Backend for AppBackend<'_> {
             }
             ct::RuleChange::Delete { id: rule_id } => RuleCommand::Delete { id: rule_id.clone(), place: place_of_id(rule_id) },
         };
-        self.send(id, Command::Rules(command))?;
+        // The call waits for the server's answer (RuleDone), which goes to the agent.
+        let ticket = self.ticket();
+        self.send(id, Command::Rules(RuleCommand::Tracked { ticket, command: Box::new(command) }))?;
         self.done.push(tr("MCP: a rule change was sent (confirmed); Settings, Junk and rules shows the result.").to_owned());
-        Ok(done("The rule change was sent to the account; an error, if any, shows in MailALM"))
+        Ok(Later { ticket })
+    }
+
+    fn list_rules(&mut self, args: &ct::AccountArgs) -> Result<Later, ToolError> {
+        let id = self.account(args.account)?.id;
+        let ticket = self.ticket();
+        self.send(id, Command::Rules(RuleCommand::Tracked { ticket, command: Box::new(RuleCommand::List) }))?;
+        Ok(Later { ticket })
+    }
+
+    fn defer(&mut self, call: Deferred) {
+        self.deferred.push(call);
     }
 
     fn apply_triage(&mut self, args: &ct::ProposeTriage, accepted: &[usize], _confirmed: &Confirmed) -> Result<ct::TriageAnswer, ToolError> {
@@ -808,6 +894,7 @@ pub fn tool_title(tool: mailalm_control::Tool) -> &'static str {
         T::Availability => tr("Availability"),
         T::ListTasks => tr("List tasks"),
         T::ListContacts => tr("List contacts"),
+        T::ListRules => tr("List rules"),
         T::CreateDraft => tr("Create a draft"),
         T::MoveMessages => tr("Move messages"),
         T::MarkMessages => tr("Mark messages"),
@@ -988,7 +1075,17 @@ mod tests {
     }
 
     fn backend(w: &World) -> AppBackend<'_> {
-        AppBackend { accounts: &w.accounts, hidden: &w.hidden, pim: &w.pim, mail: &w.mail, commands: &w.sent, zones: &UtcOnly, done: Vec::new() }
+        AppBackend {
+            accounts: &w.accounts,
+            hidden: &w.hidden,
+            pim: &w.pim,
+            mail: &w.mail,
+            commands: &w.sent,
+            zones: &UtcOnly,
+            done: Vec::new(),
+            next_ticket: 0,
+            deferred: Vec::new(),
+        }
     }
 
     fn call(w: &World, tool: Tool, args: serde_json::Value) -> Result<serde_json::Value, ToolError> {
@@ -1096,6 +1193,37 @@ mod tests {
         assert!(local.check(mr::Host::Local).is_ok());
         assert_eq!(place_of_id("local-abc"), Where::Local);
         assert_eq!(place_of_id("AQMkAD"), Where::Server);
+    }
+
+    #[test]
+    fn rules_are_asked_for_with_a_ticket_and_answered_from_the_outcome() {
+        let w = world();
+        let mut b = backend(&w);
+        let later = b.list_rules(&ct::AccountArgs { account: 2 }).expect("asked");
+        assert_eq!(later.ticket, 1);
+        let sent = w.sent.0.borrow();
+        assert!(sent[0].1.contains("Tracked") && sent[0].1.contains("ticket: 1") && sent[0].1.contains("List"), "{}", sent[0].1);
+        drop(sent);
+
+        let filter = mr::Rule {
+            id: "f1".into(),
+            ..mr::Rule::new("", Where::Server, vec![mr::Condition::From(vec!["shop.example".into()])], vec![mr::Action::MoveTo("Promotions".into()), mr::Action::MarkRead])
+        };
+        let info = rule_info(&filter);
+        assert_eq!((info.id.as_str(), info.name.as_str(), info.place.as_str()), ("f1", "from shop.example", "server"));
+        assert_eq!(info.conditions, vec!["from contains “shop.example”"]);
+        assert_eq!(info.actions, vec!["move to “Promotions”", "mark read"]);
+
+        let done = RulesDone { saved: Some(filter.clone()), rules: vec![filter], unlisted: None };
+        let changed = rule_answer(Tool::ChangeRule, AccountId(2), Ok(done.clone())).expect("answer");
+        assert!(changed["summary"].as_str().is_some_and(|s| s.contains("server") && s.contains("f1")), "{changed}");
+        assert_eq!(changed["rule"]["id"], "f1");
+        assert_eq!(changed["rules"].as_array().map(Vec::len), Some(1));
+        let listed = rule_answer(Tool::ListRules, AccountId(2), Ok(RulesDone { saved: None, ..done })).expect("answer");
+        assert_eq!((listed["account"].as_u64(), listed["rules"][0]["name"].as_str()), (Some(2), Some("from shop.example")));
+        let refused = rule_answer(Tool::ChangeRule, AccountId(2), Err("The rule could not be saved: refused".into())).expect_err("error");
+        assert_eq!(refused.code, ErrorCode::Failed);
+        assert!(refused.message.contains("refused"));
     }
 
     #[test]

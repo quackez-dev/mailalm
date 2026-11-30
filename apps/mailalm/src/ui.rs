@@ -427,6 +427,7 @@ impl MailApp {
                 Outcome::RulePreview { account, id, hits } => self.rules.preview_arrived(account, id, hits),
                 Outcome::FollowUpDue { account, follow_up } => self.follow_up_due(account, *follow_up),
                 Outcome::NewMail { account, folder, summaries } => self.popup.arrived(account, folder, summaries),
+                Outcome::RuleDone { account, ticket, result } => self.mcp_rule_done(account, ticket, result),
             }
         }
         // A view on a folder the account no longer has falls back to its Inbox.

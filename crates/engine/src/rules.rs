@@ -12,7 +12,7 @@ use mailalm_store::RulesMark;
 
 use crate::mail_worker::{MailWorker, folder_with_role};
 use crate::pim_sync::random_hex;
-use crate::{Event, RuleCommand};
+use crate::{Event, RuleCommand, RulesDone};
 
 /// The most hits a preview lists.
 const MAX_PREVIEW: usize = 1_000;
@@ -37,40 +37,77 @@ pub(crate) fn handle<W: MailWorker>(w: &mut W, command: RuleCommand) {
             w.tell(Event::RulePreview { account: w.who(), id, hits });
             return;
         }
+        RuleCommand::Tracked { ticket, command } => {
+            tracked(w, ticket, *command);
+            return;
+        }
     }
     list(w);
 }
 
-/// Tells the interface the rules: the server's, read now (an error said apart), then MailALM's.
-fn list<W: MailWorker>(w: &mut W) {
+/// A change or a listing whose outcome is told back ([`Event::RuleDone`]), as well as the
+/// usual error and list.
+fn tracked<W: MailWorker>(w: &mut W, ticket: u64, command: RuleCommand) {
+    let done = match command {
+        RuleCommand::List => Ok(None),
+        RuleCommand::Save(rule) => save(w, *rule).map(Some),
+        RuleCommand::Delete { id, place } => delete(w, &id, place).map(|()| None),
+        RuleCommand::Preview { .. } | RuleCommand::Tracked { .. } => Err("This request about rules can't be followed.".to_owned()),
+    };
+    if let Err(e) = &done {
+        w.tell(Event::Error { account: w.who(), text: e.clone() });
+    }
+    let (rules, unlisted) = gather(w);
+    if let Some(e) = &unlisted {
+        w.tell(Event::Error { account: w.who(), text: e.clone() });
+    }
+    w.tell(Event::Rules { account: w.who(), rules: rules.clone() });
+    let result = done.map(|saved| RulesDone { saved, rules, unlisted });
+    w.tell(Event::RuleDone { account: w.who(), ticket, result });
+}
+
+/// The rules: the server's, read now, then MailALM's; and why the server's could not be read.
+fn gather<W: MailWorker>(w: &mut W) -> (Vec<Rule>, Option<String>) {
     let mut all = Vec::new();
+    let mut unlisted = None;
     if w.rule_host().is_some() {
         if w.reach() {
             match w.server_rules() {
                 Ok(r) => all.extend(r),
-                Err(e) => w.tell(Event::Error { account: w.who(), text: format!("The server's rules could not be read: {e}") }),
+                Err(e) => unlisted = Some(format!("The server's rules could not be read: {e}")),
             }
         } else {
-            w.tell(Event::Error { account: w.who(), text: "The server can't be reached: only MailALM's own rules are shown.".to_owned() });
+            unlisted = Some("The server can't be reached: only MailALM's own rules are shown.".to_owned());
         }
     }
     all.extend(w.cache().rules());
+    (all, unlisted)
+}
+
+/// Tells the interface the rules: the server's, read now (an error said apart), then MailALM's.
+fn list<W: MailWorker>(w: &mut W) {
+    let (all, unlisted) = gather(w);
+    if let Some(e) = unlisted {
+        w.tell(Event::Error { account: w.who(), text: e });
+    }
     w.tell(Event::Rules { account: w.who(), rules: all });
 }
 
-fn save<W: MailWorker>(w: &mut W, mut rule: Rule) -> Result<(), String> {
+/// Saves a rule where it runs: the rule as it is kept now (with its id).
+fn save<W: MailWorker>(w: &mut W, mut rule: Rule) -> Result<Rule, String> {
     match rule.place {
         Where::Local => {
             rule.check(Host::Local)?;
             let mut kept = w.cache().rules();
             if rule.id.is_empty() {
                 rule.id = format!("{LOCAL_PREFIX}{}", random_hex());
-                kept.push(rule);
+                kept.push(rule.clone());
             } else {
                 let slot = kept.iter_mut().find(|r| r.id == rule.id).ok_or("This rule is no longer there.")?;
-                *slot = rule;
+                *slot = rule.clone();
             }
-            w.cache().save_rules(&kept).map_err(|e| format!("The rule could not be kept: {e}"))
+            w.cache().save_rules(&kept).map_err(|e| format!("The rule could not be kept: {e}"))?;
+            Ok(rule)
         }
         Where::Server => {
             let host = w.rule_host().ok_or("This account's server keeps no rules MailALM can reach: make it a MailALM rule.")?;
@@ -78,7 +115,7 @@ fn save<W: MailWorker>(w: &mut W, mut rule: Rule) -> Result<(), String> {
             if !w.reach() {
                 return Err("The server can't be reached: its rules can be changed once MailALM is online.".to_owned());
             }
-            w.save_server_rule(&rule).map(drop).map_err(|e| format!("The rule could not be saved: {e}"))
+            w.save_server_rule(&rule).map_err(|e| format!("The rule could not be saved: {e}"))
         }
     }
 }

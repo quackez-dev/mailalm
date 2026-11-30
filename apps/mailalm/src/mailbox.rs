@@ -111,6 +111,8 @@ pub enum Outcome {
     FollowUpDue { account: AccountId, follow_up: Box<FollowUp> },
     /// What a server's search found, or why it couldn't search.
     ServerResults { account: AccountId, id: u64, result: Result<Vec<(String, Summary)>, String> },
+    /// The outcome of a rule change or listing an MCP call waits for.
+    RuleDone { account: AccountId, ticket: u64, result: Result<mailalm_engine::RulesDone, String> },
     /// Unread messages new in an account's Inbox (see [`arrivals`]), newest first.
     NewMail { account: AccountId, folder: String, summaries: Vec<Summary> },
 }
@@ -210,6 +212,7 @@ impl Mailboxes {
                 Outcome::None
             }
             Event::RulePreview { id, hits, .. } => Outcome::RulePreview { account, id, hits },
+            Event::RuleDone { ticket, result, .. } => Outcome::RuleDone { account, ticket, result },
             Event::FollowUpDue { follow_up, .. } => Outcome::FollowUpDue { account, follow_up },
             Event::ServerResults { id, result, .. } => Outcome::ServerResults { account, id, result },
         }
