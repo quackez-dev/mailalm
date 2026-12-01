@@ -139,11 +139,7 @@ impl MailApp {
 
     /// Deletes the messages for good (confirmed).
     pub(super) fn delete_for_good(&mut self, keys: &[MessageKey]) {
-        // The message open moves on only if it is one of them (Empty Trash from another folder).
-        let open_gone = self.selected.as_ref().is_some_and(|k| keys.contains(k)) || self.targets().iter().any(|k| keys.contains(k));
-        if open_gone {
-            self.select_after_removal_of(keys);
-        }
+        self.select_after_removal_of(keys);
         for (account, folder, uids) in by_folder(keys) {
             self.send(account, Command::Apply(Change::Delete { folder, uids }));
         }

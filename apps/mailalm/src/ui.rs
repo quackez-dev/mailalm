@@ -46,6 +46,7 @@ mod junk;
 mod later;
 mod listing;
 mod mcp;
+mod message_window;
 mod pim;
 mod porting;
 mod reading;
@@ -207,6 +208,12 @@ pub struct MailApp {
     porting: porting::PortingState,
     /// A pass was asked for while the window is minimized (`logic`).
     hidden_pass_asked: bool,
+    /// The messages open in windows of their own (`ui/message_window.rs`).
+    windows: Vec<message_window::MessageWindow>,
+    /// A message window's message stands in as the one open (`MailApp::as_window`).
+    in_window: bool,
+    /// The messages a window's action took away, for the main window's open one.
+    window_removed: Vec<MessageKey>,
 }
 
 impl MailApp {
@@ -275,6 +282,9 @@ impl MailApp {
             mcp: mcp::McpState::default(),
             porting: porting::PortingState::default(),
             hidden_pass_asked: false,
+            windows: Vec::new(),
+            in_window: false,
+            window_removed: Vec::new(),
         };
         // MCP access left on when MailALM was last closed listens again.
         if mcp_on {
@@ -376,6 +386,7 @@ impl MailApp {
             match self.boxes.apply(e) {
                 Outcome::None => {}
                 Outcome::Message { key, parsed, html } => {
+                    self.window_message(&key, &parsed, html.as_deref());
                     if let Some(r) = &mut self.reading
                         && r.key == key
                     {
@@ -390,6 +401,7 @@ impl MailApp {
                 }
                 Outcome::Draft { compose, result } => self.draft_saved(compose, result),
                 Outcome::MessageUnavailable { key, reason } => {
+                    self.window_unavailable(&key, &reason);
                     if let Some(r) = &mut self.reading
                         && r.key == key
                     {
@@ -627,6 +639,18 @@ impl MailApp {
 
     /// After messages leave the list: the one after them is selected.
     fn select_after_removal_of(&mut self, removed: &[MessageKey]) {
+        // In a message window: the window closes; the main window's open message moves on after.
+        if self.in_window {
+            self.reading = None;
+            self.window_removed.extend(removed.iter().cloned());
+            return;
+        }
+        // Their windows close.
+        self.windows.retain(|w| !removed.contains(w.key()));
+        // Messages taken away from elsewhere (the popup, Empty Trash) leave the one open alone.
+        if !self.targets().iter().any(|k| removed.contains(k)) {
+            return;
+        }
         let next = selection::next_after(&self.list.order, removed);
         self.selected = None;
         self.reading = None;
@@ -853,6 +877,7 @@ impl eframe::App for MailApp {
         self.compose_windows(ui);
         self.sending_tick(ui);
         self.pim_windows(ui);
+        self.message_windows(ui);
         self.new_mail_popup(ui);
         self.later_windows(ui);
         self.porting_window(ui);
@@ -1652,6 +1677,8 @@ impl MailApp {
         let mark_accounts = (self.ws.unified_available() && !matches!(self.view, View::Folder(..))) || self.view == View::Search;
         let mut clicked: Option<(MessageKey, selection::Click)> = None;
         let mut right_clicked: Option<MessageKey> = None;
+        // A double-click opens the message in a window of its own.
+        let mut double_clicked: Option<MessageKey> = None;
         // The rows shown, for their right-click menu (drawn once the list has its borrows back).
         let mut shown: Vec<Response> = Vec::new();
         let mut new_filter: Option<listing::Filter> = None;
@@ -1744,6 +1771,9 @@ impl MailApp {
                                 if response.clicked() {
                                     clicked = Some((key.clone(), how));
                                 }
+                                if response.double_clicked() {
+                                    double_clicked = Some(key.clone());
+                                }
                                 if response.secondary_clicked() {
                                     right_clicked = Some(key);
                                 }
@@ -1762,6 +1792,9 @@ impl MailApp {
         if let Some((k, how)) = clicked {
             let current = self.selection.click(k, how, &self.list.order);
             self.open_current(current);
+        }
+        if let Some(k) = double_clicked {
+            self.open_window(k);
         }
         // A right-click on a message outside the selection selects it first (as Outlook); on one
         // of the selection, the menu acts on all of it.

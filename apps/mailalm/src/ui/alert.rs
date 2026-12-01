@@ -218,9 +218,10 @@ impl MailApp {
             let Some(key) = a.key else { continue };
             match act {
                 Act::Close => {}
-                Act::Open => self.open_from_popup(ctx, key),
+                // The message in a window of its own, as a double-click in the list opens it.
+                Act::Open => self.open_window(key),
                 Act::Reply => {
-                    self.open_from_popup(ctx, key.clone());
+                    self.open_window(key.clone());
                     self.popup.reply = Some(key);
                 }
                 Act::Flag => {
@@ -239,28 +240,28 @@ impl MailApp {
     }
 
     /// Brings MailALM's window back in front.
-    fn show_main_window(&self, ctx: &egui::Context) {
+    pub(super) fn show_main_window(&self, ctx: &egui::Context) {
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
     }
 
-    fn open_from_popup(&mut self, ctx: &egui::Context, key: MessageKey) {
-        self.show_main_window(ctx);
-        self.set_view(View::Folder(key.account, Some(key.folder.clone())));
-        self.select(key);
-    }
-
-    /// Reply on a card: the answer is written once its message has loaded.
+    /// Reply on a card: the answer is written once its message has loaded in its window.
     fn popup_reply(&mut self) {
-        let Some(key) = &self.popup.reply else { return };
-        match &self.reading {
-            Some(r) if &r.key == key && r.parsed.is_some() => {
-                self.popup.reply = None;
-                self.reply(false, false);
-            }
-            Some(r) if &r.key == key && r.error.is_none() => {}
-            // Another message opened since, or this one could not be read.
-            _ => self.popup.reply = None,
+        let Some(key) = self.popup.reply.clone() else { return };
+        let Some(i) = self.window_of(&key) else {
+            // Its window was closed.
+            self.popup.reply = None;
+            return;
+        };
+        let (loaded, failed) = self.as_window(i, |app| {
+            let r = app.reading.as_ref();
+            (r.is_some_and(|r| r.parsed.is_some()), r.is_none_or(|r| r.error.is_some()))
+        });
+        if loaded {
+            self.popup.reply = None;
+            self.as_window(i, |app| app.reply(false, false));
+        } else if failed {
+            self.popup.reply = None;
         }
     }
 }

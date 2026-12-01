@@ -418,6 +418,10 @@ impl MailApp {
 
     /// The confirmation to leave a mailing list: it says exactly what MailALM will do.
     fn unsubscribe_dialog(&mut self, ctx: &egui::Context) {
+        // Shown in the main window only (a message window brings it forward).
+        if self.in_window {
+            return;
+        }
         let Some(l) = &self.leave_list else { return };
         let mut chosen: Option<Option<UnsubscribeHow>> = None;
         let mut web: Option<String> = None;
