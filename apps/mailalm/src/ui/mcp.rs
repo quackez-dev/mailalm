@@ -339,11 +339,17 @@ impl MailApp {
         let mut decision: Option<Decision> = None;
         ui.horizontal_top(|ui| {
             let width = (ui.available_width() - 250.0).max(260.0);
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                controls::page_header(ui, title, lead);
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let header = ui
+                .vertical(|ui| {
+                    ui.set_width(width);
+                    controls::page_header(ui, title, lead);
+                })
+                .response
+                .rect
+                .height();
+            // The switch, in a box of the header's height: a layout centred in what is left of the
+            // row took the page's whole height, and pushed the cards below it out of sight.
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), header), Layout::right_to_left(Align::Center), |ui| {
                 let mut on = self.settings.mcp_enabled;
                 if controls::switch_sized(ui, &mut on, tr("MCP server enabled"), vec2(44.0, 24.0)).changed() {
                     toggle = Some(on);
