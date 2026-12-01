@@ -1863,9 +1863,9 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     let right = rect.right() - 12.0;
     let (line1, line2, line3) = (rect.top() + 18.0, rect.top() + 37.0, rect.top() + 55.5);
     let weight = |size: f32| if unread { fonts::semibold(size) } else { fonts::regular(size) };
-    let clip = |to: f32| -> Painter { p.with_clip_rect(Rect::from_min_max(pos2(x, rect.top()), pos2(to, rect.bottom())).intersect(p.clip_rect())) };
+    // The date always shows; the texts before it end with "…" when too long (as eM Client's).
     let time_rect = p.text(pos2(right, line1), Align2::RIGHT_CENTER, time::short(m.date), weight(12.0), if unread { t::accent_text() } else { t::faint() });
-    clip(time_rect.left() - 8.0).text(pos2(x, line1), Align2::LEFT_CENTER, from, weight(13.0), t::text());
+    one_line(p, x, line1, time_rect.left() - 8.0, from, weight(13.0), t::text());
     // The flag, then the clip on its left, at the end of the subject's line.
     let mut marks_left = right;
     if m.flags.flagged {
@@ -1877,8 +1877,8 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
         marks_left -= 19.0;
     }
     let subject = if m.subject.is_empty() { tr("(no subject)") } else { m.subject.as_str() };
-    clip(marks_left).text(pos2(x, line2), Align2::LEFT_CENTER, subject, weight(13.0), if unread { t::accent_text() } else { t::text() });
-    clip(right).text(pos2(x, line3), Align2::LEFT_CENTER, &m.preview, fonts::regular(12.0), t::faint());
+    one_line(p, x, line2, marks_left - 4.0, subject, weight(13.0), if unread { t::accent_text() } else { t::text() });
+    one_line(p, x, line3, right, &m.preview, fonts::regular(12.0), t::faint());
     if look.no_reply {
         let text = p.layout_no_wrap(tr("No reply yet").to_owned(), fonts::regular(11.0), t::muted());
         let chip = Rect::from_min_size(pos2(x, rect.top() + 67.0), vec2(7.0 + 11.0 + 4.0 + text.size().x + 7.0, 19.0));
@@ -1887,6 +1887,20 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
         let text_height = text.size().y;
         p.galley(pos2(chip.left() + 22.0, chip.center().y - text_height / 2.0), text, t::muted());
     }
+}
+
+/// Text on one line, from `x` to `to` and centred on `y`, cut with "…" when it is longer.
+fn one_line(p: &Painter, x: f32, y: f32, to: f32, text: &str, font: FontId, color: Color32) {
+    let width = to - x;
+    if width <= 0.0 || text.trim().is_empty() {
+        return;
+    }
+    let flat: String = text.chars().map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c }).collect();
+    let mut job = LayoutJob::single_section(flat, TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let galley = p.layout_job(job);
+    let height = galley.size().y;
+    p.galley(pos2(x, y - height / 2.0), galley, color);
 }
 
 // ---- reading pane -----------------------------------------------------------------------------

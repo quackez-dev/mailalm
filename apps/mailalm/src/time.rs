@@ -71,25 +71,26 @@ fn weekday(day: i64) -> &'static str {
     usize::try_from(day.rem_euclid(7)).ok().and_then(|i| DAYS.get(i)).copied().map(tr).unwrap_or("")
 }
 
-/// For the message list: the time today, the weekday this week, the date otherwise ("Nov 3",
-/// in French "3 nov.").
+/// For the message list, as eM Client: the time today, else the weekday and the date ("Fri 4/10",
+/// in French "ven. 10/04"), with the year when it is not this one ("Fri 4/10/2025").
 pub fn short(utc: i64) -> String {
     if utc <= 0 {
         return String::new();
     }
     let today = local_day(now());
     let day = local_day(utc);
+    if day == today {
+        return hm(utc);
+    }
     let (y, m, d) = civil_from_days(day);
     let (ty, _, _) = civil_from_days(today);
-    if day == today {
-        hm(utc)
-    } else if today - day < 7 && day < today {
-        format!("{} {}", weekday(day), hm(utc))
-    } else if y == ty {
-        trf!("{month} {day}", month = month(m), day = d)
-    } else {
-        format!("{y}-{m:02}-{d:02}")
-    }
+    let date = match (crate::i18n::language(), y == ty) {
+        (Language::English, true) => format!("{m}/{d}"),
+        (Language::English, false) => format!("{m}/{d}/{y}"),
+        (Language::French, true) => format!("{d:02}/{m:02}"),
+        (Language::French, false) => format!("{d:02}/{m:02}/{y}"),
+    };
+    format!("{} {date}", weekday(day))
 }
 
 /// For the reading pane: "Fri 2026-11-20 14:30" (in French "ven. 2026-11-20 14 h 30").

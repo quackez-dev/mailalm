@@ -1252,7 +1252,6 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("{seconds} s", "{seconds}\u{a0}s"),
     ("{month1} {first} – {month2} {last}, {year}", "{first} {month1} – {last} {month2} {year}"),
     ("{month1} {first}, {year1} – {month2} {last}, {year2}", "{first} {month1} {year1} – {last} {month2} {year2}"),
-    ("{month} {day}", "{day} {month}"),
     ("{month} {first} – {last}, {year}", "{first} – {last} {month} {year}"),
     ("{names} and {count} more", "{names} et {count} autres"),
     ("{name} could not be read: {error}.", "{name} n'a pas pu être lu\u{a0}: {error}."),
