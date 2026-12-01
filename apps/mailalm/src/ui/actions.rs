@@ -122,9 +122,28 @@ impl MailApp {
         }
     }
 
+    /// Right-click on an account's Trash, Empty Trash…: every message MailALM has listed in it,
+    /// deleted for good after the confirmation.
+    pub(super) fn empty_trash(&mut self, account: AccountId, path: &str) {
+        let listed = self.boxes.account(account).and_then(|s| s.summaries.get(path)).map(|list| list.iter().map(|s| s.uid).collect::<Vec<u32>>());
+        match listed {
+            None => {
+                // Not read from the cache yet: it is asked for.
+                self.send(account, Command::View(path.to_owned()));
+                self.say(tr("MailALM is still reading this Trash: try again in a moment."));
+            }
+            Some(uids) if uids.is_empty() => self.say(tr("The Trash is already empty.")),
+            Some(uids) => self.confirm_delete = Some(uids.into_iter().map(|uid| MessageKey { account, folder: path.to_owned(), uid }).collect()),
+        }
+    }
+
     /// Deletes the messages for good (confirmed).
     pub(super) fn delete_for_good(&mut self, keys: &[MessageKey]) {
-        self.select_after_removal_of(keys);
+        // The message open moves on only if it is one of them (Empty Trash from another folder).
+        let open_gone = self.selected.as_ref().is_some_and(|k| keys.contains(k)) || self.targets().iter().any(|k| keys.contains(k));
+        if open_gone {
+            self.select_after_removal_of(keys);
+        }
         for (account, folder, uids) in by_folder(keys) {
             self.send(account, Command::Apply(Change::Delete { folder, uids }));
         }
@@ -484,6 +503,11 @@ impl MailApp {
         let single = keys.len() == 1;
         let any_unread = keys.iter().any(|k| self.summary_of(k).is_some_and(|s| !s.flags.seen));
         let all_flagged = keys.iter().all(|k| self.summary_of(k).is_some_and(|s| s.flags.flagged));
+        // In a Trash (not Gmail's), Delete is for good: said so.
+        let for_good = keys.iter().all(|k| {
+            let in_trash = self.boxes.account(k.account).and_then(|s| s.folder(&k.folder)).is_some_and(|f| f.role == FolderRole::Trash);
+            in_trash && self.account(k.account).is_some_and(|a| a.provider != Provider::Gmail)
+        });
         ui.set_min_width(220.0);
         if !single {
             ui.label(RichText::new(trf!("{count} messages selected", count = keys.len())).size(11.0).color(t::faint()));
@@ -502,7 +526,7 @@ impl MailApp {
         if menu_item(ui, Icon::Archive, tr("Archive"), true) {
             self.move_selected(FolderRole::Archive);
         }
-        if menu_item(ui, Icon::Trash, tr("Delete"), true) {
+        if menu_item(ui, Icon::Trash, if for_good { tr("Delete for good…") } else { tr("Delete") }, true) {
             self.delete_selected();
         }
         if any_unread {

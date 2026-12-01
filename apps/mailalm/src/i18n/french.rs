@@ -1277,4 +1277,8 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("{weekday}, {month} {day}, {year}", "{weekday} {day} {month} {year}"),
     ("• List", "• Liste"),
     ("… and {count} more", "… et {count} autres"),
+    ("Empty Trash…", "Vider la corbeille…"),
+    ("The Trash is already empty.", "La corbeille est déjà vide."),
+    ("MailALM is still reading this Trash: try again in a moment.", "MailALM lit encore cette corbeille\u{a0}: réessayez dans un instant."),
+    ("Delete for good…", "Supprimer définitivement…"),
 ];

@@ -1559,31 +1559,50 @@ impl MailApp {
             }
         }
         if expanded {
-            let folders: Vec<(String, String, usize, u32, Icon)> = self
+            let folders: Vec<(String, String, usize, u32, Icon, FolderRole)> = self
                 .boxes
                 .account(id)
-                .map(|s| s.folders.iter().map(|f| (f.path.clone(), display_name(f.role, f.name()), f.depth(), f.unread, folder_icon(f))).collect())
+                .map(|s| s.folders.iter().map(|f| (f.path.clone(), display_name(f.role, f.name()), f.depth(), f.unread, folder_icon(f), f.role)).collect())
                 .unwrap_or_default();
             let current = match &self.view {
                 View::Folder(v, folder) if *v == id => self.folder_path(id, folder),
                 _ => None,
             };
+            let gmail = self.ws.account(id).is_some_and(|a| a.provider == Provider::Gmail);
             let mut open: Option<String> = None;
+            let mut empty: Option<String> = None;
             // The folders: 4 points in from the block, 26 before their icon.
             Frame::new().inner_margin(Margin { left: 7, right: 4, top: 0, bottom: 6 }).show(ui, |ui| {
                 if folders.is_empty() {
                     ui.label(RichText::new(tr("  Waiting for the server…")).size(12.0).color(t::faint()));
                 }
-                for (path, label, depth, unread, icon) in &folders {
+                for (path, label, depth, unread, icon, role) in &folders {
                     let selected = current.as_deref() == Some(path.as_str());
                     let line = FolderLine { indent: 26.0 + 14.0 * *depth as f32, selected, icon: *icon, label, count: *unread, strong: *unread > 0, ..FolderLine::default() };
-                    if folder_line(ui, line).clicked() {
+                    let response = folder_line(ui, line);
+                    if response.clicked() {
                         open = Some(path.clone());
+                    }
+                    // Right-click on the Trash: Empty Trash (Gmail empties its own).
+                    if *role == FolderRole::Trash {
+                        response.context_menu(|ui| {
+                            ui.set_min_width(220.0);
+                            if menu_item(ui, Icon::Trash, tr("Empty Trash…"), !gmail) {
+                                empty = Some(path.clone());
+                            }
+                            if gmail {
+                                ui.set_max_width(300.0);
+                                ui.label(RichText::new(tr("Gmail empties its Trash by itself after 30 days: MailALM does not delete Gmail messages for good.")).size(12.0).color(t::faint()));
+                            }
+                        });
                     }
                 }
             });
             if let Some(path) = open {
                 self.set_view(View::Folder(id, Some(path)));
+            }
+            if let Some(path) = empty {
+                self.empty_trash(id, &path);
             }
         }
         let block = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), ui.min_rect().bottom().max(rect.bottom())));
