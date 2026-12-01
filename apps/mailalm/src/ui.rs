@@ -205,6 +205,8 @@ pub struct MailApp {
     mcp: mcp::McpState,
     /// The import or export under way.
     porting: porting::PortingState,
+    /// A pass was asked for while the window is minimized (`logic`).
+    hidden_pass_asked: bool,
 }
 
 impl MailApp {
@@ -272,6 +274,7 @@ impl MailApp {
             later: later::LaterUi::default(),
             mcp: mcp::McpState::default(),
             porting: porting::PortingState::default(),
+            hidden_pass_asked: false,
         };
         // MCP access left on when MailALM was last closed listens again.
         if mcp_on {
@@ -787,6 +790,28 @@ impl MailApp {
 }
 
 impl eframe::App for MailApp {
+    /// While MailALM's window is minimized, egui runs no ui: only this, at each wake-up (new mail
+    /// from an account, an MCP call, a timer). Everything is done in `ui` (the mail taken in, the
+    /// new-mail popup, the reminders, the MCP calls, the messages waiting to be sent), so each
+    /// wake-up asks for one pass of it, without painting the hidden window. Without this the popup
+    /// never showed while MailALM was minimized: the mail was taken in only once the window came
+    /// back, in front, when the popup is not shown.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+        if !hidden {
+            self.hidden_pass_asked = false;
+            return;
+        }
+        if self.hidden_pass_asked {
+            // This is the pass asked for (its `ui` follows).
+            self.hidden_pass_asked = false;
+        } else {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+            self.hidden_pass_asked = true;
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         t::sync(ui.ctx());
         self.poll();
