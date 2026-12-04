@@ -13,7 +13,7 @@ const SIDE: f32 = 12.0;
 
 /// Where the primary screen's size is kept (in points), once a corner window has seen it.
 fn primary_id() -> Id {
-    Id::new("mailalm-primary-screen")
+    Id::unique("mailalm-primary-screen")
 }
 
 /// Where a window of `size` (its outer size) goes: the bottom-right corner of Windows' primary
