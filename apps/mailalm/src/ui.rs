@@ -1723,6 +1723,10 @@ impl MailApp {
                     });
                     ui.add_space(8.0);
                 });
+                // The lines are drawn in the rest of the panel's box, whatever the header above
+                // them did to its own: something wider there can no longer widen the lines.
+                let below = Rect::from_min_max(pos2(area.left(), ui.cursor().min.y), area.max);
+                let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(below).layout(Layout::top_down(Align::Min)));
                 if self.list.rows.is_empty() {
                     ui.add_space(30.0);
                     ui.vertical_centered(|ui| {
@@ -1908,11 +1912,18 @@ fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
 fn sort_menu(ui: &mut Ui, sort: listing::Sort) -> Option<listing::Sort> {
     let galley = ui.painter().layout_no_wrap(sort.label().to_owned(), fonts::regular(12.0), Color32::PLACEHOLDER);
     let width = galley.size().x + 4.0 + 12.0;
-    // Pushed to the right when the line has room for it. The space and the menu are two items,
-    // with the layout's spacing between them: counting it keeps the line inside the list. One more
-    // point keeps rounding from widening the list, which would grow by that much at every frame (a
-    // resizable panel takes the width of its content).
-    let room = ui.available_width() - width - ui.spacing().item_spacing.x - 1.0;
+    // Pushed to the right of its line. In a wrapping line, `available_width` is the whole line's
+    // width, not what is left of it after the chips: a space of that size went past the list's
+    // right edge, and the list's box grew with it, so its lines were drawn wider than the list and
+    // their time and "…" were cut off. What is left of the line is `available_size_before_wrap`;
+    // when the menu does not fit in it, it goes on a line of its own, on the right.
+    // The space and the menu are two items, with the layout's spacing between them: counting it
+    // keeps the line inside the list. One more point keeps rounding from widening the list.
+    let spacing = ui.spacing().item_spacing.x;
+    if ui.available_size_before_wrap().x < width + spacing + 1.0 {
+        ui.end_row();
+    }
+    let room = ui.available_size_before_wrap().x - width - spacing - 1.0;
     if room > 0.0 {
         ui.add_space(room);
     }
