@@ -141,17 +141,18 @@ impl Pim {
         let now = time::now();
         let n = self.reminders.due.len();
         let count = if n > 1 { trf!("{count} reminders", count = n) } else { trf!("{count} reminder", count = n) };
-        let mut builder = ViewportBuilder::default()
+        // In the primary screen's bottom-right corner, as the new-mail popup (its frame and title
+        // bar around the 560 x 400 inside); hidden until that screen's size is known. Moved by the
+        // user, it stays where it was put.
+        let (at, ready) = crate::window::corner(ctx, egui::vec2(576.0, 440.0));
+        let builder = ViewportBuilder::default()
             .with_title(format!("{count} · MailALM"))
             .with_app_id("mailalm")
             .with_inner_size([560.0, 400.0])
             .with_min_inner_size([420.0, 240.0])
-            .with_always_on_top();
-        // In the screen's bottom-right corner, as the new-mail popup (its frame and title bar
-        // around the 560 x 400 inside). Moved by the user, it stays where it was put.
-        if let Some(at) = crate::window::bottom_right(ctx, egui::vec2(576.0, 440.0)) {
-            builder = builder.with_position(at);
-        }
+            .with_always_on_top()
+            .with_position(at)
+            .with_visible(ready);
         let mut snooze: Vec<(Due, i64)> = Vec::new();
         let mut dismiss: Vec<Due> = Vec::new();
         let mut closed = false;
@@ -171,6 +172,7 @@ impl Pim {
             .collect();
         let r = &mut self.reminders;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("mailalm-reminders"), builder, |ui, _class| {
+            crate::window::learn_primary(ui.ctx());
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 closed = true;
             }
@@ -263,6 +265,10 @@ impl Pim {
                 });
             });
         });
+        if !ready {
+            // Shown at the next pass, in its corner.
+            ctx.request_repaint();
+        }
         if let Some(url) = join
             && let Err(e) = open_link(&url)
         {

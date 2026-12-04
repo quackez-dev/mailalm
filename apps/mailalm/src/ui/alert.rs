@@ -147,7 +147,7 @@ impl MailApp {
         let shown = self.popup.items.len().min(CARDS);
         let more = self.popup.items.len() - shown;
         let height = shown as f32 * (BODY + ACTIONS) + if more > 0 { MORE } else { 0.0 };
-        let mut builder = ViewportBuilder::default()
+        let builder = ViewportBuilder::default()
             .with_title(format!("{} · MailALM", tr("New mail")))
             .with_app_id("mailalm")
             .with_inner_size([WIDTH, height])
@@ -156,9 +156,10 @@ impl MailApp {
             .with_always_on_top()
             .with_taskbar(false)
             .with_active(false);
-        if let Some(at) = window::bottom_right(ctx, vec2(WIDTH, height)) {
-            builder = builder.with_position(at);
-        }
+        // In the primary screen's bottom-right corner; hidden at its top-left corner until that
+        // screen's size is known (`window::corner`).
+        let (at, ready) = window::corner(ctx, vec2(WIDTH, height));
+        let builder = builder.with_position(at).with_visible(ready);
         // What each card shows of its account: its name and colour.
         let accounts: Vec<(String, Color32)> = self.popup.items[..shown]
             .iter()
@@ -172,6 +173,7 @@ impl MailApp {
         let mut all = false;
         let mut hovered = false;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("mailalm-new-mail"), builder, |ui, _class| {
+            window::learn_primary(ui.ctx());
             hovered = ui.ctx().input(|i| i.pointer.has_pointer());
             if ui.ctx().input(|i| i.viewport().close_requested()) {
                 acts.extend((0..items.len()).map(|n| (n, Act::Close)));
@@ -198,6 +200,10 @@ impl MailApp {
                 ui.painter().rect_stroke(ui.max_rect(), 0.0, (1.0, t::line()), egui::StrokeKind::Inside);
             });
         });
+        if !ready {
+            // Shown at the next pass, in its corner.
+            ctx.request_repaint();
+        }
         if hovered {
             self.popup.since = Some(Instant::now());
         }
