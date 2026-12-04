@@ -1679,6 +1679,9 @@ impl MailApp {
         let mut right_clicked: Option<MessageKey> = None;
         // A double-click opens the message in a window of its own.
         let mut double_clicked: Option<MessageKey> = None;
+        // A click on a line's flag (the flag it gets), or on its Trash button.
+        let mut flag_clicked: Option<(MessageKey, bool)> = None;
+        let mut trash_clicked: Option<MessageKey> = None;
         // The rows shown, for their right-click menu (drawn once the list has its borrows back).
         let mut shown: Vec<Response> = Vec::new();
         let mut new_filter: Option<listing::Filter> = None;
@@ -1767,7 +1770,24 @@ impl MailApp {
                                 let response = ui.interact(rect, ui.scope_id().with(("mailalm-row", account.0, folder, s.uid)), Sense::click());
                                 let selected = self.selection.contains(&key) || self.selected.as_ref() == Some(&key);
                                 let stripe = mark_accounts.then(|| self.color_of(account));
-                                message_row(&painter, rect, s, RowLook { selected, hovered: response.hovered(), stripe, no_reply });
+                                // The flag and the Trash button are over the line (interacted
+                                // after it, they take the click).
+                                let hovered = response.contains_pointer();
+                                let flag = ui.interact(row_flag_rect(rect), ui.scope_id().with(("mailalm-row-flag", account.0, folder, s.uid)), Sense::click());
+                                if flag.clicked() {
+                                    flag_clicked = Some((key.clone(), !s.flags.flagged));
+                                }
+                                // Gmail's Trash is emptied by Gmail only (gmail.modify cannot delete for good).
+                                let gmail_trash = self.account(account).is_some_and(|a| a.provider == Provider::Gmail)
+                                    && self.boxes.account(account).and_then(|st| st.folder(folder)).is_some_and(|f| f.role == FolderRole::Trash);
+                                let trash = (hovered && !gmail_trash).then(|| {
+                                    let button = ui.interact(row_trash_rect(rect), ui.scope_id().with(("mailalm-row-trash", account.0, folder, s.uid)), Sense::click());
+                                    if button.clicked() {
+                                        trash_clicked = Some(key.clone());
+                                    }
+                                    button.hovered()
+                                });
+                                message_row(&painter, rect, s, RowLook { selected, hovered, flag_hovered: flag.hovered(), trash, stripe, no_reply });
                                 if response.clicked() {
                                     clicked = Some((key.clone(), how));
                                 }
@@ -1795,6 +1815,12 @@ impl MailApp {
         }
         if let Some(k) = double_clicked {
             self.open_window(k);
+        }
+        if let Some((k, flagged)) = flag_clicked {
+            self.flag_keys(&[k], flagged);
+        }
+        if let Some(k) = trash_clicked {
+            self.delete_keys(vec![k]);
         }
         // A right-click on a message outside the selection selects it first (as Outlook); on one
         // of the selection, the menu acts on all of it.
@@ -1910,16 +1936,35 @@ fn sort_menu(ui: &mut Ui, sort: listing::Sort) -> Option<listing::Sort> {
 /// How a message's line is drawn.
 struct RowLook {
     selected: bool,
+    /// The pointer is over the line (its flag and Trash button included).
     hovered: bool,
+    /// The pointer is over the flag.
+    flag_hovered: bool,
+    /// The Trash button, shown while the line is hovered (not in Gmail's Trash): whether the
+    /// pointer is over it.
+    trash: Option<bool>,
     /// The account's colour on the left (lists of several accounts).
     stripe: Option<Color32>,
     /// The chip "No reply yet" under it.
     no_reply: bool,
 }
 
-/// A message's line, as the mockup draws it: 3 points of the account's colour, 9 points, the
-/// 32-point avatar, 10 points, then the sender and time, the subject with its clip and flag, the
-/// preview, and the chip of a follow-up without an answer; a line under it.
+/// Where a line's flag is: a column of 24 points after the account's colour, as high as the
+/// avatar's line (as eM Client's).
+fn row_flag_rect(row: Rect) -> Rect {
+    Rect::from_min_size(row.min + vec2(3.0, 0.0), vec2(24.0, row.height().min(52.0)))
+}
+
+/// Where a line's Trash button is: on the right, under the date.
+fn row_trash_rect(row: Rect) -> Rect {
+    Rect::from_min_size(pos2(row.right() - 9.0 - 24.0, row.top() + 33.0), Vec2::splat(24.0))
+}
+
+/// A message's line, as the mockup draws it: 3 points of the account's colour, the flag's column
+/// (red and filled when the message is flagged, its outline when the line is hovered), the
+/// 32-point avatar, 10 points, then the sender and time, the subject with its clip, the preview,
+/// and the chip of a follow-up without an answer; a line under it. While hovered, a Trash button
+/// on the right, under the time.
 fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     if look.selected {
         p.rect_filled(rect, 0.0, t::sel());
@@ -1932,30 +1977,35 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, t::line()));
     let unread = !m.flags.seen;
     let from = m.from.display();
-    let avatar = pos2(rect.left() + 28.0, rect.top() + 25.0);
+    // The flag, level with the avatar's centre.
+    let flag = Rect::from_center_size(pos2(row_flag_rect(rect).center().x + 1.0, rect.top() + 25.5), Vec2::splat(13.0));
+    if m.flags.flagged {
+        icons::paint_flag_filled(p, flag, t::danger());
+    } else if look.hovered {
+        icons::paint(p, flag, Icon::Flag, if look.flag_hovered { t::danger() } else { t::faint() });
+    }
+    let avatar = pos2(rect.left() + 43.0, rect.top() + 25.0);
     p.circle_filled(avatar, 16.0, avatar_color(&m.from.address));
     p.text(avatar, Align2::CENTER_CENTER, initials(from), fonts::semibold(12.0), Color32::WHITE);
 
-    let x = rect.left() + 54.0;
+    let x = rect.left() + 69.0;
     let right = rect.right() - 12.0;
     let (line1, line2, line3) = (rect.top() + 18.0, rect.top() + 37.0, rect.top() + 55.5);
     let weight = |size: f32| if unread { fonts::semibold(size) } else { fonts::regular(size) };
     // The date always shows; the texts before it end with "…" when too long (as eM Client's).
     let time_rect = p.text(pos2(right, line1), Align2::RIGHT_CENTER, time::short(m.date), weight(12.0), if unread { t::accent_text() } else { t::faint() });
     one_line(p, x, line1, time_rect.left() - 8.0, from, weight(13.0), t::text());
-    // The flag, then the clip on its left, at the end of the subject's line.
-    let mut marks_left = right;
-    if m.flags.flagged {
-        icons::paint(p, Rect::from_min_size(pos2(marks_left - 13.0, line2 - 6.5), Vec2::splat(13.0)), Icon::Flag, t::danger());
-        marks_left -= 19.0;
-    }
+    // The subject and the preview stop before the Trash button while it shows.
+    let text_right = if look.trash.is_some() { right - 26.0 } else { right };
+    // The clip at the end of the subject's line.
+    let mut marks_left = text_right;
     if m.has_attachments {
         icons::paint(p, Rect::from_min_size(pos2(marks_left - 13.0, line2 - 6.5), Vec2::splat(13.0)), Icon::Clip, t::faint());
         marks_left -= 19.0;
     }
     let subject = if m.subject.is_empty() { tr("(no subject)") } else { m.subject.as_str() };
     one_line(p, x, line2, marks_left - 4.0, subject, weight(13.0), if unread { t::accent_text() } else { t::text() });
-    one_line(p, x, line3, right, &m.preview, fonts::regular(12.0), t::faint());
+    one_line(p, x, line3, text_right, &m.preview, fonts::regular(12.0), t::faint());
     if look.no_reply {
         let text = p.layout_no_wrap(tr("No reply yet").to_owned(), fonts::regular(11.0), t::muted());
         let chip = Rect::from_min_size(pos2(x, rect.top() + 67.0), vec2(7.0 + 11.0 + 4.0 + text.size().x + 7.0, 19.0));
@@ -1963,6 +2013,13 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
         icons::paint(p, Rect::from_center_size(pos2(chip.left() + 12.5, chip.center().y), Vec2::splat(11.0)), Icon::Flag, t::muted());
         let text_height = text.size().y;
         p.galley(pos2(chip.left() + 22.0, chip.center().y - text_height / 2.0), text, t::muted());
+    }
+    if let Some(over) = look.trash {
+        let button = row_trash_rect(rect);
+        if over {
+            p.rect_filled(button, 5.0, t::line());
+        }
+        icons::paint_with(p, Rect::from_center_size(button.center(), Vec2::splat(15.0)), Icon::Trash, if over { t::text() } else { t::muted() }, 1.8);
     }
 }
 

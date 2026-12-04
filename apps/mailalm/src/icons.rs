@@ -46,6 +46,22 @@ pub fn paint_with(painter: &Painter, rect: Rect, icon: Icon, color: Color32, wid
     draw(painter, rect, pieces(icon), color, width);
 }
 
+/// The flag of a flagged message: [`Icon::Flag`] with its cloth filled, in `rect` as [`paint`].
+pub fn paint_flag_filled(painter: &Painter, rect: Rect, color: Color32) {
+    let side = rect.width().min(rect.height());
+    if side <= 0.0 {
+        return;
+    }
+    let scale = side / 24.0;
+    let origin = rect.center() - Vec2::splat(12.0 * scale);
+    let place = |(x, y): (f32, f32)| origin + Vec2::new(x, y) * scale;
+    // The cloth (4,4 → 17,4 → 15,8 → 17,12 → 4,12) has a notch: two convex halves.
+    for half in [[(4.0, 4.0), (17.0, 4.0), (15.0, 8.0), (4.0, 8.0)], [(4.0, 8.0), (15.0, 8.0), (17.0, 12.0), (4.0, 12.0)]] {
+        painter.add(PathShape::convex_polygon(half.into_iter().map(place).collect(), color, Stroke::NONE));
+    }
+    paint(painter, rect, Icon::Flag, color);
+}
+
 /// Draws an SVG path `d` of a 24 x 24 box that is not one of the mockups' icons (the editor's
 /// quote, heading, undo…), as [`paint_with`] does. It is read at each call: for a few small paths.
 pub fn paint_path(painter: &Painter, rect: Rect, d: &str, color: Color32, width: f32) {

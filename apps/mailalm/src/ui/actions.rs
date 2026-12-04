@@ -94,6 +94,11 @@ impl MailApp {
     /// a confirmation. Gmail's Trash empties itself.
     pub(super) fn delete_selected(&mut self) {
         let Some(keys) = self.targets_or_say() else { return };
+        self.delete_keys(keys);
+    }
+
+    /// [`Self::delete_selected`] for these messages (the list's Trash button on a message's line).
+    pub(super) fn delete_keys(&mut self, keys: Vec<MessageKey>) {
         let mut to_trash: Vec<(MessageKey, String)> = Vec::new();
         let mut for_good: Vec<MessageKey> = Vec::new();
         let mut gmail_trash = false;
@@ -150,10 +155,15 @@ impl MailApp {
 
     pub(super) fn set_flag(&mut self, flagged: bool) {
         let Some(keys) = self.targets_or_say() else { return };
-        for (account, folder, uids) in by_folder(&keys) {
+        self.flag_keys(&keys, flagged);
+    }
+
+    /// Flags these messages, or clears their flag (the flag on a message's line in the list).
+    pub(super) fn flag_keys(&mut self, keys: &[MessageKey], flagged: bool) {
+        for (account, folder, uids) in by_folder(keys) {
             self.send(account, Command::Apply(Change::SetFlagged { folder, uids, flagged }));
         }
-        for k in &keys {
+        for k in keys {
             self.mark_hit(k, |s| s.flags.flagged = flagged);
         }
     }
