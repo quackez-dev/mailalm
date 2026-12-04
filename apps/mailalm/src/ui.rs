@@ -1777,7 +1777,7 @@ impl MailApp {
                                 // The flag and the Trash button are over the line (interacted
                                 // after it, they take the click).
                                 let hovered = response.contains_pointer();
-                                let flag = ui.interact(row_flag_rect(rect), ui.scope_id().with(("mailalm-row-flag", account.0, folder, s.uid)), Sense::click());
+                                let flag = ui.interact(row_flag_rect(rect, !s.flags.seen),ui.scope_id().with(("mailalm-row-flag", account.0, folder, s.uid)), Sense::click());
                                 if flag.clicked() {
                                     flag_clicked = Some((key.clone(), !s.flags.flagged));
                                 }
@@ -1960,10 +1960,26 @@ struct RowLook {
     no_reply: bool,
 }
 
-/// Where a line's flag is: a column of 24 points after the account's colour, as high as the
-/// avatar's line (as eM Client's).
-fn row_flag_rect(row: Rect) -> Rect {
-    Rect::from_min_size(row.min + vec2(3.0, 0.0), vec2(24.0, row.height().min(52.0)))
+/// The middle of the column before the avatar (24 points after the account's colour), where the
+/// unread dot and the flag are.
+const ROW_MARK_X: f32 = 3.0 + 12.0 + 1.0;
+/// The height of the avatar's centre in a line: the unread dot's (as eM Client's), and the flag's
+/// of a message read.
+const ROW_AVATAR_Y: f32 = 25.5;
+/// The flag's height in a line of a message not read: under the unread dot.
+const ROW_FLAG_UNDER_DOT_Y: f32 = 42.0;
+
+/// The centre of a line's flag: level with the avatar, or under the unread dot when the message is
+/// not read (the mockup's line, version 26).
+fn row_flag_center(row: Rect, unread: bool) -> Pos2 {
+    pos2(row.left() + ROW_MARK_X, row.top() + if unread { ROW_FLAG_UNDER_DOT_Y } else { ROW_AVATAR_Y })
+}
+
+/// Where a line's flag takes the click: 24 points around it, the width of its column. The unread
+/// dot above it takes none.
+fn row_flag_rect(row: Rect, unread: bool) -> Rect {
+    let center = row_flag_center(row, unread);
+    Rect::from_min_max(pos2(row.left() + 3.0, center.y - 12.0), pos2(row.left() + 27.0, center.y + 12.0))
 }
 
 /// Where a line's Trash button is: on the right, under the date.
@@ -1971,8 +1987,9 @@ fn row_trash_rect(row: Rect) -> Rect {
     Rect::from_min_size(pos2(row.right() - 9.0 - 24.0, row.top() + 33.0), Vec2::splat(24.0))
 }
 
-/// A message's line, as the mockup draws it: 3 points of the account's colour, the flag's column
-/// (red and filled when the message is flagged, its outline when the line is hovered), the
+/// A message's line, as the mockup draws it: 3 points of the account's colour, the column of the
+/// unread dot and the flag (red and filled when the message is flagged, its outline when the line
+/// is hovered; under the dot when the message is not read), the
 /// 32-point avatar, 10 points, then the sender and time, the subject with its clip, the preview,
 /// and the chip of a follow-up without an answer; a line under it. While hovered, a Trash button
 /// on the right, under the time.
@@ -1988,8 +2005,13 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, t::line()));
     let unread = !m.flags.seen;
     let from = m.from.display();
-    // The flag, level with the avatar's centre.
-    let flag = Rect::from_center_size(pos2(row_flag_rect(rect).center().x + 1.0, rect.top() + 25.5), Vec2::splat(13.0));
+    // Not read: an accent dot of 8 points level with the avatar's centre (as eM Client's). It
+    // stays while the line is hovered.
+    if unread {
+        p.circle_filled(pos2(rect.left() + ROW_MARK_X, rect.top() + ROW_AVATAR_Y), 4.0, t::accent());
+    }
+    // The flag, level with the avatar's centre, or under the dot.
+    let flag = Rect::from_center_size(row_flag_center(rect, unread), Vec2::splat(13.0));
     if m.flags.flagged {
         icons::paint_flag_filled(p, flag, t::danger());
     } else if look.hovered {
@@ -2200,5 +2222,23 @@ impl MailApp {
                     });
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn the_unread_dot_is_not_in_the_flags_click() {
+        let row = Rect::from_min_size(pos2(100.0, 200.0), vec2(400.0, ROW_HEIGHT));
+        let dot = pos2(row.left() + ROW_MARK_X, row.top() + ROW_AVATAR_Y);
+        // Read: the flag is where the dot would be, level with the avatar.
+        assert!(row_flag_rect(row, false).contains(dot));
+        // Not read: the flag is under the dot, and still inside the line.
+        let under = row_flag_rect(row, true);
+        assert!(!under.contains(dot));
+        assert!(under.contains(row_flag_center(row, true)));
+        assert!(under.bottom() <= row.bottom());
     }
 }
