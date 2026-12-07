@@ -31,10 +31,11 @@ const MAX_TOKENS: usize = 400_000;
 /// The longest attribute value kept.
 const MAX_ATTR: usize = 4096;
 /// The most web pictures listed.
-const MAX_REMOTE: usize = 200;
+pub(crate) const MAX_REMOTE: usize = 200;
 
-/// A token, as the builder needs it.
-enum Tok {
+/// A token, as the builders need it (this import and the reading pane's layout,
+/// [`crate::html_view`]).
+pub(crate) enum Tok {
     Start { name: String, attrs: Vec<(String, String)>, self_closing: bool },
     End(String),
     Text(String),
@@ -43,10 +44,12 @@ enum Tok {
 /// Collects the tokenizer's tokens.
 struct Sink {
     tokens: RefCell<Vec<Tok>>,
+    /// The attributes kept (the others are dropped as they are read).
+    kept: &'static [&'static str],
 }
 
 /// The attributes the builder reads.
-const KEPT_ATTRS: [&str; 7] = ["href", "src", "style", "color", "alt", "width", "height"];
+const KEPT_ATTRS: &[&str] = &["href", "src", "style", "color", "alt", "width", "height"];
 
 impl TokenSink for Sink {
     type Handle = ();
@@ -66,7 +69,7 @@ impl TokenSink for Sink {
                             .iter()
                             .filter_map(|a| {
                                 let key = a.name.local.to_string().to_ascii_lowercase();
-                                KEPT_ATTRS.contains(&key.as_str()).then(|| (key, a.value.chars().take(MAX_ATTR).collect::<String>()))
+                                self.kept.contains(&key.as_str()).then(|| (key, a.value.chars().take(MAX_ATTR).collect::<String>()))
                             })
                             .collect();
                         let raw = match name.as_str() {
@@ -96,7 +99,7 @@ impl TokenSink for Sink {
 }
 
 /// Elements dropped with all they hold.
-fn is_skipped(name: &str) -> bool {
+pub(crate) fn is_skipped(name: &str) -> bool {
     matches!(
         name,
         "script" | "style" | "head" | "title" | "template" | "noscript" | "iframe" | "object" | "embed" | "applet" | "svg" | "math" | "select"
@@ -105,7 +108,7 @@ fn is_skipped(name: &str) -> bool {
 }
 
 /// Elements without content (no end tag).
-fn is_void(name: &str) -> bool {
+pub(crate) fn is_void(name: &str) -> bool {
     matches!(name, "br" | "img" | "hr" | "meta" | "link" | "input" | "area" | "base" | "col" | "embed" | "param" | "source" | "track" | "wbr" | "keygen")
 }
 
@@ -199,17 +202,7 @@ pub fn import_html(html: &str, provided: &[InlineImage]) -> Document {
 /// shown where the message names them. The web pictures named and not in `loaded` are listed in
 /// [`Imported::remote`] (at most 200), with the size the message declares for them.
 pub fn import_message_html(html: &str, provided: &[InlineImage], loaded: &[(String, InlineImage)]) -> Imported {
-    let mut end = html.len().min(MAX_IMPORT_HTML);
-    while !html.is_char_boundary(end) {
-        end -= 1;
-    }
-    let html = html.get(..end).unwrap_or("");
-    let tokenizer = Tokenizer::new(Sink { tokens: RefCell::new(Vec::new()) }, TokenizerOpts::default());
-    let input = BufferQueue::default();
-    input.push_back(StrTendril::from_slice(html));
-    let _ = tokenizer.feed(&input);
-    tokenizer.end();
-    let tokens = tokenizer.sink.tokens.take();
+    let tokens = tokenize(html, KEPT_ATTRS);
 
     let mut b = Builder {
         stack: Vec::new(),
@@ -240,6 +233,23 @@ pub fn import_message_html(html: &str, provided: &[InlineImage], loaded: &[(Stri
         b.paragraphs.pop();
     }
     Imported { document: Document::from_parts(b.paragraphs, b.images), remote: b.remote }
+}
+
+/// The tokens of `html` (untrusted; only its first [`MAX_IMPORT_HTML`] bytes are read, at most
+/// 400,000 tokens), with only the attributes named in `kept`, each cut to 4096 characters. The
+/// content of `script`, `style`, `iframe`, `textarea`… is text to the tokenizer, never markup.
+pub(crate) fn tokenize(html: &str, kept: &'static [&'static str]) -> Vec<Tok> {
+    let mut end = html.len().min(MAX_IMPORT_HTML);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let html = html.get(..end).unwrap_or("");
+    let tokenizer = Tokenizer::new(Sink { tokens: RefCell::new(Vec::new()), kept }, TokenizerOpts::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from_slice(html));
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    tokenizer.sink.tokens.take()
 }
 
 impl Builder<'_> {
@@ -503,14 +513,14 @@ impl Builder<'_> {
 }
 
 /// Whether `src` is an `http:` or `https:` address.
-fn is_web(src: &str) -> bool {
+pub(crate) fn is_web(src: &str) -> bool {
     let lower = src.get(..8).unwrap_or(src).to_ascii_lowercase();
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
 /// A picture's declared size on one side (`key`: `width` or `height`), in pixels: from its
 /// inline style first, else its attribute; `None` for a relative size or none.
-fn dimension(attr: Option<&str>, style: Option<&str>, key: &str) -> Option<u32> {
+pub(crate) fn dimension(attr: Option<&str>, style: Option<&str>, key: &str) -> Option<u32> {
     let px = |v: &str| {
         let lower = v.trim().to_ascii_lowercase();
         let number = lower.strip_suffix("px").unwrap_or(&lower).trim();
@@ -526,7 +536,7 @@ fn dimension(attr: Option<&str>, style: Option<&str>, key: &str) -> Option<u32> 
 }
 
 /// `%XX` sequences decoded (a `cid:` address may be percent-encoded, RFC 2392).
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
