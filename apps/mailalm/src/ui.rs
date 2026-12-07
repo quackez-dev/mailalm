@@ -18,7 +18,7 @@ use egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Painter, Pos2, Rect, Response, RichText, ScrollArea,
     Sense, Shape, Stroke, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
-use mailalm_engine::{Command, Engine, Link};
+use mailalm_engine::{Command, Engine, Link, PimCommand};
 use mailalm_mime::{Outgoing, format_person};
 use mailalm_model::{Account, AccountId, Change, Focus, FolderRole, NewMail, Person, Provider, Summary, Workspace};
 use mailalm_safety::files::TempFolder;
@@ -214,6 +214,8 @@ pub struct MailApp {
     in_window: bool,
     /// The messages a window's action took away, for the main window's open one.
     window_removed: Vec<MessageKey>,
+    /// The senders' pictures: contacts' photos and BIMI logos (`senders.rs`).
+    senders: crate::senders::Senders,
 }
 
 impl MailApp {
@@ -239,6 +241,7 @@ impl MailApp {
             None => View::Unified,
         };
         let mcp_on = settings.mcp_enabled;
+        let senders = crate::senders::Senders::new(Settings::cache_dir(), settings.sender_pictures.on);
         let mut app = Self {
             settings,
             ws,
@@ -285,6 +288,7 @@ impl MailApp {
             windows: Vec::new(),
             in_window: false,
             window_removed: Vec::new(),
+            senders,
         };
         app.pim.calendar.set_hidden(&app.settings.hidden_calendars);
         // MCP access left on when MailALM was last closed listens again.
@@ -383,10 +387,21 @@ impl MailApp {
     fn poll(&mut self) {
         let events: Vec<mailalm_engine::Event> = self.engine.poll().into_iter().chain(self.local.poll()).collect();
         for e in events {
+            // A contact's photo is the sender pictures' (`senders.rs`).
+            let e = match e {
+                mailalm_engine::Event::ContactPhoto { account, id, result } => {
+                    self.senders.photo_arrived(account, id, result);
+                    continue;
+                }
+                other => other,
+            };
             let Some(e) = self.pim.take(e) else { continue };
             match self.boxes.apply(e) {
                 Outcome::None => {}
                 Outcome::Message { key, parsed, html } => {
+                    // Its DMARC result: whether its sender's picture may show, and whether its
+                    // domain's logo may be looked up.
+                    self.senders.message_read(&key, parsed.authentication_results.as_deref(), &parsed.from.address);
                     self.window_message(&key, &parsed, html.as_deref());
                     if let Some(r) = &mut self.reading
                         && r.key == key
@@ -782,6 +797,17 @@ impl MailApp {
         }
     }
 
+    /// The sender pictures' lookups taken in and the next ones started; the contacts' photos
+    /// they need asked of their accounts' workers.
+    fn sender_pictures(&mut self, ctx: &egui::Context) {
+        let asks = self.senders.tick(ctx, &self.pim, &self.settings.accounts);
+        for (account, id) in asks {
+            if !self.engine.send(account, Command::Pim(PimCommand::ContactPhoto { id: id.clone() })) {
+                self.senders.not_asked(account, &id);
+            }
+        }
+    }
+
     fn remove_account(&mut self, id: AccountId) {
         let name = self.account(id).map(|a| a.name.clone()).unwrap_or_default();
         if let Err(e) = self.engine.remove(id, true) {
@@ -794,6 +820,7 @@ impl MailApp {
         self.ws.remove_account(id);
         self.boxes.forget(id);
         self.pim.forget(id);
+        self.senders.forget_account(id);
         if self.selected.as_ref().is_some_and(|k| k.account == id) {
             self.selected = None;
             self.reading = None;
@@ -840,6 +867,7 @@ impl eframe::App for MailApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         t::sync(ui.ctx());
         self.poll();
+        self.sender_pictures(ui.ctx());
         self.mcp_tick(ui);
         // The selection follows the message open, whoever changed it.
         self.selection.follow(self.selected.as_ref());
@@ -1690,6 +1718,20 @@ fn initials(name: &str) -> String {
     out.to_uppercase()
 }
 
+/// A sender's avatar of `radius` around `centre`: their picture when there is one (a disc
+/// already, `senders.rs`), else their initials in `font` on `color`.
+fn paint_avatar(p: &Painter, centre: Pos2, radius: f32, picture: Option<egui::TextureId>, color: Color32, name: &str, font: FontId) {
+    match picture {
+        Some(id) => {
+            p.image(id, Rect::from_center_size(centre, Vec2::splat(radius * 2.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            p.circle_filled(centre, radius, color);
+            p.text(centre, Align2::CENTER_CENTER, initials(name), font, Color32::WHITE);
+        }
+    }
+}
+
 impl MailApp {
     fn message_list(&mut self, ui: &mut Ui) {
         let (title, subtitle, swatch) = match &self.view {
@@ -1710,6 +1752,9 @@ impl MailApp {
         let mut trash_clicked: Option<MessageKey> = None;
         // The rows shown, for their right-click menu (drawn once the list has its borrows back).
         let mut shown: Vec<Response> = Vec::new();
+        // The senders shown, whose pictures are wanted (looked up once the list has its borrows
+        // back): address, message, in a Junk folder.
+        let mut wanted: Vec<(String, MessageKey, bool)> = Vec::new();
         let mut new_filter: Option<listing::Filter> = None;
         let mut new_sort: Option<listing::Sort> = None;
         let (filter, sort) = (self.filter, self.sort);
@@ -1817,7 +1862,11 @@ impl MailApp {
                                     }
                                     button.hovered()
                                 });
-                                message_row(&painter, rect, s, RowLook { selected, hovered, flag_hovered: flag.hovered(), trash, stripe, no_reply });
+                                // The sender's picture: never a domain's logo in Junk.
+                                let junk = self.boxes.account(account).and_then(|st| st.folder(folder)).is_some_and(|f| f.role == FolderRole::Junk);
+                                let picture = self.senders.picture(&s.from.address, Some(&key), junk);
+                                wanted.push((s.from.address.clone(), key.clone(), junk));
+                                message_row(&painter, rect, s, RowLook { selected, hovered, flag_hovered: flag.hovered(), trash, stripe, no_reply, picture });
                                 if response.clicked() {
                                     clicked = Some((key.clone(), how));
                                 }
@@ -1833,6 +1882,9 @@ impl MailApp {
                     }
                 });
             });
+        for (address, key, junk) in wanted {
+            self.senders.want(&address, Some(&key), junk);
+        }
         if let Some(f) = new_filter {
             self.filter = f;
         }
@@ -1984,6 +2036,8 @@ struct RowLook {
     stripe: Option<Color32>,
     /// The chip "No reply yet" under it.
     no_reply: bool,
+    /// The sender's picture, drawn instead of their initials (`senders.rs`).
+    picture: Option<egui::TextureId>,
 }
 
 /// The middle of the column before the avatar (24 points after the account's colour), where the
@@ -2044,8 +2098,7 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
         icons::paint(p, flag, Icon::Flag, if look.flag_hovered { t::danger() } else { t::faint() });
     }
     let avatar = pos2(rect.left() + 43.0, rect.top() + 25.0);
-    p.circle_filled(avatar, 16.0, avatar_color(&m.from.address));
-    p.text(avatar, Align2::CENTER_CENTER, initials(from), fonts::semibold(12.0), Color32::WHITE);
+    paint_avatar(p, avatar, 16.0, look.picture, avatar_color(&m.from.address), from, fonts::semibold(12.0));
 
     let x = rect.left() + 69.0;
     let right = rect.right() - 12.0;

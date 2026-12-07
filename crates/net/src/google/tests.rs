@@ -312,12 +312,15 @@ fn contacts_are_read() {
         ok(&json!({"connections": [
             {"resourceName": "people/c1", "etag": "%E1",
              "names": [{"displayName": "Other", "metadata": {"primary": false}}, {"displayName": "Ana Lima", "givenName": "Ana", "familyName": "Lima", "metadata": {"primary": true}}],
+             "photos": [{"url": "https://lh3.googleusercontent.com/cm/letter", "default": true, "metadata": {"primary": true}},
+                        {"url": "https://lh3.googleusercontent.com/a-/own=s100"}],
              "emailAddresses": [{"value": "ana@x.example"}, {"value": "ANA@x.example"}, {"value": "bad"}],
              "phoneNumbers": [{"value": "+1 555 0100"}], "organizations": [{"name": "Sound Lab", "title": "Mixer"}]},
             {"resourceName": "../../evil", "names": [{"displayName": "x"}]},
             {"resourceName": "people/c2"},
         ], "nextPageToken": "pp", "totalPeople": 3})),
-        ok(&json!({"connections": [{"resourceName": "people/c3", "emailAddresses": [{"value": "x@y.example"}]}]})),
+        ok(&json!({"connections": [{"resourceName": "people/c3", "emailAddresses": [{"value": "x@y.example"}],
+                                    "photos": [{"url": "https://evil.example/googleusercontent.com/p.jpg"}]}]})),
     ]);
     let mut c = GoogleClient::with_base(&base, "tok");
     let people = c.contacts().unwrap();
@@ -325,9 +328,24 @@ fn contacts_are_read() {
     let p = &people[0];
     assert_eq!((p.given_name.as_str(), p.emails.as_slice(), p.phones.as_slice()), ("Ana", &["ana@x.example".to_string()][..], &["+1 555 0100".to_string()][..]));
     assert_eq!((p.organization.as_str(), p.job_title.as_str()), ("Sound Lab", "Mixer"));
+    assert_eq!(p.photo_url, "https://lh3.googleusercontent.com/a-/own=s100", "the own photo, not the generated letter");
+    assert_eq!(people[1].photo_url, "", "a photo elsewhere than on Google's servers is not kept");
     let seen = seen.join().unwrap();
-    assert!(seen[0].starts_with("GET /v1/people/me/connections?personFields=names,emailAddresses,phoneNumbers,organizations&pageSize=1000 "), "{}", seen[0]);
+    assert!(seen[0].starts_with("GET /v1/people/me/connections?personFields=names,emailAddresses,phoneNumbers,organizations,photos&pageSize=1000 "), "{}", seen[0]);
     assert!(seen[1].contains("&pageToken=pp "), "{}", seen[1]);
+}
+
+#[test]
+fn only_google_photo_addresses_are_fetched() {
+    assert!(convert::photo_url_ok("https://lh3.googleusercontent.com/a-/ALV-UjX=s100"));
+    assert!(convert::photo_url_ok("HTTPS://LH5.GOOGLEUSERCONTENT.COM/cm/x"));
+    assert!(!convert::photo_url_ok("http://lh3.googleusercontent.com/a"), "plain http");
+    assert!(!convert::photo_url_ok("https://googleusercontent.com.evil.example/a"));
+    assert!(!convert::photo_url_ok("https://evilgoogleusercontent.com/a"));
+    assert!(!convert::photo_url_ok("https://user@lh3.googleusercontent.com/a"));
+    assert!(!convert::photo_url_ok("https://lh3.googleusercontent.com:8443/a"));
+    assert!(!convert::photo_url_ok("https://lh3.googleusercontent.com/a b"));
+    assert!(matches!(contact_photo("https://evil.example/p.jpg"), Err(NetError::Invalid(_))), "nothing sent");
 }
 
 #[test]

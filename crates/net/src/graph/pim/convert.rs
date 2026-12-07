@@ -462,6 +462,7 @@ pub(super) fn contact_of(v: &Value) -> Option<Contact> {
         phones,
         organization: clean_line(s(v, "companyName"), 300),
         job_title: clean_line(s(v, "jobTitle"), 300),
+        photo_url: String::new(),
     };
     (!c.display().is_empty()).then_some(c)
 }

@@ -23,6 +23,8 @@ mod convert;
 mod people;
 mod tasks;
 
+pub use people::contact_photo;
+
 #[cfg(test)]
 mod tests;
 

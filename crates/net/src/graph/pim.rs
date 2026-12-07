@@ -30,6 +30,8 @@ const MAX_LISTS: usize = 500;
 const MAX_EVENTS: usize = 20_000;
 const MAX_TASKS: usize = 20_000;
 const MAX_CONTACTS: usize = 50_000;
+/// The largest contact photo taken.
+const MAX_CONTACT_PHOTO: usize = 4 << 20;
 /// The longest window of events asked for at once (Graph's `calendarView` takes about five
 /// years at most).
 const MAX_WINDOW: i64 = 5 * 365 * 86_400;
@@ -270,5 +272,20 @@ impl GraphClient {
         let url = format!("{}/me/contacts?$top=100&$select={CONTACT_FIELDS}", self.base);
         let items = self.all_with(&url, MAX_CONTACTS, PREFER_PIM)?;
         Ok(items.iter().filter_map(convert::contact_of).collect())
+    }
+
+    /// A contact's photo, as the account keeps it (`/me/contacts/{id}/photo/$value`), for the
+    /// sender pictures: its bytes (at most 4 MB; checked and decoded by the
+    /// caller), or `None` when the contact has none (404). Asked for one contact at a time, only
+    /// for a sender the message list shows.
+    pub fn contact_photo(&mut self, contact_id: &str) -> Result<Option<Vec<u8>>> {
+        let id = checked_id(contact_id, "a contact")?;
+        let url = format!("{}/me/contacts/{}/photo/$value", self.base, seg(id));
+        let resp = self.call(Request::get(&url, MAX_CONTACT_PHOTO), "image/jpeg,image/png,image/gif", PREFER_PIM)?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        check(&resp).map_err(|e| self.hide(e))?;
+        Ok((!resp.body.is_empty()).then_some(resp.body))
     }
 }

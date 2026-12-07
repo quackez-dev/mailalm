@@ -392,6 +392,32 @@ pub(super) fn contact_of(v: &Value) -> Option<Contact> {
         phones,
         organization: org.map(|o| clean_line(s(o, "name"), 300)).unwrap_or_default(),
         job_title: org.map(|o| clean_line(s(o, "title"), 300)).unwrap_or_default(),
+        photo_url: photo_of(v),
     };
     (!c.display().is_empty()).then_some(c)
+}
+
+/// The address of a contact's own photo: the primary one of its `photos` that isn't Google's
+/// generated picture (`default: true`, the letter on a colour), else the first such; only an
+/// `https://` address on Google's picture servers ([`photo_url_ok`]). Empty when there is none.
+fn photo_of(v: &Value) -> String {
+    let photos = v.get("photos").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let own: Vec<&Value> = photos.iter().take(MAX_CONTACT_ITEMS).filter(|p| !truth(p, "default")).filter(|p| photo_url_ok(s(p, "url"))).collect();
+    let primary = own.iter().find(|p| p.get("metadata").is_some_and(|m| truth(m, "primary")));
+    primary.or_else(|| own.first()).map(|p| s(p, "url").to_owned()).unwrap_or_default()
+}
+
+/// The longest photo address taken.
+const MAX_PHOTO_URL: usize = 2048;
+
+/// Whether `url` is the address of a photo on Google's picture servers: `https://`, a host
+/// that is `googleusercontent.com` or a name under it, no user, port, space or control, at most
+/// 2048 characters.
+pub(crate) fn photo_url_ok(url: &str) -> bool {
+    if url.len() > MAX_PHOTO_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = url.get(..8).filter(|p| p.eq_ignore_ascii_case("https://")).and_then(|_| url.get(8..)) else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
+    !host.contains(['@', ':']) && (host == "googleusercontent.com" || host.ends_with(".googleusercontent.com"))
 }

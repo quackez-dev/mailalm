@@ -58,6 +58,23 @@ pub struct Settings {
     /// hidden the next time MailALM opens.
     #[serde(default)]
     pub hidden_calendars: Vec<(AccountId, String)>,
+    /// The senders' pictures instead of their initials (Settings, Security).
+    #[serde(default)]
+    pub sender_pictures: SenderPictures,
+}
+
+/// The senders' pictures (`senders.rs`): their photos from the user's contacts, else the logo
+/// their domain publishes (BIMI). On by default.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SenderPictures {
+    pub on: bool,
+}
+
+impl Default for SenderPictures {
+    fn default() -> Self {
+        Self { on: true }
+    }
 }
 
 /// The new-mail popup, as eM Client's: on by default.

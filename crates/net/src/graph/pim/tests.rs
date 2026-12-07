@@ -425,3 +425,23 @@ fn events_keep_in_the_cache() {
     assert_eq!(serde_json::from_str::<Event>(&serde_json::to_string(&full).unwrap()).unwrap(), full);
     assert_eq!(format!("{:?}", GraphClient::with_base("http://127.0.0.1:1/v1.0", "tok")), "GraphClient(<redacted>)");
 }
+
+#[test]
+fn a_contact_photo_is_asked_by_id() {
+    let (base, seen) = serve_with_links(|_| {
+        vec![
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJPG!".to_vec(),
+            answer("404 Not Found", r#"{"error": {"code": "ErrorItemNotFound", "message": "The photo wasn't found."}}"#),
+            answer("403 Forbidden", r#"{"error": {"code": "ErrorAccessDenied", "message": "Access is denied."}}"#),
+        ]
+    });
+    let (_, mut c) = client(&base);
+    assert_eq!(c.contact_photo("AAMk=1/2").unwrap().as_deref(), Some(&b"JPG!"[..]));
+    assert_eq!(c.contact_photo("P2").unwrap(), None, "no photo");
+    assert!(matches!(c.contact_photo("P3"), Err(NetError::Server(_))));
+    assert!(matches!(c.contact_photo("a b"), Err(NetError::Invalid(_))), "not an id: nothing sent");
+    let seen = seen.join().unwrap();
+    assert!(seen[0].starts_with("GET /v1.0/me/contacts/AAMk%3D1%2F2/photo/$value "), "{}", seen[0]);
+    assert!(seen[0].contains("Authorization: Bearer tok-secret-xyz\r\n") && seen[0].contains("IdType=\"ImmutableId\""), "{}", seen[0]);
+    assert!(seen[1].starts_with("GET /v1.0/me/contacts/P2/photo/$value "), "{}", seen[1]);
+}

@@ -92,6 +92,12 @@ pub enum PimCommand {
     /// Decodes the calendar part (attachment `index`) of a message the reading pane shows: the
     /// answer is [`Event::Invitation`]. Only that part is decoded, and read as an invitation.
     Invitation { folder: String, uid: u32, index: usize },
+    /// Fetches the photo of the contact with this remote id, for the sender pictures (a sender
+    /// the message list shows is this contact): Outlook asks Graph with the account's token;
+    /// Gmail fetches the photo address the People API gave (read again from the cache, never
+    /// from the interface). The answer is [`Event::ContactPhoto`]; nothing else is told, even a
+    /// failure. Accounts without contacts answer `None`.
+    ContactPhoto { id: String },
 }
 
 /// What the interface asks of an account's worker.
@@ -279,6 +285,10 @@ pub enum Event {
     Tasks { account: AccountId, lists: Vec<TaskList>, tasks: Vec<Task> },
     /// The account's contacts, as the cache has them.
     Contacts { account: AccountId, contacts: Vec<Contact> },
+    /// A contact's photo ([`PimCommand::ContactPhoto`]): its bytes as the provider sent them
+    /// (unchecked: the interface decodes them with limits), `None` when it has none, or why it
+    /// could not be fetched.
+    ContactPhoto { account: AccountId, id: String, result: Result<Option<Vec<u8>>, String> },
     /// The calendar part of a message, read as an invitation ([`PimCommand::Invitation`]); or why
     /// it could not be read.
     Invitation { account: AccountId, folder: String, uid: u32, index: usize, result: Result<Box<Invitation>, String> },
@@ -364,6 +374,7 @@ impl Event {
             | Event::Calendars { account, .. }
             | Event::Tasks { account, .. }
             | Event::Contacts { account, .. }
+            | Event::ContactPhoto { account, .. }
             | Event::Invitation { account, .. }
             | Event::Notice { account, .. }
             | Event::Rules { account, .. }

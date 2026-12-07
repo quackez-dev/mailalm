@@ -22,6 +22,10 @@ block or allow a sender.
   searching. Sign-in tokens and passwords are kept in the Windows Credential Manager, never in MailALM's files.
 - **MailALM connects only to your account's provider**: Google for Gmail, Microsoft for Outlook.com, your mail
   provider's servers for IMAP. The full list of addresses is in `docs/domaines.md`.
+- **Sender pictures** (on by default, off in Settings, Security): MailALM shows your contacts' photos, fetched from
+  your own account, and else the logo a sender's domain publishes (BIMI). For a logo, it asks that domain's DNS
+  records and fetches the logo's address the domain publishes, only for a domain whose mail passed DMARC. That
+  domain's servers learn your computer's IP address and the time, never which message or recipient.
 - **Nothing is sent to the authors of MailALM or to anyone else.** There is no telemetry, no analytics, no
   advertising, no automatic update and no crash reporting.
 - Your data is not sold, shared, transferred to third parties, used for advertising, or used to train AI models.

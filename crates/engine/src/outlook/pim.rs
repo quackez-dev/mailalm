@@ -116,4 +116,8 @@ impl PimWorker for Outlook {
     fn contacts(&mut self) -> Result<Vec<Contact>, NetError> {
         self.call(|c| c.contacts())
     }
+
+    fn contact_photo(&mut self, id: &str) -> Result<Option<Vec<u8>>, NetError> {
+        self.call(|c| c.contact_photo(id))
+    }
 }

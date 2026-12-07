@@ -1,0 +1,323 @@
+use std::collections::HashMap;
+
+use super::bimi::{self, Bimi, Dmarc as Policy};
+use super::cache::{self, Entry, Kind, Passes};
+use super::*;
+
+// ---- BIMI and DMARC records ----
+
+#[test]
+fn a_bimi_record_gives_its_logo_address() {
+    let logo = |u: &str| Some(Bimi::Logo(u.to_owned()));
+    assert_eq!(bimi::parse_bimi("v=BIMI1; l=https://example.com/logo.svg; a=https://example.com/vmc.pem"), logo("https://example.com/logo.svg"));
+    // Spaces and case.
+    assert_eq!(bimi::parse_bimi("  V = bimi1 ;L= https://example.com/a.svg ;"), logo("https://example.com/a.svg"));
+    assert_eq!(bimi::parse_bimi("v=BIMI1;l=HTTPS://Example.com/a.svg"), logo("HTTPS://Example.com/a.svg"));
+    // Several addresses (older drafts): the first.
+    assert_eq!(bimi::parse_bimi("v=BIMI1; l=https://a.example/1.svg,https://b.example/2.svg"), logo("https://a.example/1.svg"));
+    // `l=` empty: the domain declines.
+    assert_eq!(bimi::parse_bimi("v=BIMI1; l=; a=;"), Some(Bimi::Declined));
+}
+
+#[test]
+fn a_bimi_record_without_an_https_logo_gives_none() {
+    assert_eq!(bimi::parse_bimi("v=BIMI1; a=https://example.com/vmc.pem"), None, "no l=");
+    assert_eq!(bimi::parse_bimi("v=BIMI1; l=http://example.com/logo.svg"), None, "plain http");
+    assert_eq!(bimi::parse_bimi("v=BIMI1; l=https://"), None, "no host");
+    assert_eq!(bimi::parse_bimi("v=BIMI1; l=https://example.com/a b.svg"), None, "a space");
+    assert_eq!(bimi::parse_bimi("v=BIMI1; l=file:///c:/logo.svg"), None);
+    assert_eq!(bimi::parse_bimi(&format!("v=BIMI1; l=https://example.com/{}", "a".repeat(2100))), None, "too long");
+    assert_eq!(bimi::parse_bimi("l=https://example.com/logo.svg; v=BIMI1"), None, "v= not first");
+    assert_eq!(bimi::parse_bimi("v=BIMI2; l=https://example.com/logo.svg"), None);
+    assert_eq!(bimi::parse_bimi("v=spf1 include:example.com -all"), None);
+}
+
+#[test]
+fn a_dmarc_policy_is_enforced_only_at_quarantine_or_reject_for_all_mail() {
+    let d = bimi::parse_dmarc("v=DMARC1; p=reject; rua=mailto:d@example.com").expect("a record");
+    assert_eq!(d, Policy { p: "reject".to_owned(), sp: None, pct: 100 });
+    assert!(bimi::enforced(&d, false) && bimi::enforced(&d, true));
+    let q = bimi::parse_dmarc("v=DMARC1; p=Quarantine; sp=none").expect("a record");
+    assert!(bimi::enforced(&q, false));
+    assert!(!bimi::enforced(&q, true), "sp=none for subdomains");
+    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=none").expect("a record"), false));
+    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=reject; pct=50").expect("a record"), false));
+    assert_eq!(bimi::parse_dmarc("v=DMARC1; rua=mailto:d@example.com"), None, "no p=");
+    assert_eq!(bimi::parse_dmarc("v=DMARC1; p=reject; pct=lots"), None);
+}
+
+#[test]
+fn the_organizational_domain_is_its_last_labels() {
+    assert_eq!(bimi::org_domain("example.com"), "example.com");
+    assert_eq!(bimi::org_domain("mail.example.com"), "example.com");
+    assert_eq!(bimi::org_domain("a.b.c.example.com"), "example.com");
+    assert_eq!(bimi::org_domain("news.bbc.co.uk"), "bbc.co.uk");
+    assert_eq!(bimi::org_domain("bbc.co.uk"), "bbc.co.uk");
+    assert_eq!(bimi::org_domain("courriel.desjardins.qc.ca"), "desjardins.qc.ca");
+    assert_eq!(bimi::org_domain("x.videotron.ca"), "videotron.ca");
+}
+
+#[test]
+fn only_a_real_domain_is_taken_from_an_address() {
+    assert_eq!(bimi::domain_of("Zoe@Mail.Example.COM"), Some("mail.example.com".to_owned()));
+    assert_eq!(bimi::domain_of(" <zoe@example.com.> "), Some("example.com".to_owned()));
+    assert_eq!(bimi::domain_of("zoe@localhost"), None, "one label");
+    assert_eq!(bimi::domain_of("zoe@[10.0.0.1]"), None);
+    assert_eq!(bimi::domain_of("zoe@exa mple.com"), None);
+    assert_eq!(bimi::domain_of("no address"), None);
+    assert_eq!(bimi::domain_of("zoe@192.168.0.1"), None, "an address, not a name");
+}
+
+/// A resolver answering from a table, and the names it was asked.
+fn resolver(table: &[(&str, &[&str])]) -> (HashMap<String, Vec<String>>, Vec<String>) {
+    (table.iter().map(|(n, r)| ((*n).to_owned(), r.iter().map(|s| (*s).to_owned()).collect())).collect(), Vec::new())
+}
+
+fn look(domain: &str, table: &[(&str, &[&str])]) -> (Result<Option<String>, String>, Vec<String>) {
+    let (records, mut asked) = resolver(table);
+    let mut txt = |name: &str| {
+        asked.push(name.to_owned());
+        if name.contains("broken") {
+            return Err("network: timed out".to_owned());
+        }
+        Ok(records.get(name).cloned().unwrap_or_default())
+    };
+    let found = bimi::find_logo(domain, &mut txt);
+    (found, asked)
+}
+
+#[test]
+fn a_logo_is_found_only_under_an_enforced_dmarc_policy() {
+    let (found, asked) = look(
+        "example.com",
+        &[("_dmarc.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])],
+    );
+    assert_eq!(found, Ok(Some("https://example.com/l.svg".to_owned())));
+    assert_eq!(asked, ["_dmarc.example.com", "default._bimi.example.com"]);
+    // p=none: BIMI is never asked.
+    let (found, asked) = look("example.com", &[("_dmarc.example.com", &["v=DMARC1; p=none"]), ("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])]);
+    assert_eq!(found, Ok(None));
+    assert_eq!(asked, ["_dmarc.example.com"]);
+    // No DMARC record at all.
+    assert_eq!(look("example.com", &[("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])]).0, Ok(None));
+    // Two BIMI records: none.
+    let two: &[&str] = &["v=BIMI1; l=https://example.com/1.svg", "v=BIMI1; l=https://example.com/2.svg"];
+    assert_eq!(look("example.com", &[("_dmarc.example.com", &["v=DMARC1; p=quarantine"]), ("default._bimi.example.com", two)]).0, Ok(None));
+}
+
+#[test]
+fn a_subdomain_falls_back_on_its_organizational_domain() {
+    let (found, asked) = look(
+        "news.example.com",
+        &[("_dmarc.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.example.com", &["v=spf1 -all", "v=BIMI1; l=https://example.com/l.svg"])],
+    );
+    assert_eq!(found, Ok(Some("https://example.com/l.svg".to_owned())));
+    assert_eq!(asked, ["_dmarc.news.example.com", "_dmarc.example.com", "default._bimi.news.example.com", "default._bimi.example.com"]);
+    // The organizational domain's sp=none leaves its subdomains without a logo.
+    let (found, _) = look(
+        "news.example.com",
+        &[("_dmarc.example.com", &["v=DMARC1; p=reject; sp=none"]), ("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])],
+    );
+    assert_eq!(found, Ok(None));
+    // The subdomain's own BIMI record wins, even declining.
+    let (found, _) = look(
+        "news.example.com",
+        &[("_dmarc.news.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.news.example.com", &["v=BIMI1; l="]), ("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])],
+    );
+    assert_eq!(found, Ok(None));
+}
+
+#[test]
+fn a_dns_failure_is_an_error_not_a_none() {
+    assert!(look("broken.example", &[]).0.is_err());
+}
+
+// ---- the cache ----
+
+#[test]
+fn what_is_found_is_kept_a_week_a_failure_a_day() {
+    let now = 1_800_000_000;
+    let day = 86_400;
+    assert!(cache::fresh(Kind::Picture, now - 6 * day, now));
+    assert!(!cache::fresh(Kind::Picture, now - 7 * day, now));
+    assert!(cache::fresh(Kind::None, now - 6 * day, now));
+    assert!(!cache::fresh(Kind::None, now - 8 * day, now));
+    assert!(cache::fresh(Kind::Failed, now - 23 * 3_600, now));
+    assert!(!cache::fresh(Kind::Failed, now - 25 * 3_600, now));
+    assert!(!cache::fresh(Kind::Picture, now + 2 * day, now), "a date ahead: the clock was changed");
+    assert!(cache::fresh(Kind::Picture, now + 60, now));
+}
+
+#[test]
+fn an_entry_is_read_back_as_written() {
+    let picture = Entry { kind: Kind::Picture, at: 1_800_000_000, tag: "ck-42".to_owned(), pixels: vec![7; (SIDE * SIDE * 4) as usize] };
+    assert_eq!(cache::decode(&cache::encode(&picture)), Some(picture.clone()));
+    let none = Entry { kind: Kind::None, at: 5, tag: String::new(), pixels: Vec::new() };
+    assert_eq!(cache::decode(&cache::encode(&none)), Some(none));
+    let bytes = cache::encode(&picture);
+    assert_eq!(cache::decode(&bytes[..bytes.len() - 1]), None, "cut short");
+    assert_eq!(cache::decode(b"MALMPIC1"), None);
+    assert_eq!(cache::decode(b"something else entirely"), None);
+    let mut other = bytes.clone();
+    other[16] = 9;
+    assert_eq!(cache::decode(&other), None, "an unknown kind");
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_picture_found_before_a_day_more() {
+    let now = 1_800_000_000;
+    let old = Entry { kind: Kind::Picture, at: now - 8 * 86_400, tag: "t".to_owned(), pixels: vec![1; (SIDE * SIDE * 4) as usize] };
+    let failed = Entry { kind: Kind::Failed, at: now, tag: "t".to_owned(), pixels: Vec::new() };
+    let kept = settled(Some(old.clone()), failed.clone(), now);
+    assert_eq!((kept.kind, &kept.pixels), (Kind::Picture, &old.pixels));
+    assert!(cache::fresh(kept.kind, kept.at, now));
+    assert!(!cache::fresh(kept.kind, kept.at, now + cache::RETRY));
+    // Another tag (the contact changed), or a real none: what the lookup found.
+    assert_eq!(settled(Some(Entry { tag: "u".to_owned(), ..old.clone() }), failed.clone(), now), failed);
+    let none = Entry { kind: Kind::None, ..failed };
+    assert_eq!(settled(Some(old), none.clone(), now), none);
+}
+
+#[test]
+fn cache_files_are_named_safely() {
+    let dir = std::path::Path::new("cache");
+    assert_eq!(cache::logo_path(dir, "con.com"), dir.join("senders").join("logos").join("d-con.com.pic"));
+    let a = cache::photo_path(dir, 3, "AAMk..\\../x");
+    assert_eq!(a.parent(), Some(dir.join("3").join("photos").as_path()));
+    assert_ne!(a, cache::photo_path(dir, 3, "AAMk..\\../y"));
+}
+
+#[test]
+fn passed_domains_are_remembered_and_forgotten() {
+    let now = 1_800_000_000;
+    let mut p = Passes::default();
+    assert!(!p.passed("example.com", now));
+    assert!(p.record("example.com", now));
+    assert!(p.passed("example.com", now));
+    assert!(!p.record("example.com", now + 60), "seen today: nothing to save");
+    assert!(p.record("example.com", now + 2 * 86_400));
+    assert!(!p.passed("example.com", now + 2 * 86_400 + cache::KEEP_PASS));
+    let dir = scratch("passes");
+    let path = dir.join("dmarc.json");
+    p.save(&path).expect("saved");
+    assert!(Passes::load(&path, now + 3 * 86_400).passed("example.com", now + 3 * 86_400));
+    assert!(!Passes::load(&path, now + 400 * 86_400).passed("example.com", now + 3 * 86_400), "too old when read");
+    std::fs::write(&path, br#"{"not a domain!":1800000000,"x.example":1800000000}"#).expect("written");
+    let read = Passes::load(&path, now);
+    assert!(read.passed("x.example", now) && !read.passed("not a domain!", now));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- the DMARC gate ----
+
+fn auth(header: &str) -> Authentication {
+    mailalm_safety::authentication(Some(header))
+}
+
+#[test]
+fn only_a_dmarc_pass_for_the_from_domain_counts() {
+    let pass = auth("mx.google.com; dkim=pass header.i=@example.com; spf=pass smtp.mailfrom=example.com; dmarc=pass (p=REJECT) header.from=example.com");
+    assert_eq!(dmarc_of(&pass, "Zoe <zoe@example.com>"), (Some("example.com".to_owned()), Dmarc::Passed));
+    assert_eq!(dmarc_of(&pass, "zoe@other.example").1, Dmarc::Unknown, "a pass for another domain");
+    let fail = auth("mx.google.com; dmarc=fail (p=REJECT) header.from=example.com");
+    assert_eq!(dmarc_of(&fail, "zoe@example.com").1, Dmarc::Failed);
+    assert_eq!(dmarc_of(&auth("mx; dmarc=none header.from=example.com"), "zoe@example.com").1, Dmarc::Unknown);
+    assert_eq!(dmarc_of(&mailalm_safety::authentication(None), "zoe@example.com").1, Dmarc::Unknown);
+    assert_eq!(dmarc_of(&auth("mx; dmarc=pass"), "zoe@example.com").1, Dmarc::Passed, "no domain said: the From's");
+}
+
+#[test]
+fn a_failed_message_shows_nothing_an_unverified_one_no_logo() {
+    assert_eq!(allowed(Some(Dmarc::Failed), false), (false, false));
+    assert_eq!(allowed(Some(Dmarc::Unknown), false), (true, false));
+    assert_eq!(allowed(Some(Dmarc::Passed), false), (true, true));
+    assert_eq!(allowed(None, false), (true, true), "not read yet: the domain's record decides");
+    assert_eq!(allowed(None, true), (true, false), "never a logo in Junk");
+    assert_eq!(allowed(Some(Dmarc::Passed), true), (true, false));
+}
+
+/// An empty folder of its own for a test.
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("mailalm-senders-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a scratch folder");
+    dir
+}
+
+fn key(uid: u32) -> MessageKey {
+    MessageKey { account: AccountId(1), folder: "INBOX".to_owned(), uid }
+}
+
+#[test]
+fn a_logo_is_looked_up_only_for_a_domain_that_passed() {
+    let dir = scratch("gate");
+    let mut s = Senders::new(dir.clone(), true);
+    // Never passed: nothing is asked.
+    s.want("zoe@example.com", None, false);
+    assert!(s.jobs.is_empty());
+    // A message from it fails: still nothing, and that message shows nothing.
+    s.message_read(&key(1), Some("mx; dmarc=fail header.from=example.com"), "zoe@example.com");
+    s.want("zoe@example.com", Some(&key(1)), false);
+    assert!(s.jobs.is_empty());
+    // Another passes: the domain is remembered (on disk too), its logo looked up once.
+    s.message_read(&key(2), Some("mx; dmarc=pass header.from=example.com"), "zoe@example.com");
+    assert!(dir.join("senders").join("dmarc.json").is_file());
+    s.want("zoe@example.com", Some(&key(1)), false);
+    assert!(s.jobs.is_empty(), "the failed message still shows nothing");
+    s.want("zoe@example.com", None, true);
+    assert!(s.jobs.is_empty(), "nothing in Junk");
+    s.want("zoe@example.com", Some(&key(2)), false);
+    s.want("bob@example.com", None, false);
+    assert_eq!(s.jobs.len(), 1);
+    assert!(matches!(&s.jobs[0], Job::Logo { domain, .. } if domain == "example.com"));
+    assert_eq!(s.picture("zoe@example.com", Some(&key(2)), false), None, "not found yet");
+    // Off: nothing more is recorded or asked.
+    s.set_on(false);
+    assert!(s.jobs.is_empty());
+    s.message_read(&key(3), Some("mx; dmarc=pass header.from=other.example"), "a@other.example");
+    s.want("a@other.example", None, false);
+    assert!(s.jobs.is_empty() && !s.seen.contains_key(&key(3)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- the pictures ----
+
+#[test]
+fn a_picture_is_cut_to_a_disc() {
+    let px = disc(vec![255; (SIDE * SIDE * 4) as usize]);
+    let alpha = |x: u32, y: u32| px[((y * SIDE + x) * 4 + 3) as usize];
+    assert_eq!(alpha(0, 0), 0);
+    assert_eq!(alpha(SIDE - 1, SIDE - 1), 0);
+    assert_eq!(alpha(SIDE / 2, SIDE / 2), 255);
+    assert_eq!(alpha(SIDE / 2, 1), 255, "the top of the disc");
+}
+
+#[test]
+fn a_logo_is_drawn_over_white_in_its_disc() {
+    let px = logo_pixels(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="0" y="0" width="10" height="5" fill="#ff0000"/></svg>"##).expect("a logo");
+    let at = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * SIDE + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    assert_eq!(at(SIDE / 2, SIDE / 4), [255, 0, 0, 255]);
+    assert_eq!(at(SIDE / 2, SIDE * 3 / 4), [255, 255, 255, 255], "white where it draws nothing");
+    assert_eq!(at(0, 0)[3], 0);
+    assert!(logo_pixels(b"<html></html>").is_none());
+}
+
+#[test]
+fn a_contact_photo_is_a_checked_picture_squared() {
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(40, 20, image::Rgba([0, 0, 255, 255])))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("a PNG");
+    let px = photo_pixels(&png).expect("a photo");
+    assert_eq!(px.len(), (SIDE * SIDE * 4) as usize);
+    let centre = (((SIDE / 2) * SIDE + SIDE / 2) * 4) as usize;
+    assert_eq!(&px[centre..centre + 4], &[0, 0, 255, 255]);
+    assert!(photo_pixels(b"not a picture").is_none());
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::new(4, 4)).write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp).expect("a BMP");
+    assert!(photo_pixels(&bmp).is_none(), "PNG, JPEG or GIF only");
+    assert!(photo_pixels(&vec![0; MAX_PHOTO_BYTES + 1]).is_none());
+}

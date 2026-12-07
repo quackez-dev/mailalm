@@ -3,13 +3,13 @@
 //! its text (`crate::reading`); leaving its mailing list after a confirmation that says exactly
 //! what happens (S4).
 
-use egui::{Align, Align2, Button, Color32, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Align, Button, Color32, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use mailalm_engine::{Command, UnsubscribeHow};
 use mailalm_mime::{AttachmentInfo, Outgoing, Unsubscribe};
-use mailalm_model::Person;
+use mailalm_model::{FolderRole, Person};
 use mailalm_safety::{Authentication, Verdict};
 
-use super::{MailApp, MenuPlace, avatar_color, initials, menu_item, menu_of, pane_button, people, size_text};
+use super::{MailApp, MenuPlace, avatar_color, menu_item, menu_of, pane_button, paint_avatar, people, size_text};
 use crate::agenda::Ctx;
 use crate::attachments::{self, Review};
 use crate::fonts;
@@ -144,6 +144,17 @@ impl MailApp {
             self.boxes.account(r.key.account).and_then(|a| a.follow_ups.iter().find(|f| f.mark.is(s))).map(|f| (f.by, f.fired))
         });
         let can_snooze = self.reading.as_ref().is_some_and(|r| r.key.account != LOCAL);
+        // The sender's picture (`senders.rs`): by this message's own DMARC result; never a
+        // domain's logo in a Junk folder.
+        let picture = self.reading.as_ref().and_then(|r| {
+            let address = r.parsed.as_ref()?.from.address.clone();
+            let junk = self.boxes.account(r.key.account).and_then(|st| st.folder(&r.key.folder)).is_some_and(|f| f.role == FolderRole::Junk);
+            Some((address, r.key.clone(), junk))
+        });
+        if let Some((address, key, junk)) = &picture {
+            self.senders.want(address, Some(key), *junk);
+        }
+        let picture = picture.and_then(|(address, key, junk)| self.senders.picture(&address, Some(&key), junk));
         let mut snooze_until: Option<i64> = None;
         egui::CentralPanel::default().frame(Frame::new().fill(t::panel())).show(ui, |ui| {
             let Some(r) = &self.reading else {
@@ -205,8 +216,7 @@ impl MailApp {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         let from = parsed.from.display().to_owned();
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 20.0, avatar_color(&parsed.from.address));
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, initials(&from), fonts::semibold(14.0), Color32::WHITE);
+                        paint_avatar(ui.painter(), r.center(), 20.0, picture, avatar_color(&parsed.from.address), &from, fonts::semibold(14.0));
                         let date = time::long(parsed.date.or(summary.as_ref().map(|s| s.date)).unwrap_or(0));
                         let date_width = ui.painter().layout_no_wrap(date.clone(), fonts::regular(12.0), t::muted()).size().x;
                         let middle = (ui.available_width() - date_width - 12.0).max(120.0);
