@@ -57,6 +57,10 @@ pub struct AttachmentInfo {
     pub declared_type: String,
     /// The decoded size in bytes.
     pub size: usize,
+    /// A picture the message's HTML shows itself (`<img src="cid:…">`, among the pictures
+    /// [`related_images`] gives): the reading pane leaves it out of the list of attachments, as
+    /// it is in the text, unless the user asks to see them all.
+    pub inline: bool,
 }
 
 /// A message read for the reading pane.
@@ -145,8 +149,14 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
     }
     p.text = clean_text(&p.text);
 
+    // The pictures the HTML shows: named by its `cid:` addresses, and among those the reading
+    // pane is given (`related_images`).
+    let named = html_text(&m).map(|html| cids_named(&html)).unwrap_or_default();
+    let shown: Vec<String> = shown_picture_ids(&m).into_iter().filter(|id| named.contains(id)).collect();
     for (n, part) in m.attachments().enumerate() {
-        p.attachments.push(attachment_info(n, &part));
+        let mut info = attachment_info(n, &part);
+        info.inline = picture_id(&part).is_some_and(|(id, _)| shown.contains(&id));
+        p.attachments.push(info);
     }
     Some(p)
 }
@@ -163,7 +173,7 @@ fn attachment_info(n: usize, part: &MessagePart<'_>) -> AttachmentInfo {
         .unwrap_or_else(|| "application/octet-stream".to_owned())
         .to_ascii_lowercase();
     let name = part.attachment_name().map(clean_file_name).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("attachment-{}", n + 1));
-    AttachmentInfo { name, declared_type: clean_line(&declared_type), size: part.decoded_len() }
+    AttachmentInfo { name, declared_type: clean_line(&declared_type), size: part.decoded_len(), inline: false }
 }
 
 /// Decodes attachment `index` (in the order [`parse`] lists them) of a whole message: only when
@@ -212,7 +222,8 @@ pub fn summary_from_header(uid: u32, header: &[u8], flags: Flags, size: u32, int
 /// has attachments.
 pub fn complete_summary(s: &mut Summary, parsed: &Parsed) {
     s.preview = preview(&parsed.text);
-    s.has_attachments = !parsed.attachments.is_empty();
+    // The pictures the text shows are not attachments to the user (as in Outlook or eM Client).
+    s.has_attachments = parsed.attachments.iter().any(|a| !a.inline);
     // Graph's listings don't give them: the whole message does.
     if s.in_reply_to.is_empty() {
         s.in_reply_to = parsed.in_reply_to.clone();
@@ -356,6 +367,11 @@ fn html_to_text(html: &str) -> String {
 /// the editor to quote it: at most [`MAX_HTML`], cut on a character boundary.
 pub fn html_body(raw: &[u8]) -> Option<String> {
     let m = MessageParser::default().parse(raw)?;
+    html_text(&m)
+}
+
+/// The HTML of a parsed message, cut at [`MAX_HTML`]; `None` when it has none.
+fn html_text(m: &Message<'_>) -> Option<String> {
     let part = m.html_body().next()?;
     if !matches!(part.kind(), PartKind::Html) {
         return None;
@@ -366,6 +382,54 @@ pub fn html_body(raw: &[u8]) -> Option<String> {
         end -= 1;
     }
     html.get(..end).map(str::to_owned)
+}
+
+/// The most `cid:` addresses read from one HTML text.
+const MAX_CIDS_NAMED: usize = 256;
+
+/// The content ids an HTML text names with `cid:` addresses (an `<img src>` or any other), as the
+/// reading pane looks them up: what follows `cid:` up to a quote, a space or `<>()`, then
+/// percent-decoded (RFC 2392). At most [`MAX_CIDS_NAMED`].
+fn cids_named(html: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() && out.len() < MAX_CIDS_NAMED {
+        if !bytes[i..i + 4].eq_ignore_ascii_case(b"cid:") {
+            i += 1;
+            continue;
+        }
+        let start = i + 4;
+        let end = bytes[start..].iter().position(|&b| matches!(b, b'"' | b'\'' | b'<' | b'>' | b'(' | b')') || b.is_ascii_whitespace()).map_or(bytes.len(), |n| start + n);
+        // `start` and `end` are next to ASCII bytes: both are character boundaries.
+        if let Some(id) = html.get(start..end).map(percent_decode).filter(|id| !id.is_empty())
+            && !out.contains(&id)
+        {
+            out.push(id);
+        }
+        i = end.max(start);
+    }
+    out
+}
+
+/// `%XX` sequences decoded; anything else kept as it is.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| char::from(c).to_digit(16);
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The most pictures [`related_images`] gives.
@@ -383,14 +447,43 @@ pub fn related_images(raw: &[u8]) -> Vec<InlineImage> {
         if out.len() >= MAX_RELATED {
             break;
         }
-        let Some(content_id) = part.content_id().map(|c| c.trim().trim_start_matches('<').trim_end_matches('>').to_owned()) else { continue };
-        let content_type = part.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("")).to_ascii_lowercase()).unwrap_or_default();
-        if !content_type.starts_with("image/") || part.decoded_len() > MAX_RELATED_SIZE || out.iter().any(|i| i.content_id == content_id) {
+        let Some((content_id, content_type)) = picture_id(&part) else { continue };
+        if out.iter().any(|i| i.content_id == content_id) {
             continue;
         }
         let image = InlineImage { content_id, content_type, bytes: part.decoded().into_owned() };
-        if image.is_valid() && image.bytes.len() <= MAX_RELATED_SIZE {
+        if image.bytes.len() <= MAX_RELATED_SIZE {
             out.push(image);
+        }
+    }
+    out
+}
+
+/// The content id and type of a part [`related_images`] may give: a picture with a valid
+/// content id and type, of at most [`MAX_RELATED_SIZE`]. Nothing is decoded.
+fn picture_id(part: &MessagePart<'_>) -> Option<(String, String)> {
+    let content_id = part.content_id().map(|c| c.trim().trim_start_matches('<').trim_end_matches('>').to_owned())?;
+    let content_type = part.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("")).to_ascii_lowercase()).unwrap_or_default();
+    if !content_type.starts_with("image/") || part.decoded_len() > MAX_RELATED_SIZE {
+        return None;
+    }
+    // The check looks at the id and the type only: no content is needed for it.
+    let probe = InlineImage { content_id, content_type, bytes: Vec::new() };
+    probe.is_valid().then_some((probe.content_id, probe.content_type))
+}
+
+/// The content ids of the pictures [`related_images`] gives, in its order and with its limits,
+/// without decoding them.
+fn shown_picture_ids(m: &Message<'_>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in m.html_body().chain(m.attachments()) {
+        if out.len() >= MAX_RELATED {
+            break;
+        }
+        if let Some((id, _)) = picture_id(&part)
+            && !out.contains(&id)
+        {
+            out.push(id);
         }
     }
     out

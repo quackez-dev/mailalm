@@ -431,3 +431,69 @@ fn a_draft_needs_no_recipient() {
     out.to = vec![Person { name: String::new(), address: "not an address".into() }];
     assert!(build_draft(&out).is_err(), "addresses are still checked");
 }
+
+/// A message whose HTML shows one picture by `cid:` (percent-encoded), with a second picture it
+/// does not name and a PDF.
+const RELATED: &str = "From: zoe@studio.example\r\n\
+To: alex@example.com\r\n\
+Subject: Logo\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"MM\"\r\n\
+\r\n\
+--MM\r\n\
+Content-Type: multipart/related; boundary=\"RR\"\r\n\
+\r\n\
+--RR\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<html><body><p>Hi</p><img src=\"CID:logo%40studio\" alt=\"\"></body></html>\r\n\
+--RR\r\n\
+Content-Type: image/png; name=\"logo.png\"\r\n\
+Content-ID: <logo@studio>\r\n\
+Content-Disposition: inline; filename=\"logo.png\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+iVBORw0KGgo=\r\n\
+--RR\r\n\
+Content-Type: image/png; name=\"spare.png\"\r\n\
+Content-ID: <spare@studio>\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+iVBORw0KGgo=\r\n\
+--RR--\r\n\
+--MM\r\n\
+Content-Type: application/pdf; name=\"plan.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"plan.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+JVBERi0xLjQK\r\n\
+--MM--\r\n";
+
+#[test]
+fn a_picture_the_html_shows_is_marked_inline() {
+    let p = parse(RELATED.as_bytes()).expect("parses");
+    let marks: Vec<(&str, bool)> = p.attachments.iter().map(|a| (a.name.as_str(), a.inline)).collect();
+    assert!(marks.contains(&("logo.png", true)), "{marks:?}");
+    assert!(marks.contains(&("spare.png", false)), "a picture the HTML does not name stays listed: {marks:?}");
+    assert!(marks.contains(&("plan.pdf", false)), "{marks:?}");
+    // The indexes stay those of every attachment: the one hidden still counts.
+    let logo = p.attachments.iter().position(|a| a.name == "logo.png").expect("logo");
+    assert_eq!(attachment(RELATED.as_bytes(), logo).expect("decoded").info.name, "logo.png");
+
+    let mut s = Summary::default();
+    complete_summary(&mut s, &p);
+    assert!(s.has_attachments, "the PDF is an attachment");
+    let mut only_inline = p.clone();
+    only_inline.attachments.retain(|a| a.inline);
+    complete_summary(&mut s, &only_inline);
+    assert!(!s.has_attachments, "a picture of the text alone is not an attachment");
+}
+
+#[test]
+fn cid_addresses_are_read_from_the_html() {
+    let html = "<img src='cid:a@b'><img SRC=\"Cid:x%2Ey\"> url(cid:bg) <a href=\"cid:\">x</a> cid:a@b";
+    assert_eq!(cids_named(html), vec!["a@b".to_owned(), "x.y".to_owned(), "bg".to_owned()]);
+    assert!(cids_named("no pictures").is_empty());
+    assert_eq!(percent_decode("100%"), "100%", "a lone % stays");
+    assert_eq!(percent_decode("%C3%A9t%C3%A9"), "été");
+}
