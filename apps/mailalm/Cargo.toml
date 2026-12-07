@@ -7,8 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+# The workspace's lints, but `unsafe_code` denied rather than forbidden: dragging attachments to
+# Explorer (src/drag.rs) allows it in its one Windows module; nothing else in this crate may.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
 
 [dependencies]
 mailalm-model = { workspace = true }
@@ -42,6 +49,20 @@ log = { workspace = true }
 image = { workspace = true }
 hayro = { workspace = true }
 rfd = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# Dragging attachments to Explorer (src/drag.rs): the shell's data object and drag loop. The
+# windows-sys already in our lock (eframe, egui-winit, mailalm-net), with the parts it needs.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 # Icon, VERSIONINFO and manifest in mailalm.exe (build.rs, Windows only). It runs the Windows SDK's

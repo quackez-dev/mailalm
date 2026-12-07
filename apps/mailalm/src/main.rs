@@ -20,6 +20,7 @@ mod autocomplete;
 mod calendar;
 mod compose;
 mod contacts;
+mod drag;
 mod event_window;
 mod fonts;
 mod i18n;

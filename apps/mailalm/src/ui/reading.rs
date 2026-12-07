@@ -3,13 +3,14 @@
 //! its text (`crate::reading`); leaving its mailing list after a confirmation that says exactly
 //! what happens (S4).
 
-use egui::{Align, Button, Color32, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use egui::{Align, Color32, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, vec2};
 use mailalm_engine::{Command, UnsubscribeHow};
 use mailalm_mime::{AttachmentInfo, Outgoing, Unsubscribe};
 use mailalm_model::{FolderRole, Person};
 use mailalm_safety::{Authentication, Verdict};
 
-use super::{MailApp, MenuPlace, avatar_color, menu_item, menu_of, pane_button, paint_avatar, people, size_text};
+use super::strip::{self, StripAction};
+use super::{MailApp, MenuPlace, avatar_color, menu_item, menu_of, pane_button, paint_avatar, people};
 use crate::agenda::Ctx;
 use crate::attachments::{self, Review};
 use crate::fonts;
@@ -66,42 +67,6 @@ fn full_width_line(ui: &mut Ui) {
     ui.painter().rect_filled(line, 0.0, t::line());
 }
 
-/// An attachment's card: its kind's icon with the lock (or the check once reviewed), its name,
-/// its size and declared type, and Review…. True when Review… was clicked.
-fn attachment_card(ui: &mut Ui, a: &AttachmentInfo, reviewed: bool) -> bool {
-    let mut review = false;
-    Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-        ui.set_min_width(250.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let (tile, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(tile, 6.0, t::raised());
-            let kind = if a.declared_type.to_ascii_lowercase().starts_with("image/") { Icon::Image } else { Icon::File };
-            icons::paint_with(p, Rect::from_center_size(tile.center(), Vec2::splat(18.0)), kind, t::muted(), 1.8);
-            // The lock (or the check) in a small round badge on the tile's corner.
-            let corner = pos2(tile.right() + 4.0 - 8.0, tile.bottom() + 4.0 - 8.0);
-            let (fill, ink) = if reviewed { (t::ok_bg(), t::ok()) } else { (t::warn_bg(), attachments::lock_color(false)) };
-            p.circle_filled(corner, 8.0, fill);
-            icons::paint_with(p, Rect::from_center_size(corner, Vec2::splat(10.0)), if reviewed { Icon::Check } else { Icon::Lock }, ink, 2.6);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(&a.name).font(fonts::semibold(13.0)));
-                ui.label(RichText::new(trf!("{size} · {kind} (declared)", size = size_text(a.size), kind = a.declared_type)).size(12.0).color(t::faint()));
-            });
-            ui.spacing_mut().button_padding = vec2(10.0, 5.0);
-            let button = Button::new(RichText::new(tr("Review…")).font(fonts::semibold(12.0)).color(t::accent_text()))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, t::accent()))
-                .corner_radius(6);
-            if ui.add(button).on_hover_text(tr("Check what this file really is, then preview, save or open it")).clicked() {
-                review = true;
-            }
-        });
-    });
-    review
-}
-
 impl MailApp {
     /// The view of the message being read, made when it has arrived.
     fn refresh_view(&mut self, ctx: &egui::Context) {
@@ -124,8 +89,16 @@ impl MailApp {
     pub(super) fn reading_pane(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.refresh_view(&ctx);
+        // The strips of the messages no longer open are forgotten (the main window's pane runs
+        // with the windows' messages known).
+        if !self.in_window {
+            let open: Vec<MessageKey> = self.reading.iter().map(|r| r.key.clone()).chain(self.windows.iter().map(|w| w.key().clone())).collect();
+            self.strips.retain(|k, _| open.contains(k));
+        }
         // Review… clicked: which attachment, from whom, and the message's sender checks.
         let mut review_request: Option<(usize, AttachmentInfo, Person, Authentication)> = None;
+        // What else the attachment strip asked.
+        let mut strip_request: Option<StripAction> = None;
         let mut action: Option<Action> = None;
         let mut view_action: Option<ViewAction> = None;
         // The agenda draws a message's invitation, and the view the text; they are taken out
@@ -229,15 +202,15 @@ impl MailApp {
                                     ui.label(RichText::new(format!("<{}>", parsed.from.address)).color(t::muted()));
                                 }
                             });
-                            let mut recipients: Vec<String> = Vec::new();
-                            if !parsed.to.is_empty() {
-                                recipients.push(trf!("To: {people}", people = people(&parsed.to)));
-                            }
-                            if !parsed.cc.is_empty() {
-                                recipients.push(trf!("Cc: {people}", people = people(&parsed.cc)));
-                            }
-                            if !recipients.is_empty() {
-                                ui.add(egui::Label::new(RichText::new(recipients.join(" · ")).size(12.0).color(t::muted())).wrap());
+                            // "to Alex Morin and copy to Sam Okafor", as eM Client says it.
+                            let recipients = match (parsed.to.is_empty(), parsed.cc.is_empty()) {
+                                (false, true) => Some(trf!("to {people}", people = people(&parsed.to))),
+                                (false, false) => Some(trf!("to {people} and copy to {copy}", people = people(&parsed.to), copy = people(&parsed.cc))),
+                                (true, false) => Some(trf!("copy to {copy}", copy = people(&parsed.cc))),
+                                (true, true) => None,
+                            };
+                            if let Some(recipients) = recipients {
+                                ui.add(egui::Label::new(RichText::new(recipients).size(12.0).color(t::muted())).wrap());
                             }
                         });
                         ui.label(RichText::new(date).size(12.0).color(t::muted()));
@@ -315,33 +288,23 @@ impl MailApp {
                 });
                 full_width_line(ui);
                 if !parsed.attachments.is_empty() {
-                    let n = parsed.attachments.len();
-                    Frame::new().inner_margin(Margin::symmetric(24, 14)).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 8.0;
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            icons::paint(ui.painter(), r, Icon::Lock, t::muted());
-                            let text = if n > 1 { trf!("{count} attachments · locked until you review each one", count = n) } else { tr("1 attachment · locked until you review each one").to_owned() };
-                            ui.label(RichText::new(text).size(12.0).color(t::muted()));
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            for (index, a) in parsed.attachments.iter().enumerate() {
-                                let reviewed = self.reviewed.contains(&(r.key.clone(), index));
-                                if attachment_card(ui, a, reviewed) {
-                                    review_request = Some((index, a.clone(), parsed.from.clone(), auth.clone()));
-                                }
+                    // The strip: `ui/strip.rs`.
+                    let state = self.strips.entry(r.key.clone()).or_default();
+                    let reviewed = |index: usize| self.reviewed.contains(&(r.key.clone(), index));
+                    match strip::show(ui, &parsed.attachments, state, &reviewed) {
+                        Some(StripAction::Review(index)) => {
+                            if let Some(a) = parsed.attachments.get(index) {
+                                review_request = Some((index, a.clone(), parsed.from.clone(), auth.clone()));
                             }
-                        });
-                    });
+                        }
+                        Some(other) => strip_request = Some(other),
+                        None => {}
+                    }
                     full_width_line(ui);
                 }
-                // The text: 20 x 24 points around it, 760 points wide at most.
+                // The text: 20 x 24 points around it, as wide as the pane (as eM Client shows it).
                 Frame::new().inner_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.set_max_width(760.0);
                     let cx = Ctx { ws: &self.ws, engine: &self.engine };
                     pim.invitation_panel(ui, &cx, &r.key, parsed);
                     match &mut view {
@@ -382,6 +345,11 @@ impl MailApp {
         {
             self.start_review(key, index, info, sender, auth);
         }
+        if let Some(a) = strip_request {
+            self.strip_action(a);
+        }
+        // A drag of attachments under way in this pane.
+        self.drag_tick(&ctx);
         self.unsubscribe_dialog(&ctx);
     }
 

@@ -300,6 +300,25 @@ clic.
      (PDF, images, documents bureautiques), après une seconde confirmation. Les exécutables et scripts ne
      s'ouvrent jamais, ils ne peuvent qu'être enregistrés.
 - Les fichiers temporaires vont dans un dossier dédié, vidé à la fermeture.
+- **Bande des pièces jointes**, comme eM Client : une pastille compacte par pièce jointe (icône, nom, taille),
+  toutes visibles, sur autant de lignes qu'il faut.
+  - Les images que le HTML du message affiche (`cid:`) n'y sont pas : elles sont dans le texte. Un lien les
+    montre au besoin.
+  - Sélection d'une ou de plusieurs pièces : clic, Ctrl+clic, Maj+clic. Le double-clic ouvre la fenêtre
+    d'approbation.
+  - Clic droit : Examiner…, Enregistrer sous…, Enregistrer dans un dossier…, Tout sélectionner, Tout enregistrer
+    dans un dossier….
+- **Enregistrer dans un dossier** (décision de l'utilisateur du 2026-12-07) :
+  - chaque fichier est décodé et vérifié comme pour l'approbation, puis écrit avec la marque « vient d'Internet » ;
+  - un fichier déjà présent n'est jamais remplacé : « (2) » est ajouté au nouveau nom ;
+  - un fichier dangereux (programme, script, macros, double extension…) demande d'abord une confirmation qui liste
+    les constats : Annuler, Enregistrer seulement les fichiers sûrs, Enregistrer quand même.
+- **Glisser vers l'Explorateur** :
+  - les fichiers sont écrits, marqués, dans le dossier temporaire de MailALM, puis remis au glisser de Windows
+    (copie seulement) ;
+  - un fichier dangereux ne se glisse pas : son nom le dit avant tout décodage, son contenu après. Il passe par
+    Enregistrer dans un dossier et sa confirmation ;
+  - c'est le seul code `unsafe` de l'application (`apps/mailalm/src/drag.rs`, Windows seulement).
 
 ### 10.2 Lecture des messages
 
@@ -395,7 +414,8 @@ D'après la capture fournie (MailCraft), avec une identité propre à MailALM :
   dossiers de recherche ;
 - liste des messages groupée par date (Today, Yesterday, Last week…), avec onglets Focused/Other et filtres All,
   Unread, Flagged, Has files ;
-- volet de lecture : en-tête, bandeau de sécurité, pièces jointes **verrouillées** (cadenas jusqu'à approbation) ;
+- volet de lecture : en-tête, bandeau de sécurité, bande compacte des pièces jointes **verrouillées** (cadenas
+  jusqu'à approbation), texte sur toute la largeur du volet ;
 - barre de navigation en bas à gauche : Mail, Calendar, Contacts, Tasks ;
 - fenêtres (décision du 2026-11-22) :
   - les **réglages** sont une page de la fenêtre principale (même barre de titre, « ← Back to Mail ») ;

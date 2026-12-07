@@ -10,7 +10,7 @@
 //! `ui/selection.rs`, and the actions on the messages selected (the command bar's, the right-click
 //! menu's) in `ui/actions.rs`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat};
@@ -55,6 +55,7 @@ mod search;
 mod selection;
 mod sending;
 mod settings_page;
+mod strip;
 mod writing;
 
 /// Starting widths of the folder pane and the message list. The splitters between the three
@@ -177,6 +178,10 @@ pub struct MailApp {
     review: Option<Review>,
     /// The attachments reviewed in this session (their lock is shown open).
     reviewed: HashSet<(MessageKey, usize)>,
+    /// The attachment strips of the messages open: their selection (`ui/strip.rs`).
+    strips: HashMap<MessageKey, strip::StripState>,
+    /// Attachments being decoded to be saved or dragged, and their confirmation.
+    batch: Option<strip::Batch>,
     /// The copies of attachments opened with Windows: emptied at start and at exit.
     temp: TempFolder,
     /// Calendars, reminders, invitations, tasks and contacts (phase 6).
@@ -270,6 +275,8 @@ impl MailApp {
             next_compose: 1,
             review: None,
             reviewed: HashSet::new(),
+            strips: HashMap::new(),
+            batch: None,
             temp: TempFolder::new(Settings::cache_dir().join("open")),
             pim: Pim::new(),
             message_view: None,
@@ -435,7 +442,17 @@ impl MailApp {
                     self.warn(text);
                 }
                 Outcome::Attachment { key, index, result } => {
-                    if let Some(r) = &mut self.review
+                    // A save or a drag waits for it; the review may too (it then gets a copy).
+                    let for_review = self.review.as_ref().is_some_and(|r| r.key == key && r.index == index);
+                    let mut result = Some(result);
+                    if self.batch.as_ref().is_some_and(|b| b.wants(&key, index)) {
+                        let mine = if for_review { result.as_ref().map(strip::copy_result) } else { result.take() };
+                        if let Some(mine) = mine {
+                            self.batch_loaded(index, mine);
+                        }
+                    }
+                    if let Some(result) = result
+                        && let Some(r) = &mut self.review
                         && r.key == key
                         && r.index == index
                     {
@@ -831,6 +848,10 @@ impl MailApp {
         if self.review.as_ref().is_some_and(|r| r.key.account == id) {
             self.review = None;
         }
+        if self.batch.as_ref().is_some_and(|b| b.account() == id) {
+            self.batch = None;
+        }
+        self.strips.retain(|k, _| k.account != id);
         self.reviewed.retain(|(k, _)| k.account != id);
         self.rules.forget(id);
         self.view = match self.ws.focused_account() {
@@ -934,7 +955,7 @@ impl MailApp {
         if ctx.input(|i| i.key_pressed(Key::F9)) && !self.ws.accounts().is_empty() {
             self.sync_all();
         }
-        if ctx.egui_wants_keyboard_input() || self.page != Page::Mail || self.form.is_some() || self.review.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.page != Page::Mail || self.form.is_some() || self.review.is_some() || self.batch.as_ref().is_some_and(strip::Batch::asks) {
             return;
         }
         let (down, up, delete) = ctx.input(|i| (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::Delete)));
@@ -2188,6 +2209,8 @@ impl MailApp {
         if close_review {
             self.review = None;
         }
+        // The confirmation before saving attachments that can harm the PC: `ui/strip.rs`.
+        self.batch_dialog(&ctx);
         // The account dialog: `ui/settings_page.rs`.
         self.account_form_dialog(&ctx);
         if let Some(id) = self.confirm_remove {
