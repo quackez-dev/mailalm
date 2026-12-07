@@ -1,18 +1,19 @@
 //! A message's text in the reading pane (PLAN.md section 10.2). An HTML message is shown
-//! formatted: converted by the editor's import (`mailalm_compose::import_message_html`: no web
-//! engine, nothing run, nothing fetched) and drawn by the editor's widget, read-only. A plain-text
-//! message is shown as it is.
+//! formatted: laid out by MailALM (`mailalm_compose::MessageHtml`: no web engine, nothing run,
+//! nothing fetched; its tables, colours, sizes, widths and buttons kept, from inline styles and
+//! HTML attributes only) and drawn by `mailalm_compose::HtmlReader`. A plain-text message is
+//! shown as it is.
 //!
-//! - Links: only `http`, `https` and `mailto` ones are links at all (the editor's model keeps no
-//!   other). Pointed at, they say their real domain and what is odd about them (`links`); clicked,
-//!   they ask first, then open the browser or a new message.
+//! - Links: only `http`, `https` and `mailto` ones are links at all. Pointed at, they say their
+//!   real domain and what is odd about them (`links`); clicked, they ask first, then open the
+//!   browser or a new message.
 //! - Pictures from the internet are blocked: a banner offers to load them for this message, or
 //!   always for this sender; even then only some are fetched (`pictures`).
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use egui::{Frame, Id, Margin, RichText, Stroke};
-use mailalm_compose::{Editor, InlineImage, RemoteImage, RichEditor, import_message_html};
+use mailalm_compose::{HtmlReader, InlineImage, MessageHtml, RemoteImage};
 use mailalm_mime::HtmlBody;
 
 use crate::compose::editor_images;
@@ -38,8 +39,8 @@ pub struct MessageView {
     html: Option<Box<HtmlBody>>,
     /// The pictures the message carries (`cid:`).
     provided: Vec<InlineImage>,
-    /// The HTML, converted (`None`: plain text).
-    editor: Option<Editor>,
+    /// The HTML, laid out by MailALM (`None`: plain text).
+    page: Option<MessageHtml>,
     remote: Vec<RemoteImage>,
     loaded: Vec<(String, InlineImage)>,
     failed: usize,
@@ -55,21 +56,21 @@ impl MessageView {
     /// The view of a message; `html` is its HTML version, when it has one.
     pub fn new(key: MessageKey, html: Option<Box<HtmlBody>>, serial: u64) -> Self {
         let provided = html.as_ref().map(|h| editor_images(&h.images)).unwrap_or_default();
-        let mut v = MessageView { key, html, provided, editor: None, remote: Vec::new(), loaded: Vec::new(), failed: 0, loading: None, asked: false, serial, confirm: None };
+        let mut v = MessageView { key, html, provided, page: None, remote: Vec::new(), loaded: Vec::new(), failed: 0, loading: None, asked: false, serial, confirm: None };
         v.convert();
         v
     }
 
     fn convert(&mut self) {
         let Some(h) = &self.html else { return };
-        let imported = import_message_html(&h.html, &self.provided, &self.loaded);
-        self.remote = imported.remote;
-        self.editor = Some(Editor::from_document(imported.document));
+        let page = MessageHtml::new(&h.html, &self.provided, &self.loaded);
+        self.remote = page.remote().to_vec();
+        self.page = Some(page);
     }
 
     /// Whether the message is shown formatted (it has an HTML version).
     pub fn formatted(&self) -> bool {
-        self.editor.is_some()
+        self.page.is_some()
     }
 
     /// The message's HTML version, to quote it in a reply or a forward.
@@ -174,12 +175,13 @@ impl MessageView {
 
     /// The text: formatted, with its links checked, or plain.
     pub fn body(&mut self, ui: &mut egui::Ui, text: &str) {
-        let Some(editor) = &mut self.editor else {
+        let Some(page) = &mut self.page else {
             ui.add(egui::Label::new(RichText::new(text).size(14.0)).selectable(true).wrap());
             return;
         };
-        let response = RichEditor::new(editor).id(Id::unique(("mailalm-reading", &self.key))).read_only(true).min_height(60.0).font_size(14.0).show(ui);
-        if let Some(hit) = editor.hovered_link().cloned() {
+        let bold = crate::fonts::bold(14.0).family;
+        let response = HtmlReader::new(page).id(Id::unique(("mailalm-reading", &self.key))).bold_family(bold).background(t::panel()).show(ui);
+        if let Some(hit) = page.hovered_link().cloned() {
             let check = links::check(hit.link.as_str(), &hit.text);
             response.on_hover_ui_at_pointer(|ui| {
                 ui.set_max_width(420.0);
@@ -190,7 +192,7 @@ impl MessageView {
                 ui.label(RichText::new(clip(hit.link.as_str(), 200)).size(11.0).color(t::faint()));
             });
         }
-        if let Some(hit) = editor.take_clicked_link() {
+        if let Some(hit) = page.take_clicked_link() {
             let check = links::check(hit.link.as_str(), &hit.text);
             self.confirm = Some((hit.link.as_str().to_owned(), check));
         }

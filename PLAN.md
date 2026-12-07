@@ -305,6 +305,17 @@ clic.
 
 - **Pas de moteur web** (décision Q7) : le HTML est converti en mise en page interne. Pas de script, de
   formulaire, de CSS distant ni d'iframe.
+  - La lecture a son propre moteur de mise en page (`MessageHtml` et `HtmlReader` du crate `compose`), distinct
+    du modèle de l'éditeur : tableaux (colspan, rowspan, cellpadding, cellspacing, imbriqués), couleurs,
+    largeurs (px et %), centrage, tailles de police (bornées de 8 à 48), bordures, marges, boutons-liens.
+  - Seuls l'attribut `style` et les attributs HTML classiques sont lus. Feuilles de style, `@import` et `url()`
+    sont ignorés : rien n'est jamais téléchargé pour la mise en page.
+  - Le courriel garde sa largeur (un tableau de 600 px reste centré). Dans un volet étroit, les largeurs fixes
+    sont ramenées à la largeur du volet et les images réduites ; ce qui ne peut pas rétrécir davantage (les
+    colonnes d'un tableau, à la largeur de leur mot le plus long) donne un défilement horizontal plutôt qu'un
+    texte réduit illisible.
+  - Thème sombre : la luminosité des couleurs est inversée, teinte et saturation gardées, contraste du texte
+    d'au moins 4,5:1. Les images ne sont jamais modifiées. En thème clair, les couleurs sont exactes.
 - Images distantes bloquées par défaut. Chargement par message ou par expéditeur approuvé. Pixels de suivi jamais
   chargés.
 - Liens :

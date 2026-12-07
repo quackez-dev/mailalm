@@ -178,7 +178,7 @@ struct Layout {
 }
 
 /// The number of characters of a galley.
-fn galley_len(g: &Galley) -> usize {
+pub(crate) fn galley_len(g: &Galley) -> usize {
     g.rows.iter().map(|r| r.char_count_including_newline().0).sum()
 }
 
@@ -731,7 +731,7 @@ fn paint(
 }
 
 /// The texture of a picture, decoded once.
-fn texture(ui: &Ui, textures: &mut HashMap<String, Option<TextureHandle>>, image: &picture::InlineImage) -> Option<TextureHandle> {
+pub(crate) fn texture(ui: &Ui, textures: &mut HashMap<String, Option<TextureHandle>>, image: &picture::InlineImage) -> Option<TextureHandle> {
     if let Some(cached) = textures.get(&image.content_id) {
         return cached.clone();
     }

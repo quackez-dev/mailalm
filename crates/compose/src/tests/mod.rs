@@ -1,9 +1,10 @@
-//! Tests of the model, the edits, the HTML both ways, the text access and the MIME round trip.
-//! The widget itself (egui) is not run here.
+//! Tests of the model, the edits, the HTML both ways, the text access, the MIME round trip and
+//! the reading pane's HTML view. The widgets themselves (egui) are not run here.
 
 mod edit;
 mod html;
 mod text;
+mod view;
 
 use crate::*;
 
