@@ -536,7 +536,7 @@ impl<'a> RichEditor<'a> {
 /// One input event.
 fn handle_event(ui: &Ui, editor: &mut Editor, lay: &Layout, event: Event) {
     let vertical = matches!(event, Event::Key { key: Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown, pressed: true, .. });
-    if !vertical && matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_)) {
+    if !vertical && matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) | Event::PasteImage(_)) {
         editor.view.h_pos = None;
     }
     match event {
@@ -546,6 +546,12 @@ fn handle_event(ui: &Ui, editor: &mut Editor, lay: &Layout, event: Event) {
             }
         }
         Event::Paste(text) => editor.paste_text(&text),
+        // A picture alone on the clipboard (a screenshot, "Copy image"): egui gives its pixels.
+        Event::PasteImage(image) => {
+            let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+            let [w, h] = image.size;
+            editor.paste_image(u32::try_from(w).unwrap_or(u32::MAX), u32::try_from(h).unwrap_or(u32::MAX), &rgba);
+        }
         Event::Copy => {
             if let Some(text) = editor.copy() {
                 ui.ctx().copy_text(text);

@@ -304,6 +304,27 @@ fn links_are_set_extended_and_removed() {
     ed.check();
 }
 
+/// A picture pasted from the clipboard (pixels) goes in as PNG at the caret; pixels that don't
+/// fit their size, or none, are refused and said.
+#[test]
+fn a_pasted_picture_goes_in_as_png() {
+    let image = InlineImage::from_pixels(3, 2, &[200; 3 * 2 * 4]).unwrap();
+    assert_eq!((image.content_type, image.width, image.height), ("image/png", 3, 2));
+    assert_eq!(InlineImage::from_pixels(3, 2, &[0; 5]), Err(ImageError::Unsupported));
+    assert_eq!(InlineImage::from_pixels(0, 2, &[]), Err(ImageError::Unsupported));
+    assert_eq!(InlineImage::from_pixels(20_000, 1, &[]), Err(ImageError::TooManyPixels));
+    let mut ed = Editor::new();
+    ed.insert_text("Look:");
+    ed.paste_image(3, 2, &[200; 3 * 2 * 4]);
+    assert_eq!(ed.document().images.len(), 1);
+    assert_eq!(ed.take_problem(), None);
+    ed.paste_image(3, 2, &[0; 7]);
+    assert_eq!(ed.document().images.len(), 1);
+    assert_eq!(ed.take_problem(), Some(ImageError::Unsupported));
+    assert_eq!(ed.take_problem(), None, "said once");
+    ed.check();
+}
+
 #[test]
 fn pictures_are_checked_by_their_content() {
     let p = InlineImage::new(png(4, 3)).unwrap();

@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use image::ImageEncoder;
+
 /// The largest picture, in bytes.
 pub const MAX_IMAGE_BYTES: usize = 8 << 20;
 /// The longest side of a picture, in pixels.
@@ -95,6 +97,24 @@ impl InlineImage {
     /// A picture from a file's bytes, with a new content id.
     pub fn new(bytes: Vec<u8>) -> Result<InlineImage, ImageError> {
         Self::with_content_id(bytes, &new_content_id())
+    }
+
+    /// A picture from pixels, RGBA row by row (one pasted from the clipboard: a screenshot, a
+    /// picture copied in another program): encoded as PNG, with a new content id, under the same
+    /// limits as a file's.
+    pub fn from_pixels(width: u32, height: u32, rgba: &[u8]) -> Result<InlineImage, ImageError> {
+        if width == 0 || height == 0 {
+            return Err(ImageError::Unsupported);
+        }
+        if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+            return Err(ImageError::TooManyPixels);
+        }
+        if rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+            return Err(ImageError::Unsupported);
+        }
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(rgba, width, height, image::ExtendedColorType::Rgba8).map_err(|_| ImageError::Unsupported)?;
+        Self::new(png)
     }
 
     /// A picture with the content id a received message gives it (for a reply or a forward).

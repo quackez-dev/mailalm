@@ -1327,6 +1327,12 @@ impl Compose {
                 if response.changed() {
                     self.touched = true;
                 }
+                // A picture pasted that could not be put in (too large, too many).
+                if let Body::Rich(r) = &mut self.body
+                    && let Some(e) = r.editor.take_problem()
+                {
+                    self.error = Some(e.to_string());
+                }
                 if response.has_focus() {
                     self.focus = Field::Body;
                 }

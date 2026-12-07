@@ -53,6 +53,8 @@ pub struct Editor {
     clipboard: Option<(String, Document)>,
     /// Ctrl+K was pressed: the toolbar asks for a link.
     link_requested: bool,
+    /// Why the last picture pasted was not put in, for the window to say.
+    problem: Option<ImageError>,
     /// What the widget keeps between frames.
     pub(crate) view: ViewState,
 }
@@ -82,6 +84,7 @@ impl Editor {
             revision: 0,
             clipboard: None,
             link_requested: false,
+            problem: None,
             view: ViewState::default(),
         }
     }
@@ -1075,6 +1078,19 @@ impl Editor {
             return self.insert_document(&fragment);
         }
         self.insert_text(text);
+    }
+
+    /// Pastes a picture from the clipboard (pixels, RGBA row by row): put at the caret as PNG,
+    /// as [`Self::insert_image`] puts a file's; when it can't be, [`Self::take_problem`] says why.
+    pub fn paste_image(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if let Err(e) = InlineImage::from_pixels(width, height, rgba).and_then(|image| self.insert_image(image)) {
+            self.problem = Some(e);
+        }
+    }
+
+    /// Why the last picture pasted was not put in, once.
+    pub fn take_problem(&mut self) -> Option<ImageError> {
+        self.problem.take()
     }
 
     /// Pastes HTML: imported (see [`crate::import_html`]) and inserted at the caret. `images`
