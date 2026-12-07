@@ -544,7 +544,7 @@ impl MailApp {
             .corner_radius(14)
             .inner_margin(Margin::ZERO)
             .shadow(Shadow { offset: [0, 16], blur: 48, spread: 0, color: Color32::from_black_alpha(120) });
-        let modal = egui::Modal::new(Id::new("mailalm-attachments-save")).frame(frame).backdrop_color(Color32::from_black_alpha(158)).show(ctx, |ui| {
+        let modal = egui::Modal::new(Id::unique("mailalm-attachments-save")).frame(frame).backdrop_color(Color32::from_black_alpha(158)).show(ctx, |ui| {
             ui.set_width(620.0);
             ui.spacing_mut().item_spacing.y = 0.0;
             // The heading.

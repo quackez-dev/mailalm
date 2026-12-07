@@ -442,7 +442,7 @@ fn saved_files_and_copies_are_marked() {
 #[test]
 fn names_in_a_folder_are_safe_and_keep_their_extension() {
     assert_eq!(files::folder_name("Plan de tournage.pdf"), "Plan de tournage.pdf");
-    assert_eq!(files::folder_name("..\..\a/b/notes.txt"), "notes.txt");
+    assert_eq!(files::folder_name("..\\..\\a/b/notes.txt"), "notes.txt");
     assert_eq!(files::folder_name("invoice\u{202e}fdp.exe"), "invoicefdp.exe", "no direction character");
     assert_eq!(files::folder_name("what?:*.docx"), "what___.docx");
     assert_eq!(files::folder_name(" report.pdf. "), "report.pdf");
