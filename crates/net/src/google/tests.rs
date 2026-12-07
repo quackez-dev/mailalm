@@ -180,6 +180,25 @@ fn calendars_sync_by_token() {
     assert!(seen[2].starts_with("GET /calendar/v3/calendars/primary/events?maxResults=2500&syncToken=sync%2F1%2B%3D "), "{}", seen[2]);
 }
 
+/// Google's working places ("Office") never reach the calendar: left out of a window, and taken
+/// away by a sync as a deleted event is.
+#[test]
+fn working_places_are_left_out() {
+    let office = json!({"id": "wl1", "summary": "Office", "eventType": "workingLocation",
+        "start": {"date": "2026-11-23"}, "end": {"date": "2026-11-24"}, "workingLocationProperties": {"type": "officeLocation"}});
+    let (base, seen) = serve(vec![
+        ok(&json!({"items": [office.clone(), google_event()]})),
+        ok(&json!({"items": [office, google_event()], "nextSyncToken": "t1"})),
+    ]);
+    let mut c = GoogleClient::with_base(&base, "tok");
+    let window = c.events("primary", at(2026, 11, 23, 0, 0), at(2026, 11, 30, 0, 0)).unwrap();
+    assert_eq!(window.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Design review"]);
+    let sync = c.sync_events("primary", None).unwrap();
+    assert_eq!(sync.changed.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Design review"]);
+    assert_eq!(sync.removed, ["wl1".to_string()]);
+    assert_eq!(seen.join().unwrap().len(), 2);
+}
+
 fn new_event() -> Event {
     Event {
         calendar: "primary".into(),

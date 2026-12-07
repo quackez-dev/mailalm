@@ -262,6 +262,24 @@ fn a_task_made_offline_is_made_then_completed_under_its_new_id() {
 }
 
 #[test]
+fn a_cache_of_an_older_format_is_read_again_from_the_start() {
+    let mut w = Fake::new("format");
+    let now = now_unix();
+    let office = CalendarEvent { uid: "o".into(), calendar: "primary".into(), remote: Remote::new("O", ""), title: "Office".into(), start: now, end: now + 60, ..CalendarEvent::default() };
+    w.store.save_events("primary", &[office]).expect("events");
+    let mut state = w.store.pim_state();
+    state.tokens.insert("primary".into(), "t0".into());
+    w.store.save_pim_state(&state).expect("state");
+    w.delta = Some(CalendarSync::Delta { changed: Vec::new(), removed: Vec::new(), token: "t1".into() });
+    w.online = true;
+    handle(&mut w, PimCommand::Sync);
+    assert!(w.calls.contains(&"sync -".to_owned()), "{:?}", w.calls);
+    assert!(w.store.events("primary").is_empty(), "what the old cache had is gone");
+    assert_eq!(w.store.pim_state().format, mailalm_store::pim::PIM_FORMAT);
+    assert_eq!(w.store.pim_state().tokens.get("primary").map(String::as_str), Some("t1"));
+}
+
+#[test]
 fn a_delta_updates_and_removes_and_keeps_its_token() {
     let mut w = Fake::new("delta");
     let now = now_unix();
@@ -270,6 +288,7 @@ fn a_delta_updates_and_removes_and_keeps_its_token() {
     w.store.save_events("primary", &[old.clone(), gone]).expect("events");
     let mut state = w.store.pim_state();
     state.tokens.insert("primary".into(), "t0".into());
+    state.format = mailalm_store::pim::PIM_FORMAT;
     w.store.save_pim_state(&state).expect("state");
     let renamed = CalendarEvent { title: "renamed".into(), ..old };
     w.delta = Some(CalendarSync::Delta { changed: vec![renamed], removed: vec!["B".into()], token: "t1".into() });

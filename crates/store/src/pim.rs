@@ -38,7 +38,15 @@ pub struct PimState {
     /// Other ranges read since, at the calendar page's request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ranges: Vec<(i64, i64)>,
+    /// How the events in the cache were read ([`PIM_FORMAT`]): an older format is read again
+    /// from the start.
+    #[serde(default)]
+    pub format: u32,
 }
+
+/// The format of the events in the cache. 1: Google's working places ("Office", "Home") are
+/// left out (2026-12-07), so calendars synced before are read again once.
+pub const PIM_FORMAT: u32 = 1;
 
 impl PimState {
     /// Whether `[from, to)` was read: inside the window or a range read since.
@@ -243,7 +251,7 @@ mod tests {
         s.save_contacts(std::slice::from_ref(&contact)).expect("contacts");
         assert_eq!(s.contacts(), vec![contact]);
 
-        let state = PimState { tokens: [("work@group.example".to_owned(), "tok".to_owned())].into_iter().collect(), window: Some((0, 1000)), ranges: vec![(2000, 3000)] };
+        let state = PimState { tokens: [("work@group.example".to_owned(), "tok".to_owned())].into_iter().collect(), window: Some((0, 1000)), ranges: vec![(2000, 3000)], format: PIM_FORMAT };
         s.save_pim_state(&state).expect("state");
         assert_eq!(s.pim_state(), state);
         assert!(state.covers(10, 900) && state.covers(2000, 3000) && !state.covers(900, 2100));

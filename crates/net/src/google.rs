@@ -155,7 +155,7 @@ impl GoogleClient {
             date_time_text(to)
         );
         let items = self.pages(Api::Calendar, &first, "items", MAX_EVENTS)?;
-        Ok(items.iter().filter_map(|v| convert::event_of(v, id)).filter(|e| e.status != EventStatus::Cancelled).collect())
+        Ok(items.iter().filter(|v| !convert::is_working_location(v)).filter_map(|v| convert::event_of(v, id)).filter(|e| e.status != EventStatus::Cancelled).collect())
     }
 
     /// What changed in a calendar since `token` (from the last sync); `None`: everything, from
@@ -187,7 +187,8 @@ impl GoogleClient {
             for item in list(&v, "items")? {
                 let Some(e) = convert::event_of(item, id) else { continue };
                 // A deleted event; a cancelled occurrence stays, it takes its place in the series.
-                if e.status == EventStatus::Cancelled && e.series.is_none() {
+                // A working place ("Office") is never kept: as a deleted one, it goes if it was.
+                if convert::is_working_location(item) || (e.status == EventStatus::Cancelled && e.series.is_none()) {
                     out.removed.push(e.remote.id);
                 } else {
                     out.changed.push(e);

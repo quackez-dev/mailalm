@@ -124,6 +124,13 @@ fn online_of(v: &Value, location: &str, description: &str) -> Option<OnlineMeeti
         .or_else(|| find_meeting_link(description))
 }
 
+/// Whether an event is one of Google's working places ("Office", "Home": `eventType`
+/// `workingLocation`): not an event of the user's day, left out of the calendar (as eM Client
+/// does; the user's choice, 2026-12-07).
+pub(super) fn is_working_location(v: &Value) -> bool {
+    s(v, "eventType") == "workingLocation"
+}
+
 /// An event from Google Calendar in calendar `calendar`; `None` without a usable id or start.
 /// A cancelled one may come with its id alone (a deleted event, in a sync), or with its series and
 /// first start alone (a cancelled occurrence): it starts and ends there (at 0 without one).

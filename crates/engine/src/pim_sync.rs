@@ -639,6 +639,11 @@ fn sync_calendars<W: PimWorker>(w: &mut W) {
     let _ = store.save_calendars(&calendars);
     let _ = store.forget_calendars_except(&calendars);
     let mut state = store.pim_state();
+    // Events cached in an older format are read again from the start.
+    if state.format < mailalm_store::pim::PIM_FORMAT {
+        state.tokens.clear();
+        state.format = mailalm_store::pim::PIM_FORMAT;
+    }
     state.tokens.retain(|id, _| calendars.iter().any(|c| &c.id == id));
     let win = window(now_unix());
     let mut windowed = false;
