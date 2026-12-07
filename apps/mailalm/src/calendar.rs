@@ -23,9 +23,12 @@ use crate::theme as t;
 use crate::time;
 use crate::zones::TzRules;
 
-/// An hour's height in the day and week views (the mockup's 52 px); the time column's width; the
+/// The hours the day and week views fit in their height when they open (the user's choice,
+/// 2026-12-07: 07:00 to 17:00), and the least height of an hour; the time column's width; the
 /// day header's height; an all-day line's height, and the most such lines shown.
-const HOUR_H: f32 = 52.0;
+const FIRST_HOUR: f32 = 7.0;
+const LAST_HOUR: f32 = 17.0;
+const MIN_HOUR_H: f32 = 44.0;
 const TIME_W: f32 = 56.0;
 const HEAD_H: f32 = 48.0;
 const ALL_DAY_H: f32 = 22.0;
@@ -85,6 +88,15 @@ struct Item {
     takes_time: bool,
     /// Its place, shown under its title.
     location: String,
+    /// The domain of its online meeting's link ("meet.google.com"), when it has one.
+    online: Option<String>,
+    /// It is part of a series.
+    repeats: bool,
+    /// It has a reminder (its own or its calendar's).
+    reminder: bool,
+    /// How many guests it has, and its organizer's name (when the user isn't the organizer).
+    guests: usize,
+    organizer: String,
 }
 
 impl Item {
@@ -373,6 +385,11 @@ impl CalendarView {
                     if self.hidden.contains(&(a.id, e.calendar.clone())) {
                         continue;
                     }
+                    let cal = d.calendar(&e.calendar);
+                    let organizer = match &e.organizer {
+                        Some(o) if !e.is_organizer => if o.name.is_empty() { o.email.clone() } else { o.name.clone() },
+                        _ => String::new(),
+                    };
                     let item = Item {
                         account: a.id,
                         event: o.event,
@@ -384,6 +401,11 @@ impl CalendarView {
                         tentative: matches!(e.my_response, Some(Response::NeedsAction | Response::Tentative)) || e.busy == BusyStatus::Tentative,
                         takes_time: e.takes_time(),
                         location: e.location.clone(),
+                        online: e.online.as_ref().and_then(|m| link_domain(&m.url)),
+                        repeats: e.recurrence.is_some() || e.recurrence_id.is_some() || e.series.is_some(),
+                        reminder: !e.reminders.is_empty() || (e.default_reminders && cal.is_some_and(|c| !c.default_reminders.is_empty())),
+                        guests: e.attendees.len(),
+                        organizer,
                     };
                     let (a_day, b_day) = item.days();
                     if a_day < first + n && b_day >= first {
@@ -422,26 +444,71 @@ impl CalendarView {
     }
 }
 
-/// An event's block, as the mockup draws it: its account's colour mixed into the panel, a bar of
-/// its calendar's colour on the left, its title (600) and a line under it; outlined when
-/// selected. Not answered yet (or tentative): a dashed outline on the panel, its title muted.
-fn chip(p: &Painter, rect: Rect, colors: (Color32, Color32), title: &str, sub: &str, selected: bool, tentative: bool) {
+/// An event's block, as the mockup draws it (the user's choice, 2026-12-07): filled with its
+/// calendar's colour mixed into the panel, a bar of its account's colour on the left; its title
+/// (600) with its hours on the right, then a line of icons (series, reminder, online meeting,
+/// guests) and its place or its meeting's domain, then who organizes it and how many guests,
+/// as its height allows. Outlined when selected. Not answered yet (or tentative): a dashed
+/// outline of its calendar's colour on the panel, its title muted.
+fn chip(p: &Painter, rect: Rect, colors: (Color32, Color32), it: &Item, selected: bool) {
     let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    if tentative {
-        look::dashed_rect(&p, rect, colors.1, 1.5);
+    let (account, calendar) = colors;
+    if it.tentative {
+        look::dashed_rect(&p, rect, calendar, 1.5);
     } else {
-        p.rect_filled(rect, 6.0, look::mix(colors.0, t::panel(), 0.2));
+        p.rect_filled(rect, 6.0, look::mix(calendar, t::panel(), 0.34));
     }
-    p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, colors.1);
+    p.rect_filled(Rect::from_min_size(rect.min, vec2(4.0, rect.height())), CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, account);
     if selected {
-        p.rect_stroke(rect, 6.0, Stroke::new(1.5, t::accent_text()), StrokeKind::Inside);
+        p.rect_stroke(rect, 6.0, Stroke::new(2.0, t::accent_text()), StrokeKind::Inside);
     }
-    let width = rect.width() - 14.0;
-    let title_color = if tentative { t::muted() } else { t::text() };
-    look::text_cut(&p, pos2(rect.left() + 9.0, rect.top() + 4.0), Align2::LEFT_TOP, title, fonts::semibold(12.0), title_color, width);
-    if !sub.is_empty() && rect.height() >= 36.0 {
-        look::text_cut(&p, pos2(rect.left() + 9.0, rect.top() + 20.0), Align2::LEFT_TOP, sub, fonts::regular(11.0), t::muted(), width);
+    let (left, right) = (rect.left() + 10.0, rect.right() - 6.0);
+    let width = (right - left).max(1.0);
+    let title_color = if it.tentative { t::muted() } else { t::text() };
+    let line1 = rect.top() + 4.0;
+    // The hours on the right of the title when there is room, else on the line under it.
+    let hours = if it.all_day { String::new() } else { format!("{} – {}", time::clock(it.start), time::clock(it.end)) };
+    let hours_w = if hours.is_empty() { 0.0 } else { p.layout_no_wrap(hours.clone(), fonts::regular(11.0), t::muted()).size().x };
+    let hours_beside = !hours.is_empty() && width >= hours_w + 70.0;
+    let title_w = if hours_beside { width - hours_w - 8.0 } else { width };
+    look::text_cut(&p, pos2(left, line1), Align2::LEFT_TOP, it.shown_title(), fonts::semibold(12.0), title_color, title_w);
+    if hours_beside {
+        p.text(pos2(right, line1 + 1.0), Align2::RIGHT_TOP, &hours, fonts::regular(11.0), t::muted());
     }
+    let mut y = line1 + 17.0;
+    if rect.bottom() - y < 13.0 {
+        return;
+    }
+    // The line of icons, then the place (or the meeting's domain); the hours lead when they
+    // didn't fit beside the title.
+    let mut x = left;
+    if !hours_beside && !hours.is_empty() {
+        let r = p.text(pos2(x, y), Align2::LEFT_TOP, &hours, fonts::regular(11.0), t::muted());
+        x = r.right() + 6.0;
+    }
+    let icons_shown = [(it.repeats, Icon::Repeat), (it.reminder, Icon::Bell), (it.online.is_some(), Icon::Video), (it.guests > 0, Icon::Users)];
+    for (_, icon) in icons_shown.iter().filter(|(on, _)| *on) {
+        if x + 12.0 > right {
+            break;
+        }
+        icons::paint(&p, Rect::from_min_size(pos2(x, y + 1.0), Vec2::splat(12.0)), *icon, t::muted());
+        x += 16.0;
+    }
+    let place = if !it.location.is_empty() { it.location.clone() } else { it.online.clone().unwrap_or_default() };
+    if !place.is_empty() && right - x > 20.0 {
+        look::text_cut(&p, pos2(x + 2.0, y), Align2::LEFT_TOP, &place, fonts::regular(11.0), t::muted(), right - x - 2.0);
+    }
+    y += 16.0;
+    if rect.bottom() - y < 13.0 {
+        return;
+    }
+    let who = match (it.organizer.is_empty(), it.guests) {
+        (_, 0) if it.organizer.is_empty() => return,
+        (true, n) => trf!("{count} guests", count = n),
+        (false, 0) => trf!("Organizer: {organizer}", organizer = it.organizer),
+        (false, n) => format!("{} · {}", trf!("Organizer: {organizer}", organizer = it.organizer), trf!("{count} guests", count = n)),
+    };
+    look::text_cut(&p, pos2(left, y), Align2::LEFT_TOP, &who, fonts::regular(11.0), t::muted(), width);
 }
 
 /// The colour the availability of every calendar is striped in, by how the time is taken.
@@ -774,25 +841,26 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
                 let Some(it) = view.items.get(*k) else { continue };
                 let rect = Rect::from_min_size(pos2(band.left() + TIME_W + i as f32 * col_w + 1.0, band.top() + 2.0 + row as f32 * ALL_DAY_H), vec2(col_w - 2.0, ALL_DAY_H - 2.0));
                 let response = ui.interact(rect, Id::unique(("mailalm-calendar-allday", it.account.0, it.event, it.start, i)), Sense::click());
-                chip(ui.painter(), rect, view.color(it, data, cx), it.shown_title(), "", view.is_selected(it, data), it.tentative);
+                chip(ui.painter(), rect, view.color(it, data, cx), it, view.is_selected(it, data));
                 item_clicks(&response, view, it, data, actions);
             }
         }
     }
 
-    // The hours.
+    // The hours: 07:00 to 17:00 fill the height the view has (the user's choice), the others
+    // a scroll away.
+    let hour_h = (ui.available_height() / (LAST_HOUR - FIRST_HOUR)).max(MIN_HOUR_H).floor();
     let mut area = ScrollArea::vertical().id_salt("mailalm-calendar-grid").auto_shrink([false, false]);
     if !view.scrolled {
-        // The mockup's working day, from 08:00.
-        area = area.vertical_scroll_offset(8.0 * HOUR_H);
+        area = area.vertical_scroll_offset(FIRST_HOUR * hour_h);
         view.scrolled = true;
     }
     area.show(ui, |ui| {
-        let (rect, bg) = ui.allocate_exact_size(vec2(width, 24.0 * HOUR_H), Sense::click());
+        let (rect, bg) = ui.allocate_exact_size(vec2(width, 24.0 * hour_h), Sense::click());
         let p = ui.painter_at(rect);
         // A line every hour, its time beside it (11, faint), a line on each column's left.
         for h in 0..24 {
-            let y = rect.top() + h as f32 * HOUR_H;
+            let y = rect.top() + h as f32 * hour_h;
             p.hline(rect.left() + TIME_W..=rect.right(), y + 0.5, Stroke::new(1.0, t::line()));
             let (at, anchor) = if h == 0 { (y + 2.0, Align2::RIGHT_TOP) } else { (y, Align2::RIGHT_CENTER) };
             p.text(pos2(rect.left() + TIME_W - 8.0, at), anchor, format!("{h:02}:00"), fonts::regular(11.0), t::faint());
@@ -803,7 +871,7 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
         }
         let now = time::now();
         // y of an instant in a day's column.
-        let y_of = |d: i64, at: i64| rect.top() + ((time::local(at) - d * 86_400) as f32 / 3600.0).clamp(0.0, 24.0) * HOUR_H;
+        let y_of = |d: i64, at: i64| rect.top() + ((time::local(at) - d * 86_400) as f32 / 3600.0).clamp(0.0, 24.0) * hour_h;
         for i in 0..n {
             let d = first + i;
             let x = rect.left() + TIME_W + i as f32 * col_w;
@@ -827,7 +895,7 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
             let col = ((pos.x - rect.left() - TIME_W) / col_w).floor();
             if col >= 0.0 && col < cols {
                 let d = first + col as i64;
-                let half_hours = ((pos.y - rect.top()) / (HOUR_H / 2.0)).floor().clamp(0.0, 47.0) as i64;
+                let half_hours = ((pos.y - rect.top()) / (hour_h / 2.0)).floor().clamp(0.0, 47.0) as i64;
                 actions.push(Action::New { start: time::utc_of_local(d * 86_400 + half_hours * 1800), all_day: false });
             }
         }
@@ -860,8 +928,9 @@ fn grid(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Account
                 let r = Rect::from_min_max(pos2(x0, *y0 + 1.0), pos2(x0 + w, *y1 - 2.0));
                 let response = ui.interact(r, Id::unique(("mailalm-calendar-item", it.account.0, it.event, it.start, d)), Sense::click());
                 let span = format!("{} – {}", time::clock(it.start), time::clock(it.end));
-                let sub = if it.location.is_empty() { span.clone() } else { format!("{span} · {}", it.location) };
-                chip(&p, r, view.color(it, data, cx), it.shown_title(), &sub, view.is_selected(it, data), it.tentative);
+                let place = if !it.location.is_empty() { it.location.clone() } else { it.online.clone().unwrap_or_default() };
+                let sub = if place.is_empty() { span.clone() } else { format!("{span} · {place}") };
+                chip(&p, r, view.color(it, data, cx), it, view.is_selected(it, data));
                 let response = response.on_hover_text(format!("{}\n{}", it.shown_title(), sub));
                 item_clicks(&response, view, it, data, actions);
             }

@@ -91,6 +91,8 @@ pub enum Icon {
     Plus,
     /// `refresh` in the mockups.
     Refresh,
+    /// `repeat` in the mockups (a series, in the calendar's blocks).
+    Repeat,
     /// `reply` in the mockups.
     Reply,
     /// `replyAll` in the mockups.
@@ -135,7 +137,7 @@ pub enum Icon {
 
 impl Icon {
     /// Every icon (for the tests).
-    pub const ALL: [Icon; 64] = [
+    pub const ALL: [Icon; 65] = [
         Icon::Alert,
         Icon::Archive,
         Icon::Back,
@@ -180,6 +182,7 @@ impl Icon {
         Icon::Plug,
         Icon::Plus,
         Icon::Refresh,
+        Icon::Repeat,
         Icon::Reply,
         Icon::ReplyAll,
         Icon::Rules,
@@ -249,6 +252,7 @@ impl Icon {
             Icon::Plug => "M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4",
             Icon::Plus => "M12 5v14M5 12h14",
             Icon::Refresh => "M20 11a8 8 0 0 0-14.7-4.3L4 8M4 4v4h4M4 13a8 8 0 0 0 14.7 4.3L20 16M20 20v-4h-4",
+            Icon::Repeat => "M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3",
             Icon::Reply => "M9 14L4 9l5-5M20 20v-7a4 4 0 0 0-4-4H4",
             Icon::ReplyAll => "M7 14L2 9l5-5M12 14L7 9l5-5M22 20v-7a4 4 0 0 0-4-4H7",
             Icon::Rules => "M4 6h16M4 12h10M4 18h6M17 15l3 3-3 3",
