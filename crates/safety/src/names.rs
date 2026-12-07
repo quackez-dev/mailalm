@@ -81,7 +81,7 @@ pub(crate) fn double_extension(name: &str) -> Option<(String, String)> {
 
 /// Whether a character changes how a name reads without showing itself: direction marks and
 /// overrides (which turn `exe.pdf` into `fdp.exe`), zero-width characters, and the soft hyphen.
-fn is_hidden(c: char) -> bool {
+pub(crate) fn is_hidden(c: char) -> bool {
     matches!(
         c,
         '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}'

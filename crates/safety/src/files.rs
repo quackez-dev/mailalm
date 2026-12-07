@@ -15,6 +15,12 @@ pub const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=about:i
 
 /// The longest name kept for a copy opened with Windows.
 const MAX_STEM: usize = 60;
+/// The longest name kept for a file written in a folder the user chose, in characters.
+const MAX_NAME: usize = 200;
+/// The longest extension kept whole when a name is cut.
+const MAX_EXTENSION: usize = 16;
+/// The names tried in a folder: the name itself, then "name (2)" to "name (999)".
+const MAX_TRIES: u32 = 999;
 
 /// The path of a file's `Zone.Identifier` stream (`<path>:Zone.Identifier`).
 pub fn zone_stream(path: &Path) -> PathBuf {
@@ -50,6 +56,79 @@ pub fn save_marked(path: &Path, bytes: &[u8]) -> io::Result<Mark> {
         f.sync_all()?;
     }
     Ok(mark(path))
+}
+
+/// A name for a file written in a folder the user chose (Save to folder, a drag to Explorer): the
+/// last part of `name`, without what Windows refuses in a name (`<>:"/\|?*`, control characters)
+/// or what hides where it really ends (direction and zero-width characters), without dots and
+/// spaces at its ends, at most [`MAX_NAME`] characters with its extension kept. A device name
+/// (`CON`, `NUL`, `COM1`...) gets `_` in front. `attachment` when nothing is left. The extension
+/// is the message's: the caller has warned about it, and the user chose to save the file.
+pub fn folder_name(name: &str) -> String {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = leaf
+        .chars()
+        .filter(|c| !c.is_control() && !crate::names::is_hidden(*c))
+        .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let mut s = cut_keeping_extension(trimmed, MAX_NAME);
+    if s.is_empty() {
+        return "attachment".to_owned();
+    }
+    let first = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (first.len() == 4 && (first.starts_with("COM") || first.starts_with("LPT")) && first.as_bytes()[3].is_ascii_digit());
+    if device {
+        s.insert(0, '_');
+    }
+    s
+}
+
+/// `name` at most `max` characters: its stem is cut, its extension kept when it is short.
+fn cut_keeping_extension(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_owned();
+    }
+    let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty() && e.chars().count() <= MAX_EXTENSION);
+    match ext {
+        Some(e) => {
+            let keep = max - e.chars().count() - 1;
+            let stem: String = name.chars().take(keep).collect();
+            format!("{}.{e}", stem.trim_end_matches(['.', ' ']))
+        }
+        None => name.chars().take(max).collect::<String>().trim_end_matches(['.', ' ']).to_owned(),
+    }
+}
+
+/// Writes `bytes` in `dir` under [`folder_name`]`(name)`, never over a file already there: when
+/// the name is taken, "name (2).ext", "name (3).ext"... are tried. Then the Mark-of-the-Web. The
+/// path written, and whether it is marked.
+pub fn save_marked_into(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<(PathBuf, Mark)> {
+    let name = folder_name(name);
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    for n in 1..=MAX_TRIES {
+        let path = dir.join(if n == 1 { name.clone() } else { format!("{stem} ({n}){ext}") });
+        // `create_new`: a file that appeared since is never replaced.
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let written = f.write_all(bytes).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(e) = written {
+                    let _ = fs::remove_file(&path);
+                    return Err(e);
+                }
+                let marked = mark(&path);
+                return Ok((path, marked));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "every name tried is already taken in that folder"))
 }
 
 /// A name for a copy: the name without its extension, letters and digits kept, the rest made
@@ -98,6 +177,15 @@ impl TempFolder {
     pub fn clear(&self) {
         // `remove_dir_all` does not follow links out of the folder.
         let _ = fs::remove_dir_all(&self.dir);
+    }
+
+    /// A new, empty folder in this one, for files that keep their own names (those dragged to
+    /// Explorer, which copies them from there). Emptied with the rest.
+    pub fn subfolder(&mut self) -> io::Result<PathBuf> {
+        let dir = self.dir.join(format!("drag-{}", self.next));
+        self.next += 1;
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     /// Writes a copy named after `name`, with `extension` (which the caller took from the

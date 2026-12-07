@@ -438,3 +438,45 @@ fn saved_files_and_copies_are_marked() {
     drop(folder);
     assert!(!dir.exists(), "emptied at exit");
 }
+
+#[test]
+fn names_in_a_folder_are_safe_and_keep_their_extension() {
+    assert_eq!(files::folder_name("Plan de tournage.pdf"), "Plan de tournage.pdf");
+    assert_eq!(files::folder_name("..\..\a/b/notes.txt"), "notes.txt");
+    assert_eq!(files::folder_name("invoice\u{202e}fdp.exe"), "invoicefdp.exe", "no direction character");
+    assert_eq!(files::folder_name("what?:*.docx"), "what___.docx");
+    assert_eq!(files::folder_name(" report.pdf. "), "report.pdf");
+    assert_eq!(files::folder_name("CON.txt"), "_CON.txt");
+    assert_eq!(files::folder_name("com1"), "_com1");
+    assert_eq!(files::folder_name("console.txt"), "console.txt");
+    assert_eq!(files::folder_name("..."), "attachment");
+    let long = files::folder_name(&format!("{}.xlsx", "a".repeat(400)));
+    assert_eq!(long.chars().count(), 200);
+    assert!(long.ends_with(".xlsx"), "{long}");
+}
+
+#[test]
+fn saving_into_a_folder_never_replaces_a_file() {
+    let dir = std::env::temp_dir().join(format!("mailalm-safety-into-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("folder");
+    let (first, _) = files::save_marked_into(&dir, "shot list.pdf", PDF).expect("written");
+    let (second, _) = files::save_marked_into(&dir, "shot list.pdf", b"other").expect("written");
+    assert_eq!(first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "shot list.pdf");
+    assert_eq!(second.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "shot list (2).pdf");
+    assert_eq!(std::fs::read(&first).expect("read"), PDF, "the first file is untouched");
+    if cfg!(windows) {
+        let mark = std::fs::read_to_string(files::zone_stream(&second)).expect("the mark");
+        assert!(mark.contains("ZoneId=3"));
+    }
+    let (third, _) = files::save_marked_into(&dir, "README", b"x").expect("written");
+    let (fourth, _) = files::save_marked_into(&dir, "README", b"y").expect("written");
+    assert_eq!(third.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "README");
+    assert_eq!(fourth.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "README (2)");
+    let mut temp = files::TempFolder::new(dir.join("open"));
+    let a = temp.subfolder().expect("made");
+    let b = temp.subfolder().expect("made");
+    assert!(a.is_dir() && b.is_dir() && a != b);
+    drop(temp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
