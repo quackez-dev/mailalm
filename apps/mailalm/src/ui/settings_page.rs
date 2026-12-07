@@ -384,6 +384,24 @@ impl MailApp {
     fn security_section(&mut self, ui: &mut Ui) {
         self.pictures_card(ui);
         ui.add_space(16.0);
+        let mut changed = false;
+        let p = &mut self.settings.sender_pictures;
+        card(ui, |ui| {
+            card_title(ui, tr("Sender pictures"));
+            changed = controls::switch_row(
+                ui,
+                &mut p.on,
+                tr("Show senders' pictures instead of their initials"),
+                tr("Your contacts' photos, fetched from your own account; else the logo a sender's domain publishes (BIMI), only after a message from that domain passed DMARC. MailALM then asks the domain's DNS and fetches the logo's address it publishes."),
+            );
+        });
+        if changed {
+            self.senders.set_on(self.settings.sender_pictures.on);
+            if let Err(e) = self.settings.save() {
+                self.warn(e);
+            }
+        }
+        ui.add_space(16.0);
         card(ui, |ui| {
             card_title(ui, tr("Passwords and sign-ins"));
             muted(ui, tr("Passwords and Microsoft and Google sign-ins are kept in the Windows Credential Manager. The mail cache is in your local application data folder."));

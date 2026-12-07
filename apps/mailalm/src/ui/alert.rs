@@ -14,7 +14,7 @@ use egui::{Align, Align2, Color32, CursorIcon, Frame, Id, Layout, Margin, Rect, 
 use mailalm_engine::Command;
 use mailalm_model::{AccountId, Change, FolderRole, Summary};
 
-use super::{MailApp, View, avatar_color, initials};
+use super::{MailApp, View, avatar_color, paint_avatar};
 use crate::fonts;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
@@ -168,6 +168,15 @@ impl MailApp {
                 None => (String::new(), t::accent()),
             })
             .collect();
+        // Each card's sender picture (`senders.rs`): the popup shows only an Inbox's mail.
+        let wanted: Vec<(String, Option<MessageKey>)> = self.popup.items[..shown].iter().map(|a| (a.address.clone(), a.key.clone())).collect();
+        for (address, key) in &wanted {
+            if key.is_some() {
+                self.senders.want(address, key.as_ref(), false);
+            }
+        }
+        let pictures: Vec<Option<egui::TextureId>> =
+            wanted.iter().map(|(address, key)| key.as_ref().and_then(|k| self.senders.picture(address, Some(k), false))).collect();
         let items = &self.popup.items;
         let mut acts: Vec<(usize, Act)> = Vec::new();
         let mut all = false;
@@ -182,7 +191,7 @@ impl MailApp {
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 for (n, a) in items.iter().take(shown).enumerate() {
                     let (name, color) = &accounts[n];
-                    if let Some(act) = card(ui, n, a, name, *color) {
+                    if let Some(act) = card(ui, n, a, name, *color, pictures[n]) {
                         acts.push((n, act));
                     }
                 }
@@ -273,7 +282,7 @@ impl MailApp {
 }
 
 /// One card; what was clicked on it.
-fn card(ui: &mut Ui, n: usize, a: &Arrival, account: &str, color: Color32) -> Option<Act> {
+fn card(ui: &mut Ui, n: usize, a: &Arrival, account: &str, color: Color32, picture: Option<egui::TextureId>) -> Option<Act> {
     let width = ui.available_width();
     let mut act = None;
     let (body, open) = ui.allocate_exact_size(vec2(width, BODY), Sense::click());
@@ -298,8 +307,8 @@ fn card(ui: &mut Ui, n: usize, a: &Arrival, account: &str, color: Color32) -> Op
     }
     // The avatar, then the sender, subject, first words and account.
     let centre = pos2(body.left() + PAD + 22.0, body.top() + 40.0 + 24.0);
-    painter.circle_filled(centre, 22.0, if a.address.is_empty() { t::accent() } else { avatar_color(&a.address) });
-    painter.text(centre, Align2::CENTER_CENTER, initials(&a.from), fonts::semibold(16.0), Color32::WHITE);
+    let background = if a.address.is_empty() { t::accent() } else { avatar_color(&a.address) };
+    paint_avatar(&painter, centre, 22.0, picture, background, &a.from, fonts::semibold(16.0));
     let text = Rect::from_min_max(pos2(centre.x + 22.0 + 14.0, body.top() + 38.0), pos2(body.right() - PAD, body.bottom() - 6.0));
     let mut c = ui.new_child(UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::Min)));
     c.spacing_mut().item_spacing.y = 2.0;

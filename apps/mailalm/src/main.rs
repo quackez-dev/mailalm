@@ -37,6 +37,7 @@ mod reminders;
 mod rule_form;
 mod search;
 mod send_queue;
+mod senders;
 mod settings;
 mod signatures;
 mod svg;

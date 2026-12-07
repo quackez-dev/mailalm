@@ -54,6 +54,23 @@ pub struct Settings {
     /// The new-mail popup (Settings, Notifications).
     #[serde(default)]
     pub popup: Popup,
+    /// The senders' pictures instead of their initials (Settings, Security).
+    #[serde(default)]
+    pub sender_pictures: SenderPictures,
+}
+
+/// The senders' pictures (`senders.rs`): their photos from the user's contacts, else the logo
+/// their domain publishes (BIMI). On by default.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SenderPictures {
+    pub on: bool,
+}
+
+impl Default for SenderPictures {
+    fn default() -> Self {
+        Self { on: true }
+    }
 }
 
 /// The new-mail popup, as eM Client's: on by default.
