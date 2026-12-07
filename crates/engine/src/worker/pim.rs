@@ -178,6 +178,11 @@ impl Worker {
                 self.emit(local::invitation(&self.store, self.id, &folder, uid, index, &*self.zones));
                 return;
             }
+            // An IMAP account keeps no contacts.
+            PimCommand::ContactPhoto { id } => {
+                self.emit(Event::ContactPhoto { account: self.id, id, result: Ok(None) });
+                return;
+            }
             PimCommand::SaveEvent { event, notify } => {
                 let saved = save_event(&self.store, *event, &me.address);
                 self.emit(calendars_event(&self.store, self.id));

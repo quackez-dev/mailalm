@@ -258,6 +258,11 @@ pub(crate) trait PimWorker {
     fn update_task(&mut self, task: &Task) -> Result<Task, NetError>;
     fn delete_task(&mut self, task: &Task) -> Result<(), NetError>;
     fn contacts(&mut self) -> Result<Vec<Contact>, NetError>;
+    /// A contact's photo, by its remote id: its bytes, or `None` when it has none. None by
+    /// default (a provider without contact photos).
+    fn contact_photo(&mut self, _id: &str) -> Result<Option<Vec<u8>>, NetError> {
+        Ok(None)
+    }
 }
 
 /// The cache, as the interface is told it at start.
@@ -303,7 +308,7 @@ pub(crate) fn take_local<W: PimWorker>(w: &mut W, command: PimCommand) -> Option
     let account = w.who();
     let refuse = |w: &W, text: &str| w.tell(Event::Error { account: w.who(), text: text.to_owned() });
     match command {
-        PimCommand::Sync | PimCommand::Range { .. } => return Some(command),
+        PimCommand::Sync | PimCommand::Range { .. } | PimCommand::ContactPhoto { .. } => return Some(command),
         PimCommand::Invitation { folder, uid, index } => {
             let zones = w.zone_rules();
             w.tell(local::invitation(&store, account, &folder, uid, index, &*zones));
@@ -432,9 +437,23 @@ pub(crate) fn handle<W: PimWorker>(w: &mut W, command: PimCommand) {
     match take_local(w, command) {
         Some(PimCommand::Sync) => sync(w),
         Some(PimCommand::Range { from, to }) => range(w, from, to),
+        Some(PimCommand::ContactPhoto { id }) => contact_photo(w, id),
         Some(_) => {}
         None => flush(w),
     }
+}
+
+/// A contact's photo, for the sender pictures: told back with [`Event::ContactPhoto`] alone (a
+/// failure is not an error the user hears of). Only for a contact the cache has, and only when
+/// the provider lets MailALM read the contacts.
+fn contact_photo<W: PimWorker>(w: &mut W, id: String) {
+    let known = w.cache().contacts().iter().any(|c| c.remote.id == id);
+    let result = if !known || !w.allowed(Part::Contacts) {
+        Ok(None)
+    } else {
+        w.contact_photo(&id).map_err(|e| w.explain(&e))
+    };
+    w.tell(Event::ContactPhoto { account: w.who(), id, result });
 }
 
 /// Sends the waiting changes, then syncs again if the provider refused one (the cache shows what

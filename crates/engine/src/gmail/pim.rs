@@ -176,4 +176,14 @@ impl PimWorker for Gmail {
     fn contacts(&mut self) -> Result<Vec<Contact>, NetError> {
         self.gcall(|g| g.contacts())
     }
+
+    /// The photo address the People API gave for this contact, read from the cache, fetched
+    /// without the account's token (`mailalm_net::google::contact_photo`).
+    fn contact_photo(&mut self, id: &str) -> Result<Option<Vec<u8>>, NetError> {
+        let url = self.store.contacts().into_iter().find(|c| c.remote.id == id).map(|c| c.photo_url).unwrap_or_default();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        mailalm_net::google::contact_photo(&url).map(Some)
+    }
 }

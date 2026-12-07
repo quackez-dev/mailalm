@@ -141,6 +141,10 @@ impl PimWorker for Fake {
     fn contacts(&mut self) -> Result<Vec<Contact>, NetError> {
         Ok(vec![Contact { name: "Zoe".into(), emails: vec!["zoe@studio.example".into()], ..Contact::default() }])
     }
+    fn contact_photo(&mut self, id: &str) -> Result<Option<Vec<u8>>, NetError> {
+        self.calls.push(format!("photo {id}"));
+        if self.online { Ok(Some(b"JPG!".to_vec())) } else { self.offline() }
+    }
 }
 
 fn new_event(title: &str) -> Box<CalendarEvent> {
@@ -322,4 +326,26 @@ fn uids_and_keys_are_new_each_time() {
     let (a, b) = window(1_795_600_000);
     assert_eq!(a % 86_400, 0);
     assert_eq!(b - a, PAST + FUTURE);
+}
+
+/// A contact's photo is asked of the provider only for a contact the cache has; the answer is
+/// told back as such, a failure included, never as an error the user hears of.
+#[test]
+fn a_contact_photo_is_asked_only_for_a_cached_contact() {
+    let mut w = Fake::new("contact-photo");
+    let zoe = Contact { remote: Remote::new("C1", "v1"), name: "Zoe".into(), emails: vec!["zoe@studio.example".into()], ..Contact::default() };
+    w.store.save_contacts(&[zoe]).expect("contacts");
+    let photo = |w: &Fake| {
+        w.told.borrow().iter().rev().find_map(|e| if let Event::ContactPhoto { id, result, .. } = e { Some((id.clone(), result.clone())) } else { None })
+    };
+    handle(&mut w, PimCommand::ContactPhoto { id: "C9".into() });
+    assert_eq!(photo(&w), Some(("C9".to_owned(), Ok(None))));
+    assert!(w.calls.is_empty(), "not a contact of the cache: nothing asked");
+    handle(&mut w, PimCommand::ContactPhoto { id: "C1".into() });
+    assert!(matches!(photo(&w), Some((id, Err(_))) if id == "C1"), "offline");
+    w.online = true;
+    handle(&mut w, PimCommand::ContactPhoto { id: "C1".into() });
+    assert_eq!(photo(&w), Some(("C1".to_owned(), Ok(Some(b"JPG!".to_vec())))));
+    assert_eq!(w.calls, ["photo C1", "photo C1"]);
+    assert!(w.errors().is_empty(), "{:?}", w.errors());
 }
