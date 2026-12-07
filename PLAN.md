@@ -217,7 +217,14 @@ clic.
 ## 7. Agenda, rappels, réunions et tâches
 
 - Vues jour, semaine de travail, semaine, mois, liste (agenda). Plusieurs agendas par compte, affichés ensemble
-  ou séparément, aux couleurs de leur compte.
+  ou séparément ; les agendas cochés sont gardés d'un démarrage à l'autre.
+- Blocs comme eM Client (décision du 2026-12-07) : remplis de la couleur de leur agenda, une barre à gauche de la
+  couleur du compte ; heures, icônes (série, rappel, réunion en ligne, invités), lieu ou lien, organisateur et
+  invités selon la hauteur. Les vues jour et semaine s'ouvrent sur 7 h – 17 h ajustées à la hauteur. Les lieux
+  de travail Google (`workingLocation`, « Office ») ne sont pas affichés.
+- Un clic : le panneau de détails (Rejoindre, lien visible, heure et série, lieu, rappel, organisateur,
+  participants et réponses, ta réponse, Ouvrir). Double-clic : la fenêtre de l'événement, ouverte à l'occurrence
+  cliquée, commandes en haut comme eM Client, en lecture seule pour un invité.
 - Événements : récurrence, fuseaux horaires, lieu, description riche, pièces jointes, disponibilité (occupé,
   libre, provisoire, absent).
 - **Rappels** comme eM Client : fenêtre de rappels avec « Reporter » (5 min à 1 semaine) et « Ignorer »,
@@ -347,7 +354,8 @@ D'après la capture fournie (MailCraft), avec une identité propre à MailALM :
 
 - **anglais par défaut, français en option** (décision Q11) ; les maquettes sont en anglais ;
 - **deux lignes en haut** (décision du 2026-11-22, pas de ruban à onglets) :
-  - une fine barre de titre : nom de la vue, synchronisation (↻), réglages (⚙), boutons de fenêtre. **Pas de menu
+  - une fine barre de titre : nom de la vue, réglages (⚙), boutons de fenêtre (la synchronisation « Sync », F9,
+    est passée le 2026-12-07 dans la ligne de commandes de chaque vue, après « New »). **Pas de menu
     ☰** : toute la configuration passe par ⚙ (comptes, apparence, import et export, langue, aide et « À propos »
     sont des sections des réglages). Imprimer est dans ⋯ de la ligne de commandes ; « travailler hors ligne » est
     dans la barre d'état ;
