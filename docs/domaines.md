@@ -141,6 +141,39 @@ Aucun nouveau domaine.
 - **Messages HTML** : convertis en mise en page interne par MailALM (pas de moteur web) ; ni script, ni
   formulaire, ni CSS distant, ni cadre. Les images jointes au message (`cid:`) s'affichent sans réseau.
 
+## Images des expéditeurs (décision du 2026-12-07)
+
+| Domaine | Port | Protocole | Quand |
+|---|---|---|---|
+| résolveur DNS de Windows (celui que Windows est réglé pour utiliser) | celui de Windows | DNS, enregistrements TXT seulement (`DnsQuery_W`, sans fichier `hosts`, NetBIOS ni multidiffusion) | Un expéditeur s'affiche (liste, volet de lecture, popup) et **son domaine a réussi DMARC** dans un message lu : `_dmarc.<domaine>`, sinon `_dmarc.<domaine organisationnel>` ; puis, si la politique est `quarantine` ou `reject` à 100 %, `default._bimi.<domaine>`, sinon `default._bimi.<domaine organisationnel>`. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
+| **domaine choisi par le domaine expéditeur** (adresse `l=` de son enregistrement BIMI) | 443 (TLS) | HTTPS, une requête `GET` | Le logo SVG du domaine ci-dessus, s'il en publie un : 32 Ko au plus |
+| `graph.microsoft.com` (déjà listé) | 443 (TLS) | HTTPS, `GET /me/contacts/{id}/photo/$value` | Compte Outlook : l'expéditeur affiché est un de vos contacts ; une fois par contact, puis après 7 jours |
+| `*.googleusercontent.com` (en général `lh3.googleusercontent.com`) | 443 (TLS) | HTTPS, une requête `GET` **sans jeton** | Compte Gmail : l'expéditeur affiché est un de vos contacts qui a sa propre photo (adresse donnée par l'API People, champ `photos`, déjà sur `people.googleapis.com`) ; une fois par contact, puis après 7 jours |
+
+- **Activé par défaut**, désactivable dans Réglages, Sécurité : rien n'est alors cherché, affiché ni écrit.
+- **DMARC d'abord** : seul un domaine dont un message a réussi DMARC, selon l'en-tête `Authentication-Results`
+  que le fournisseur du compte a ajouté, est cherché (liste gardée 180 jours dans
+  `%LOCALAPPDATA%\MailALM\cache\senders\dmarc.json`). Le logo ne s'affiche jamais pour un message dont le propre
+  DMARC n'a pas réussi, ni dans Indésirables ; un message qui échoue à DMARC n'affiche aucune image, pas même la
+  photo d'un contact. Un message pas encore ouvert (liste, popup) montre le logo d'un domaine qui a réussi : une
+  usurpation devrait alors avoir passé un fournisseur qui n'applique pas la politique `quarantine` ou `reject`
+  exigée.
+- **Le logo** : `https://` seulement, en TLS vérifié ; une adresse IP, `localhost` ou un nom du réseau local est
+  refusé avant tout envoi ; une redirection n'est pas suivie ; seule une réponse `200` est gardée. La requête ne
+  porte que `Host`, `User-Agent: MailALM/<version>` et `Accept: image/svg+xml` : ni cookie, ni `Referer`, ni
+  identifiant. Ce qui revient est lu comme hostile, par le lecteur SVG de MailALM (`apps/mailalm/src/svg.rs`) :
+  ni script, ni texte, ni image, ni `use`, ni filtre, ni référence externe, aucune entité développée ; éléments,
+  profondeur, attributs, commandes de tracé et formes plafonnés ; dessiné sur 96 pixels. Le certificat de marque
+  (`a=`) n'est pas lu.
+- **Ce que le domaine apprend** : son serveur DNS voit la question (posée par le résolveur de Windows, pas par le
+  PC directement en général) ; le serveur du logo voit l'adresse IP du PC et l'heure, une fois par semaine au
+  plus, jamais quel message ni quel destinataire (l'adresse du logo est la même pour tous).
+- **Photos des contacts** : vos propres contacts seulement, par votre compte (Graph avec votre jeton), ou à
+  l'adresse que Google donne pour la photo du contact (sans jeton : l'adresse suffit). 4 Mo au plus, PNG, JPEG ou
+  GIF reconnus par leur contenu, décodés avec limites, réduits à 96 pixels.
+- **Cache** : les images, réduites, dans `cache\senders\logos\` et `cache\<compte>\photos\` (effacées avec le
+  compte).
+
 ## Phase 8 : règles, report, recherche, désabonnement
 
 | Domaine | Port | Protocole | Quand |

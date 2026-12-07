@@ -306,6 +306,22 @@ clic.
   - détection des domaines sosies (homoglyphes, IDN) ;
   - seuls `http`, `https` et `mailto` sont acceptés.
 - Bandeau d'alerte pour un expéditeur qui échoue à DMARC.
+- **Images des expéditeurs** (décision du 2026-12-07) : à la place des initiales (liste, volet de lecture,
+  popup), la photo du contact dans les contacts de l'utilisateur, sinon le logo BIMI du domaine de l'expéditeur.
+  - Photo d'un contact : Graph `GET /me/contacts/{id}/photo/$value` (compte Outlook) ; la photo propre d'un
+    contact Google (champ `photos` de l'API People, jamais la lettre générée), sur `*.googleusercontent.com`.
+    4 Mo au plus, PNG, JPEG ou GIF reconnus par leur contenu, décodés avec limites, réduits à 96 pixels.
+  - Logo BIMI : cherché **seulement pour un domaine dont un message a réussi DMARC** selon l'en-tête
+    `Authentication-Results` du fournisseur, et seulement si sa politique DMARC est appliquée (`quarantine` ou
+    `reject`, `pct=100`), comme BIMI l'exige. Jamais pour un message dont le propre DMARC n'a pas réussi, ni dans
+    Indésirables. `a=` (certificat de marque) n'est pas lu : le logo n'est jamais présenté comme une marque
+    vérifiée.
+  - Un message qui échoue à DMARC (bandeau rouge) n'affiche aucune image, pas même la photo d'un contact.
+  - Requêtes DNS TXT (`_dmarc.<domaine>`, `default._bimi.<domaine>`, puis ceux du domaine organisationnel) par le
+    résolveur de Windows (`DnsQuery_W`) ; logo SVG `https://` de 32 Ko au plus, sans cookie ni `Referer`, lu par le
+    lecteur SVG de MailALM (sous-ensemble plafonné : ni script, ni texte, ni image, ni référence externe).
+  - Cache sur le PC : 7 jours, 1 jour après un échec. Désactivable dans Réglages, Sécurité (activé par défaut) :
+    rien n'est alors cherché, affiché ni écrit.
 - **Désabonnement en un clic** (S4) : par `List-Unsubscribe-Post` (RFC 8058) ou par courriel, après
   confirmation. Un lien de désabonnement web n'est jamais suivi automatiquement : il s'ouvre dans le navigateur,
   après confirmation, comme tout lien.
@@ -318,6 +334,8 @@ clic.
 - Aucune télémétrie, aucune mise à jour automatique, aucun rapport de plantage envoyé.
 - Seuls les serveurs des comptes configurés et les API des fournisseurs sont contactés. La liste des domaines
   contactés est documentée (`docs/domaines.md`) et validée par l'utilisateur, comme pour les autres outils.
+  Exceptions décidées par l'utilisateur, chacune avec ses garde-fous (10.2) : les images distantes qu'il charge,
+  le désabonnement en un clic, et les images des expéditeurs (DNS et logo BIMI d'un domaine qui a réussi DMARC).
 
 ## 11. Serveur MCP (décision Q12)
 
