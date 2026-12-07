@@ -54,6 +54,10 @@ pub struct Settings {
     /// The new-mail popup (Settings, Notifications).
     #[serde(default)]
     pub popup: Popup,
+    /// The calendars unticked in the calendar's folder pane (account, calendar id): they stay
+    /// hidden the next time MailALM opens.
+    #[serde(default)]
+    pub hidden_calendars: Vec<(AccountId, String)>,
 }
 
 /// The new-mail popup, as eM Client's: on by default.
@@ -139,6 +143,7 @@ impl Settings {
         self.accounts.retain(|a| a.id != id);
         self.writing.retain(|w| w.account != id);
         self.mcp_hidden.retain(|a| *a != id);
+        self.hidden_calendars.retain(|(a, _)| *a != id);
         // A search kept for this account alone has nothing left to search.
         self.saved_searches.retain(|s| s.accounts != mailalm_model::SearchScope::Accounts(vec![id]));
         for s in &mut self.saved_searches {

@@ -131,6 +131,7 @@ impl Pim {
         if look::primary(ui, true, Some(Icon::Plus), tr("New task")).clicked() {
             self.new_task(cx, None);
         }
+        self.sync_button(ui);
         look::separator(ui);
         look::check(ui, &mut self.tasks.show_done, tr("Show completed tasks"));
     }

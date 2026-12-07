@@ -286,6 +286,7 @@ impl MailApp {
             in_window: false,
             window_removed: Vec::new(),
         };
+        app.pim.calendar.set_hidden(&app.settings.hidden_calendars);
         // MCP access left on when MailALM was last closed listens again.
         if mcp_on {
             app.start_mcp();
@@ -901,6 +902,10 @@ impl MailApp {
         if new_task && !self.ws.accounts().is_empty() {
             self.new_task();
         }
+        // F9: send and receive all (as eM Client's), on every page.
+        if ctx.input(|i| i.key_pressed(Key::F9)) && !self.ws.accounts().is_empty() {
+            self.sync_all();
+        }
         if ctx.egui_wants_keyboard_input() || self.page != Page::Mail || self.form.is_some() || self.review.is_some() {
             return;
         }
@@ -983,14 +988,8 @@ impl MailApp {
                             self.page = if self.page == Page::Settings { Page::Mail } else { Page::Settings };
                             self.create_menu = None;
                         }
-                        ui.add_space(10.0);
-                        if title_button(ui, Icon::Refresh, small, 16.0, 1.8, hover, tr("Send and receive all")).clicked() {
-                            let ids: Vec<AccountId> = self.ws.accounts().iter().map(|a| a.id).collect();
-                            for id in ids {
-                                self.engine.send(id, Command::SyncAll);
-                            }
-                            self.say(tr("Checking every account for new mail…"));
-                        }
+                        // The user's choice (2026-12-07): "Send and receive all" is in the command
+                        // bar, after "New", as eM Client's Refresh.
                         ui.add_space(10.0);
                         ui.centered_and_justified(|ui| {
                             ui.add(egui::Label::new(RichText::new(title).color(t::title_text().gamma_multiply(0.92)).size(12.0)).selectable(false).truncate());
@@ -1023,6 +1022,11 @@ fn separator(ui: &mut Ui) {
 }
 
 /// A command of the bar: its 16-point icon and its label, flat until hovered.
+/// "Sync" of the command bar, after "New" (every page has it there).
+pub fn sync_button(ui: &mut Ui) -> Response {
+    tool(ui, Icon::Refresh, tr("Sync")).on_hover_text(tr("Send and receive all accounts (F9)"))
+}
+
 fn tool(ui: &mut Ui, icon: Icon, label: &str) -> Response {
     ui.add(Button::new((icons::atom_sized(icon, 16.0), RichText::new(label).color(t::text()))).frame_when_inactive(false).gap(6.0))
 }
@@ -1080,12 +1084,18 @@ impl MailApp {
                     if let Page::Pim(p) = self.page {
                         let cx = Ctx { ws: &self.ws, engine: &self.engine };
                         self.pim.commands(ui, p, &cx);
+                        if std::mem::take(&mut self.pim.sync_asked) {
+                            self.sync_all();
+                        }
                         return;
                     }
                     // The mockup's toolbar: 4 points between commands, 7 x 9 inside them.
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.spacing_mut().button_padding = vec2(9.0, 7.0);
                     self.new_mail_button(ui);
+                    if sync_button(ui).clicked() {
+                        self.sync_all();
+                    }
                     separator(ui);
                     if tool(ui, Icon::Reply, tr("Reply")).clicked() {
                         self.reply(false, false);
@@ -1118,6 +1128,15 @@ impl MailApp {
                     self.search_bar(ui, width);
                 });
             });
+    }
+
+    /// Sends what waits and checks every account for new mail, calendars, tasks and contacts.
+    fn sync_all(&mut self) {
+        let ids: Vec<AccountId> = self.ws.accounts().iter().map(|a| a.id).collect();
+        for id in ids {
+            self.engine.send(id, Command::SyncAll);
+        }
+        self.say(tr("Checking every account for new mail…"));
     }
 
     /// "New mail", with the focused account's name under it, and its arrow. Its width follows its
@@ -1483,6 +1502,13 @@ impl MailApp {
         if let Page::Pim(p) = self.page {
             let cx = Ctx { ws: &self.ws, engine: &self.engine };
             self.pim.sidebar(ui, p, &cx);
+            // The calendars ticked are kept for the next start.
+            if std::mem::take(&mut self.pim.calendar.hidden_changed) {
+                self.settings.hidden_calendars = self.pim.calendar.hidden_list();
+                if let Err(e) = self.settings.save() {
+                    self.warn(e);
+                }
+            }
             return;
         }
         if self.ws.accounts().is_empty() {

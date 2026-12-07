@@ -124,6 +124,8 @@ pub struct CalendarView {
     /// The month the small calendar of the folder pane shows (its first day), when the user
     /// moved it; else the month of the days shown.
     mini: Option<i64>,
+    /// The calendars shown or hidden changed: the app saves them in its settings.
+    pub hidden_changed: bool,
 }
 
 impl Default for CalendarView {
@@ -143,6 +145,7 @@ impl Default for CalendarView {
             busy: Vec::new(),
             busy_key: None,
             scrolled: false,
+            hidden_changed: false,
         }
     }
 }
@@ -282,6 +285,19 @@ fn find<'a>(data: &'a BTreeMap<AccountId, AccountPim>, sel: &Selected) -> Option
 }
 
 impl CalendarView {
+    /// The calendars hidden, as the settings keep them.
+    pub fn set_hidden(&mut self, hidden: &[(AccountId, String)]) {
+        self.hidden = hidden.iter().cloned().collect();
+        self.hidden_rev += 1;
+    }
+
+    /// The calendars hidden, for the settings, in a stable order.
+    pub fn hidden_list(&self) -> Vec<(AccountId, String)> {
+        let mut out: Vec<(AccountId, String)> = self.hidden.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
     /// The first local day shown and how many.
     fn days(&self) -> (i64, i64) {
         match self.mode {
@@ -473,6 +489,7 @@ impl Pim {
         if look::primary(ui, true, Some(Icon::Plus), tr("New event")).clicked() {
             new = Some(false);
         }
+        self.sync_button(ui);
         if look::flat(ui, true, Some(Icon::Video), tr("New meeting")).clicked() {
             new = Some(true);
         }
@@ -542,6 +559,7 @@ impl Pim {
                             self.calendar.hidden.insert(key.clone());
                         }
                         self.calendar.hidden_rev += 1;
+                        self.calendar.hidden_changed = true;
                     }
                 });
             }

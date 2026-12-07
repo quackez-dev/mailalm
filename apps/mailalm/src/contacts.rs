@@ -29,6 +29,7 @@ impl Pim {
     /// The search, in the command bar.
     pub fn contacts_commands(&mut self, ui: &mut Ui) {
         ui.label(RichText::new(tr("Contacts")).font(fonts::bold(15.0)).color(t::text()));
+        self.sync_button(ui);
         look::separator(ui);
         // The search box of the mockups: a magnifier, the field, on the second panel colour.
         Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin { left: 10, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {

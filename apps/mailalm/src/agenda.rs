@@ -21,6 +21,7 @@ use crate::calendar::CalendarView;
 use crate::contacts::ContactsView;
 use crate::event_window::EventEditor;
 use crate::i18n::tr;
+use crate::icons::Icon;
 use crate::invitation::InvitationState;
 use crate::mailbox::{Mailboxes, MessageKey};
 use crate::reminders::Reminders;
@@ -126,6 +127,8 @@ pub struct Pim {
     pub notices: Vec<(String, bool)>,
     /// A message to write to someone (from the contacts page): the account and the person.
     pub compose_to: Option<(AccountId, Person)>,
+    /// "Sync" was clicked in a page's commands: the app sends and receives all.
+    pub sync_asked: bool,
 }
 
 impl Pim {
@@ -163,6 +166,13 @@ impl Pim {
         }
         self.generation += 1;
         None
+    }
+
+    /// "Sync", after a page's "New" (as the mail page has it).
+    pub fn sync_button(&mut self, ui: &mut egui::Ui) {
+        if look::flat(ui, true, Some(Icon::Refresh), tr("Sync")).on_hover_text(tr("Send and receive all accounts (F9)")).clicked() {
+            self.sync_asked = true;
+        }
     }
 
     /// A page's commands, in the command bar.
