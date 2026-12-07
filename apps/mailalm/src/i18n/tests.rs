@@ -50,8 +50,10 @@ fn keys_in_code() -> Vec<(String, String)> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     sources(&manifest.join("src"), &mut files);
-    // The rich-text editor's toolbar uses this table through `mailalm_compose::set_translator`.
+    // The rich-text editor's toolbar and the reading pane's HTML view use this table through
+    // `mailalm_compose::set_translator`.
     files.push(manifest.join("../../crates/compose/src/widget.rs"));
+    files.push(manifest.join("../../crates/compose/src/html_reader.rs"));
     let mut keys = Vec::new();
     for file in files {
         // This module's own texts are examples, not keys.

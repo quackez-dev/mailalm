@@ -851,6 +851,7 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("Select a message first.", "Sélectionnez d'abord un message."),
     ("Select a message in {list}", "Sélectionnez un message dans {list}"),
     ("Select a message of an account first.", "Sélectionnez d'abord un message d'un compte."),
+    ("Select all", "Tout sélectionner"),
     ("Select messages of one account to move them to one of its folders.", "Sélectionnez des messages d'un seul compte pour les déplacer dans un de ses dossiers."),
     ("Select only one message to answer or forward it.", "Sélectionnez un seul message pour y répondre ou le transférer."),
     ("Selected time", "Moment choisi"),

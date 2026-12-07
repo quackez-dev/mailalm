@@ -4,7 +4,7 @@
 //! tracking picture (one the message declares 2 pixels wide or high or less, or hides, or whose
 //! address is a known tracker's), with no cookie and no `Referer` ([`mailalm_net::fetch_picture`]).
 //! What comes back is a PNG, JPEG or GIF by its content, at most 16384 pixels a side and 40
-//! megapixels, decoded with those limits by the editor's widget; a picture of 2 pixels or less
+//! megapixels, decoded with those limits by the reading view; a picture of 2 pixels or less
 //! is dropped as a tracker.
 
 use std::sync::mpsc::{self, Receiver};
@@ -103,7 +103,7 @@ pub fn plan(remote: &[RemoteImage]) -> Plan {
     p
 }
 
-/// A picture fetched as the editor shows it, checked by its content: `content_id` names it.
+/// A picture fetched as the reading view shows it, checked by its content: `content_id` names it.
 pub fn checked_picture(bytes: Vec<u8>, content_id: &str) -> Result<InlineImage, String> {
     if bytes.len() > MAX_PICTURE_BYTES {
         return Err("larger than 5 MB".to_owned());
