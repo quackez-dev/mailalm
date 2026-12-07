@@ -4,14 +4,15 @@
 //! days (A3).
 //!
 //! Click an event: its details. Double-click it: its window. Double-click an empty time: a new
-//! event there. A link of an event shows its domain; it opens in the browser only on a click.
+//! event there. A link of an event shows whole in its details (its domain in its block); it opens
+//! in the browser only on a click.
 
 use std::collections::{BTreeMap, HashSet};
 
 use egui::{Align, Align2, Atom, Button, Color32, CornerRadius, Frame, Id, Layout, Margin, Painter, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use mailalm_engine::PimCommand;
 use mailalm_model::AccountId;
-use mailalm_model::pim::{BusyBlock, BusyStatus, Event as CalendarEvent, Freq, Recurrence, Response, Until, occurrences};
+use mailalm_model::pim::{BusyBlock, BusyStatus, Event as CalendarEvent, Freq, MeetingProvider, OnlineMeeting, Recurrence, Response, Until, occurrences};
 use mailalm_model::query::{civil_from_days, days_from_civil};
 
 use crate::agenda::look;
@@ -674,7 +675,9 @@ impl Pim {
             Action::Edit(sel) => {
                 if let Some((_, e)) = find(&self.data, &sel) {
                     let e = e.clone();
-                    self.edit_event(cx, sel.account, &e);
+                    // The occurrence clicked, not the series' first (the user's report,
+                    // 2026-12-07).
+                    self.edit_event(cx, sel.account, &e, Some((sel.start, sel.end)));
                 }
             }
             Action::Delete(sel) => {
@@ -1111,8 +1114,44 @@ fn list(ui: &mut Ui, view: &CalendarView, data: &BTreeMap<AccountId, AccountPim>
     });
 }
 
-/// The details of the event selected: when, where, who, its link (by its domain), and what can be
-/// done with it.
+/// An event's reminders, in minutes before its start: its own, or its calendar's when it keeps
+/// them (Google's `useDefault`).
+pub fn reminders_of(e: &CalendarEvent, calendar: Option<&mailalm_model::pim::Calendar>) -> Vec<u32> {
+    if e.reminders.is_empty() && e.default_reminders { calendar.map(|c| c.default_reminders.clone()).unwrap_or_default() } else { e.reminders.clone() }
+}
+
+/// A reminder as said: "At the start", "10 minutes before", "1 day before"…
+pub fn reminder_label(minutes: u32) -> String {
+    match minutes {
+        0 => tr("At the start").to_owned(),
+        60 => tr("1 hour before").to_owned(),
+        1440 => tr("1 day before").to_owned(),
+        10_080 => tr("1 week before").to_owned(),
+        m if m % 1440 == 0 => trf!("{count} days before", count = m / 1440),
+        m if m % 60 == 0 => trf!("{count} hours before", count = m / 60),
+        m => trf!("{count} minutes before", count = m),
+    }
+}
+
+/// The service of an online meeting, as its Join button names it: Google Meet, Microsoft Teams,
+/// or its link's domain.
+pub fn meeting_service(o: &OnlineMeeting) -> String {
+    match o.provider {
+        MeetingProvider::Meet => "Google Meet".to_owned(),
+        MeetingProvider::Teams => "Microsoft Teams".to_owned(),
+        MeetingProvider::Link => link_domain(&o.url).unwrap_or_default(),
+    }
+}
+
+/// A person as shown: their name, else their address.
+fn who(a: &mailalm_model::pim::Attendee) -> &str {
+    if a.name.trim().is_empty() { &a.email } else { &a.name }
+}
+
+/// The details of the event selected, as the mockup lays them out (the user's choice,
+/// 2026-12-07): its account and calendar; its title; Join (its online meeting); when and how it
+/// repeats; its meeting's link, shown; its place; its reminder and how it shows; its organizer;
+/// its participants and their answers; the user's answer; its notes; Open and Delete.
 fn details(ui: &mut Ui, data: &BTreeMap<AccountId, AccountPim>, cx: &Ctx<'_>, sel: &Selected, confirm_delete: &mut bool, actions: &mut Vec<Action>) {
     let Some((d, e)) = find(data, sel) else {
         ui.label(RichText::new(tr("This event is no longer in the calendar.")).color(t::faint()));
@@ -1124,8 +1163,11 @@ fn details(ui: &mut Ui, data: &BTreeMap<AccountId, AccountPim>, cx: &Ctx<'_>, se
     let cal = d.calendar(&e.calendar);
     ScrollArea::vertical().id_salt("mailalm-calendar-details-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            look::dot(ui, calendar_color(cx, sel.account, cal), 8.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (bar, _) = ui.allocate_exact_size(vec2(3.0, 14.0), Sense::hover());
+            ui.painter().rect_filled(bar, 2.0, cx.color(sel.account));
+            let (sw, _) = ui.allocate_exact_size(vec2(9.0, 14.0), Sense::hover());
+            ui.painter().rect_filled(Rect::from_center_size(sw.center(), Vec2::splat(9.0)), 3.0, calendar_color(cx, sel.account, cal));
             ui.label(RichText::new(format!("{} · {}", cx.name(sel.account), cal.map_or(tr("Calendar"), |c| c.name.as_str()))).size(12.0).color(t::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if look::icon_button(ui, Icon::Close, 26.0, 15.0, tr("Close")).clicked() {
@@ -1136,54 +1178,89 @@ fn details(ui: &mut Ui, data: &BTreeMap<AccountId, AccountPim>, cx: &Ctx<'_>, se
         ui.add_space(4.0);
         ui.add(egui::Label::new(RichText::new(if e.title.is_empty() { tr("(no title)") } else { e.title.as_str() }).font(fonts::semibold(18.0)).color(t::text())).wrap());
         ui.add_space(8.0);
+        // Join: the meeting's link opens in the browser, on a click only.
+        if let Some(o) = e.online.as_ref().filter(|o| !o.url.is_empty()) {
+            if look::primary(ui, true, Some(Icon::Video), &trf!("Join {service}", service = meeting_service(o))).on_hover_text(o.url.as_str()).clicked() {
+                actions.push(Action::Open(o.url.clone()));
+            }
+            ui.add_space(8.0);
+        }
+
         let mut when = time::span(sel.start, sel.end, e.all_day);
         if let Some(r) = &e.recurrence {
             when = format!("{when}\n{}", repeat_text(r));
-        } else if e.recurrence_id.is_some() {
+        } else if e.recurrence_id.is_some() || e.series.is_some() {
             when = format!("{when}\n{}", tr("One occurrence of a series"));
         }
         info_row(ui, Icon::Clock, &when);
-        if !e.location.is_empty() {
+        if let Some(o) = &e.online {
+            if o.url.is_empty() {
+                info_row(ui, Icon::Video, tr("Online meeting: the link is being made by the provider."));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                    icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(15.0)), Icon::Video, t::muted());
+                    let shown = o.url.split_once("://").map_or(o.url.as_str(), |(_, rest)| rest);
+                    if ui.add(egui::Label::new(RichText::new(shown).size(13.0).color(t::accent_text()).underline()).sense(Sense::click()).selectable(false).wrap()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Open in the browser")).clicked() {
+                        actions.push(Action::Open(o.url.clone()));
+                    }
+                });
+                ui.add_space(2.0);
+            }
+        }
+        if e.location.trim().is_empty() {
+            info_row_faint(ui, Icon::Pin, tr("No location"));
+        } else {
             info_row(ui, Icon::Pin, &e.location);
         }
-        if let Some(o) = &e.online {
-            match link_domain(&o.url) {
-                Some(domain) => {
-                    info_row(ui, Icon::Video, &trf!("Online meeting at {domain}", domain = domain));
-                    ui.horizontal(|ui| {
-                        ui.add_space(24.0);
-                        if look::outline(ui, true, Some(Icon::External), tr("Open in the browser")).on_hover_text(o.url.as_str()).clicked() {
-                            actions.push(Action::Open(o.url.clone()));
-                        }
-                    });
+        let reminders = reminders_of(e, cal);
+        let reminder = if reminders.is_empty() { tr("No reminder").to_owned() } else { reminders.iter().map(|m| reminder_label(*m)).collect::<Vec<_>>().join(", ") };
+        info_row(ui, Icon::Bell, &format!("{reminder} · {}", trf!("Shows as: {status}", status = busy_label(e.busy))));
+        if let Some(o) = e.organizer.as_ref().filter(|_| e.is_meeting()) {
+            let text = if o.name.trim().is_empty() { format!("{} · {}", o.email, tr("Organizer")) } else { format!("{} · {}\n{}", o.name, tr("Organizer"), o.email) };
+            info_row(ui, Icon::User, &text);
+        }
+        // The participants: the organizer first (when the provider doesn't list them), then
+        // the guests, each with their answer.
+        let mut people: Vec<&mailalm_model::pim::Attendee> = Vec::new();
+        if let Some(o) = e.organizer.as_ref().filter(|o| !e.attendees.is_empty() && !e.attendees.iter().any(|a| a.is(&o.email))) {
+            people.push(o);
+        }
+        people.extend(e.attendees.iter());
+        if !people.is_empty() {
+            let count = |r: Response| people.iter().filter(|a| a.response == r).count();
+            let (yes, maybe, no, waiting) = (count(Response::Accepted), count(Response::Tentative), count(Response::Declined), count(Response::NeedsAction));
+            let mut parts = Vec::new();
+            for (n, text) in [(yes, tr("{count} yes")), (maybe, tr("{count} maybe")), (no, tr("{count} no")), (waiting, tr("{count} waiting"))] {
+                if n > 0 {
+                    parts.push(text.replace("{count}", &n.to_string()));
                 }
-                None => info_row(ui, Icon::Video, tr("Online meeting: the link is being made by the provider.")),
             }
-        }
-        info_row(ui, Icon::Calendar, &trf!("Shows as: {status}", status = busy_label(e.busy)));
-        if let Some(o) = &e.organizer {
-            info_row(ui, Icon::User, &trf!("Organizer: {organizer}", organizer = if o.name.is_empty() { o.email.clone() } else { format!("{} <{}>", o.name, o.email) }));
-        }
-        if !e.attendees.is_empty() {
-            info_row(ui, Icon::Users, &trf!("{count} guests", count = e.attendees.len()));
-            for a in e.attendees.iter().take(30) {
-                let who = if a.name.is_empty() { a.email.clone() } else { format!("{} <{}>", a.name, a.email) };
+            info_row(ui, Icon::Users, &format!("{} · {}", trf!("{count} participants", count = people.len()), parts.join(", ")));
+            let organizer = e.organizer.as_ref().map(|o| o.email.as_str()).unwrap_or_default();
+            for a in people.iter().take(30) {
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     look::dot(ui, response_color(a.response), 7.0);
-                    ui.add(egui::Label::new(RichText::new(format!("{who} — {}", response_label(a.response))).size(12.0)).wrap());
+                    let role = if a.is(organizer) { format!(" · {}", tr("Organizer")) } else { String::new() };
+                    ui.add(egui::Label::new(RichText::new(format!("{}{role}", who(a))).size(12.0).color(t::text())).wrap()).on_hover_text(a.email.as_str());
+                    ui.label(RichText::new(response_label(a.response)).size(12.0).color(t::faint()));
                 });
             }
-            if e.attendees.len() > 30 {
+            if people.len() > 30 {
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
-                    ui.label(RichText::new(trf!("… and {count} more", count = e.attendees.len() - 30)).size(12.0).color(t::faint()));
+                    ui.label(RichText::new(trf!("… and {count} more", count = people.len() - 30)).size(12.0).color(t::faint()));
                 });
             }
         }
         let can_edit = cal.is_some_and(|c| c.can_edit);
         if let Some(mine) = e.my_response.filter(|_| !e.is_organizer && can_edit) {
             ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
             ui.label(RichText::new(trf!("Your answer: {response}", response = response_label(mine))).font(fonts::semibold(13.0)));
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -1199,15 +1276,15 @@ fn details(ui: &mut Ui, data: &BTreeMap<AccountId, AccountPim>, cx: &Ctx<'_>, se
         if !e.description.trim().is_empty() {
             ui.add_space(10.0);
             ui.separator();
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(&e.description).size(13.0)).selectable(true).wrap());
         }
         ui.add_space(12.0);
         ui.separator();
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if can_edit && (e.is_organizer || !e.is_meeting()) && look::outline(ui, true, None, tr("Edit…")).clicked() {
+            if look::outline(ui, true, Some(Icon::External), tr("Open")).on_hover_text(tr("Open the event in its window (or double-click it)")).clicked() {
                 actions.push(Action::Edit(sel.clone()));
             }
             if can_edit && look::outline(ui, true, Some(Icon::Trash), tr("Delete…")).clicked() {
@@ -1238,6 +1315,17 @@ fn details(ui: &mut Ui, data: &BTreeMap<AccountId, AccountPim>, cx: &Ctx<'_>, se
             });
         }
     });
+}
+
+/// A line of an event's details in faint text (what it lacks: "No location").
+fn info_row_faint(ui: &mut Ui, icon: Icon, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(15.0)), icon, t::faint());
+        ui.label(RichText::new(text).size(13.0).color(t::faint()));
+    });
+    ui.add_space(2.0);
 }
 
 /// A line of an event's details: an icon (16, muted) and its text, wrapped.

@@ -9,14 +9,14 @@ use egui::{Align, Align2, Color32, ComboBox, Frame, Id, Layout, Margin, Rect, Ri
 use mailalm_engine::PimCommand;
 use mailalm_engine::agenda::{self, Clash, Source};
 use mailalm_model::pim::{
-    Attendee, BusyStatus, Event as CalendarEvent, Freq, MAX_LINE, MAX_TEXT, MeetingProvider, OnlineMeeting, Recurrence, Until, clean_line, clean_text, local_time, parse_date, utc_time,
+    Attendee, AttendeeKind, BusyStatus, Event as CalendarEvent, Freq, MAX_LINE, MAX_TEXT, MeetingProvider, OnlineMeeting, Recurrence, Response, Until, clean_line, clean_text, local_time, parse_date, utc_time,
 };
 use mailalm_model::{AccountId, Person, Provider};
 
 use crate::agenda::look::{self, Lead};
-use crate::agenda::{CalendarChoice, Ctx, Pim, choices, link_domain, sources};
+use crate::agenda::{CalendarChoice, Ctx, Pim, choices, link_domain, open_link, sources};
 use crate::autocomplete;
-use crate::calendar::{busy_label, repeat_text};
+use crate::calendar::{busy_label, meeting_service, reminder_label, repeat_text, response_color, response_label};
 use crate::fonts;
 use crate::i18n::{tr, tr_key, trf};
 use crate::icons::{self, Icon};
@@ -77,6 +77,8 @@ pub enum EditorAction {
     Close,
     Save(AccountId, Box<CalendarEvent>, bool),
     Delete(AccountId, Box<CalendarEvent>, bool),
+    /// The user, a guest, answers the invitation (the window stays open).
+    Respond(AccountId, Box<CalendarEvent>, Response),
 }
 
 /// One event being planned or changed, in its window.
@@ -86,6 +88,11 @@ pub struct EventEditor {
     calendar: String,
     /// The event as it was, when changing one.
     original: Option<CalendarEvent>,
+    /// The occurrence opened, when the event is a series opened from one of its occurrences: its
+    /// start and end. The fields show it; saving moves the whole series by as much as it moved.
+    occurrence: Option<(i64, i64)>,
+    /// The reminders of the event's calendar, for "the calendar's own" (Google).
+    calendar_reminders: Vec<u32>,
     title: String,
     all_day: bool,
     start_date: String,
@@ -133,6 +140,8 @@ impl EventEditor {
             account: choice.account,
             calendar: choice.calendar.clone(),
             original: None,
+            occurrence: None,
+            calendar_reminders: Vec::new(),
             title: String::new(),
             all_day: false,
             start_date: String::new(),
@@ -172,12 +181,17 @@ impl EventEditor {
         ed
     }
 
-    /// The window of an event of `account`.
-    fn edit(id: u64, account: AccountId, e: &CalendarEvent) -> EventEditor {
+    /// The window of an event of `account`, opened from its occurrence `at` (start, end) when it
+    /// is a series (the occurrence clicked, not the series' first: the user's report,
+    /// 2026-12-07); `calendar_reminders` are its calendar's own reminders.
+    fn edit(id: u64, account: AccountId, e: &CalendarEvent, at: Option<(i64, i64)>, calendar_reminders: Vec<u32>) -> EventEditor {
         let choice = CalendarChoice { account, calendar: e.calendar.clone(), label: String::new(), provider: Provider::Gmail, address: String::new() };
         let mut ed = EventEditor::blank(id, &choice);
         ed.zone = if e.all_day || e.time_zone.trim().is_empty() || !zones::known(&e.time_zone) { time::zone_name() } else { e.time_zone.clone() };
-        ed.set_times(e.start, e.end, e.all_day);
+        ed.occurrence = at.filter(|(s, end)| e.recurrence.is_some() && *end > *s && (*s, *end) != (e.start, e.end));
+        let (start, end) = ed.occurrence.unwrap_or((e.start, e.end));
+        ed.set_times(start, end, e.all_day);
+        ed.calendar_reminders = calendar_reminders;
         ed.title = e.title.clone();
         ed.location = e.location.clone();
         ed.description = e.description.clone();
@@ -227,6 +241,13 @@ impl EventEditor {
 
     pub fn account(&self) -> AccountId {
         self.account
+    }
+
+    /// The user answered the invitation: the window shows it.
+    fn answered(&mut self, answer: Response) {
+        if let Some(o) = &mut self.original {
+            o.my_response = Some(answer);
+        }
     }
 
     /// Whether this window shows `e` of `account`.
@@ -297,9 +318,23 @@ impl EventEditor {
         Ok((start, end))
     }
 
+    /// The times to save, from those typed: a series opened from one of its occurrences keeps
+    /// its own start and end, moved by as much as the occurrence was.
+    fn series_times(&self, (start, end): (i64, i64)) -> Result<(i64, i64), String> {
+        let (Some((at_start, at_end)), Some(o)) = (self.occurrence, self.original.as_ref()) else { return Ok((start, end)) };
+        if (start, end) == (at_start, at_end) {
+            return Ok((o.start, o.end));
+        }
+        let (a, b) = (o.start.saturating_add(start - at_start), o.end.saturating_add(end - at_end));
+        if b <= a {
+            return Err(tr("The event ends before it starts.").to_owned());
+        }
+        Ok((a, b))
+    }
+
     /// The event the fields describe.
     fn build(&self, me: &str) -> Result<CalendarEvent, String> {
-        let (start, end) = self.times()?;
+        let (start, end) = self.series_times(self.times()?)?;
         let mut e = self.original.clone().unwrap_or_else(|| CalendarEvent { calendar: self.calendar.clone(), is_organizer: true, ..CalendarEvent::default() });
         e.title = clean_line(&self.title, MAX_LINE);
         (e.start, e.end, e.all_day) = (start, end, self.all_day);
@@ -402,94 +437,123 @@ impl EventEditor {
         let provider = choice.as_ref().map(|c| c.provider);
         let me = choice.as_ref().map(|c| c.address.clone()).unwrap_or_default();
         let is_meeting_guest = self.original.as_ref().is_some_and(|o| o.is_meeting() && !o.is_organizer);
+        let can_save = choice.is_some() && !is_meeting_guest;
+        let has_guests = !self.guests.trim().is_empty();
+        let imap = matches!(provider, Some(Provider::Imap(_)));
+        let mut save: Option<bool> = None;
 
-        // The commands, at the foot: Send invitations (or Save), Save without sending (an IMAP
-        // account sends the invitations itself: the providers always do), Cancel, Delete.
-        egui::Panel::bottom(Id::unique(("mailalm-event-foot", self.id))).frame(Frame::new().fill(t::panel()).stroke(Stroke::new(1.0, t::line())).inner_margin(Margin::symmetric(24, 12))).show(ui, |ui| {
-            if is_meeting_guest {
-                ui.label(RichText::new(tr("You are a guest of this meeting: only its organizer can change it. Answer it from the calendar.")).color(t::warn()));
-                ui.add_space(6.0);
-            }
-            if self.confirm_close {
-                warn_frame(ui, |ui| {
-                    ui.label(RichText::new(tr("Close without saving? Your changes are lost.")).color(t::warn()));
-                    if look::primary(ui, true, None, tr("Close")).clicked() {
-                        action = EditorAction::Close;
-                    }
-                    if look::outline(ui, true, None, tr("Keep editing")).clicked() {
-                        self.confirm_close = false;
-                    }
-                });
-            }
-            if self.confirm_delete
-                && let Some(o) = &self.original
-            {
-                let tell = o.is_organizer && o.is_meeting();
-                warn_frame(ui, |ui| {
-                    ui.label(RichText::new(if o.recurrence.is_some() { tr("Delete this event and every occurrence of its series?") } else { tr("Delete this event?") }).color(t::warn()));
-                    if look::primary(ui, true, Some(Icon::Trash), tr("Delete")).clicked() {
-                        action = EditorAction::Delete(self.account, Box::new(o.clone()), tell);
-                    }
-                    if look::outline(ui, true, None, tr("Keep it")).clicked() {
-                        self.confirm_delete = false;
-                    }
-                });
-            }
-            if let Some(e) = &self.error {
-                ui.label(RichText::new(e.as_str()).color(t::danger()));
-                ui.add_space(4.0);
-            }
-            let can_save = choice.is_some() && !is_meeting_guest;
-            let has_guests = !self.guests.trim().is_empty();
-            let imap = matches!(provider, Some(Provider::Imap(_)));
-            let mut save: Option<bool> = None;
+        // The commands, at the top as eM Client has them (the user's choice, 2026-12-07): Save
+        // and close (or Send), the calendar, Join the meeting, the guest's answer, Delete.
+        egui::Panel::top(Id::unique(("mailalm-event-tools", self.id))).frame(Frame::new().fill(t::panel()).stroke(Stroke::new(1.0, t::line())).inner_margin(Margin::symmetric(16, 10))).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if has_guests {
-                    let label = if self.original.is_some() { tr("Save and send the update") } else { tr("Send invitations") };
-                    if look::primary(ui, can_save, Some(Icon::Send), label).clicked() {
-                        save = Some(true);
-                    }
-                    if imap && look::outline(ui, can_save, None, tr("Save without sending")).clicked() {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                if !is_meeting_guest {
+                    if has_guests {
+                        let label = if self.original.is_some() { tr("Save and send the update") } else { tr("Send invitations") };
+                        if look::primary(ui, can_save, Some(Icon::Send), label).clicked() {
+                            save = Some(true);
+                        }
+                        if imap && look::outline(ui, can_save, None, tr("Save without sending")).clicked() {
+                            save = Some(false);
+                        }
+                    } else if look::primary(ui, can_save, Some(Icon::Check), tr("Save and close")).clicked() {
                         save = Some(false);
                     }
-                } else if look::primary(ui, can_save, Some(Icon::Check), tr("Save")).clicked() {
-                    save = Some(false);
                 }
-                if look::flat(ui, true, None, tr("Cancel")).clicked() {
-                    if self.snapshot() == self.initial {
-                        action = EditorAction::Close;
-                    } else {
-                        self.confirm_close = true;
+                // The calendar it is in.
+                let color = accounts.iter().find(|a| a.id == self.account).map_or(t::muted(), |a| a.color);
+                let label = choice.as_ref().map_or_else(|| tr("(a calendar that can't be changed)").to_owned(), |c| c.label.clone());
+                Frame::new().fill(t::panel2()).corner_radius(10).inner_margin(Margin { left: 8, right: 10, top: 4, bottom: 4 }).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        look::dot(ui, color, 8.0);
+                        ui.label(RichText::new(&label).size(12.0).color(t::muted()));
+                    });
+                });
+                if let Some(o) = self.original.as_ref().and_then(|o| o.online.clone()).filter(|o| !o.url.is_empty())
+                    && look::raised(ui, true, Some(Icon::Video), &trf!("Join {service}", service = meeting_service(&o))).on_hover_text(o.url.as_str()).clicked()
+                    && let Err(e) = open_link(&o.url)
+                {
+                    self.error = Some(e);
+                }
+                if is_meeting_guest && let Some(o) = &self.original {
+                    let mine = o.my_response.unwrap_or_default();
+                    ui.add_space(6.0);
+                    for (label, answer, icon) in [(tr("Accept"), Response::Accepted, Icon::Check), (tr("Tentative"), Response::Tentative, Icon::Help), (tr("Decline"), Response::Declined, Icon::Close)] {
+                        if look::choice(ui, true, mine == answer, Lead::Icon(icon), label, 8).on_hover_text(tr("Answer, and tell the organizer")).clicked() && mine != answer {
+                            action = EditorAction::Respond(self.account, Box::new(o.clone()), answer);
+                        }
                     }
                 }
-                if self.original.is_some() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if look::outline(ui, true, Some(Icon::Trash), tr("Delete…")).clicked() {
-                            self.confirm_delete = true;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = if is_meeting_guest { tr("Close") } else { tr("Cancel") };
+                    if look::flat(ui, true, None, close).clicked() {
+                        if self.snapshot() == self.initial {
+                            action = EditorAction::Close;
+                        } else {
+                            self.confirm_close = true;
+                        }
+                    }
+                    if self.original.is_some() && look::outline(ui, true, Some(Icon::Trash), tr("Delete…")).clicked() {
+                        self.confirm_delete = true;
+                    }
+                });
+            });
+        });
+
+        // What needs saying at the foot: a question before closing or deleting, an error, who
+        // sends the invitations.
+        let hint = has_guests && !is_meeting_guest;
+        if self.confirm_close || self.confirm_delete || self.error.is_some() || hint {
+            egui::Panel::bottom(Id::unique(("mailalm-event-foot", self.id))).frame(Frame::new().fill(t::panel()).stroke(Stroke::new(1.0, t::line())).inner_margin(Margin::symmetric(24, 10))).show(ui, |ui| {
+                if self.confirm_close {
+                    warn_frame(ui, |ui| {
+                        ui.label(RichText::new(tr("Close without saving? Your changes are lost.")).color(t::warn()));
+                        if look::primary(ui, true, None, tr("Close")).clicked() {
+                            action = EditorAction::Close;
+                        }
+                        if look::outline(ui, true, None, tr("Keep editing")).clicked() {
+                            self.confirm_close = false;
                         }
                     });
                 }
-            });
-            if has_guests {
-                let hint = match provider {
-                    Some(Provider::Outlook) => tr("Outlook sends the invitations."),
-                    Some(Provider::Gmail) => tr("Google Calendar sends the invitations."),
-                    _ => tr("MailALM sends the invitations by mail from this account."),
-                };
-                ui.add_space(4.0);
-                ui.label(RichText::new(hint).size(12.0).color(t::faint()));
-            }
-            if let Some(notify) = save {
-                match self.build(&me) {
-                    Ok(e) => {
-                        let notify = notify && e.is_meeting();
-                        action = EditorAction::Save(self.account, Box::new(e), notify);
-                    }
-                    Err(err) => self.error = Some(err),
+                if self.confirm_delete
+                    && let Some(o) = &self.original
+                {
+                    let tell = o.is_organizer && o.is_meeting();
+                    warn_frame(ui, |ui| {
+                        ui.label(RichText::new(if o.recurrence.is_some() { tr("Delete this event and every occurrence of its series?") } else { tr("Delete this event?") }).color(t::warn()));
+                        if look::primary(ui, true, Some(Icon::Trash), tr("Delete")).clicked() {
+                            action = EditorAction::Delete(self.account, Box::new(o.clone()), tell);
+                        }
+                        if look::outline(ui, true, None, tr("Keep it")).clicked() {
+                            self.confirm_delete = false;
+                        }
+                    });
                 }
+                if let Some(e) = &self.error {
+                    ui.label(RichText::new(e.as_str()).color(t::danger()));
+                    ui.add_space(4.0);
+                }
+                if hint {
+                    let text = match provider {
+                        Some(Provider::Outlook) => tr("Outlook sends the invitations."),
+                        Some(Provider::Gmail) => tr("Google Calendar sends the invitations."),
+                        _ => tr("MailALM sends the invitations by mail from this account."),
+                    };
+                    ui.label(RichText::new(text).size(12.0).color(t::faint()));
+                }
+            });
+        }
+        if let Some(notify) = save {
+            match self.build(&me) {
+                Ok(e) => {
+                    let notify = notify && e.is_meeting();
+                    action = EditorAction::Save(self.account, Box::new(e), notify);
+                }
+                Err(err) => self.error = Some(err),
             }
-        });
+        }
 
         // The scheduling assistant beside the fields when the window is wide, under them else.
         let wide = ui.available_width() >= 900.0;
@@ -507,7 +571,7 @@ impl EventEditor {
         ScrollArea::vertical().id_salt(("mailalm-event-scroll", self.id)).auto_shrink([false, false]).show(ui, |ui| {
             Frame::new().inner_margin(Margin::symmetric(24, 20)).show(ui, |ui| {
                 ui.set_max_width(620.0);
-                self.fields(ui, choices, accounts, provider, suggest);
+                self.fields(ui, choices, accounts, provider, &me, suggest);
                 if !wide {
                     ui.add_space(16.0);
                     ui.separator();
@@ -522,114 +586,274 @@ impl EventEditor {
     /// The fields, one under the other as the mockup lays them out: title, organizer account,
     /// guests, date and times, online meeting, location, reminder and calendar, repetition and
     /// how it shows, description.
-    fn fields(&mut self, ui: &mut Ui, choices: &[CalendarChoice], accounts: &[AccountLook], provider: Option<Provider>, suggest: &dyn Fn(&str) -> Vec<Person>) {
+    fn fields(&mut self, ui: &mut Ui, choices: &[CalendarChoice], accounts: &[AccountLook], provider: Option<Provider>, me: &str, suggest: &dyn Fn(&str) -> Vec<Person>) {
         let id = self.id;
         ui.spacing_mut().item_spacing.y = 4.0;
         let gap = 14.0;
-
-        look::field_label(ui, tr("Title"));
-        ui.add(TextEdit::singleline(&mut self.title).background_color(t::panel2()).margin(Margin::symmetric(12, 9)).font(fonts::semibold(16.0)).desired_width(f32::INFINITY).hint_text(tr("What is it?")));
-        ui.add_space(gap);
-
-        // The organizer account (a new event only: an event stays in its calendar).
-        if self.original.is_none() {
-            look::field_label(ui, tr("Organizer account"));
-            let mut picked: Option<AccountId> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                for a in accounts.iter().filter(|a| choices.iter().any(|c| c.account == a.id)) {
-                    if look::choice(ui, true, a.id == self.account, Lead::Dot(a.color), &a.name, 8).clicked() {
-                        picked = Some(a.id);
-                    }
-                }
+        // A guest sees the meeting as its organizer set it: only the organizer changes it.
+        let guest = self.original.as_ref().is_some_and(|o| o.is_meeting() && !o.is_organizer);
+        if guest {
+            let organizer = self.original.as_ref().and_then(|o| o.organizer.as_ref()).map(|o| if o.name.trim().is_empty() { o.email.clone() } else { o.name.clone() }).unwrap_or_default();
+            Frame::new().fill(t::panel2()).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Info, t::muted());
+                    ui.add(egui::Label::new(RichText::new(trf!("You are a guest: only the organizer, {organizer}, can change this meeting. Answer it with the buttons above.", organizer = organizer)).size(12.5).color(t::muted())).wrap());
+                });
             });
-            if let Some(a) = picked
-                && a != self.account
-                && let Some(c) = choices.iter().find(|c| c.account == a)
-            {
-                self.pick_calendar(c.account, c.calendar.clone());
-            }
             ui.add_space(gap);
         }
 
-        look::field_label(ui, tr("Guests"));
-        let width = ui.available_width();
-        autocomplete::field(ui, Id::unique(("mailalm-event-guests", id)), &mut self.guests, width, tr("name@example.com, …"), suggest);
-        ui.add_space(gap);
-
-        // Dates and times, side by side.
-        let all_day = self.all_day;
-        ui.columns(if all_day { 2 } else { 4 }, |cols| {
-            let mut col = 0;
-            let mut cell = |cols: &mut [Ui], label: &str, text: &mut String, hint: &str| {
-                if let Some(ui) = cols.get_mut(col) {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    look::field_label(ui, label);
-                    ui.add(look::field(text).desired_width(f32::INFINITY).hint_text(hint.to_owned()));
-                }
-                col += 1;
-            };
-            cell(cols, tr("Start date"), &mut self.start_date, "2026-11-25");
-            if !all_day {
-                cell(cols, tr("Start"), &mut self.start_time, "14:00");
-            }
-            cell(cols, tr("End date"), &mut self.end_date, "2026-11-25");
-            if !all_day {
-                cell(cols, tr("End"), &mut self.end_time, "15:00");
-            }
+        ui.add_enabled_ui(!guest, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            look::field_label(ui, tr("Title"));
+            ui.add(TextEdit::singleline(&mut self.title).background_color(t::panel2()).margin(Margin::symmetric(12, 9)).font(fonts::semibold(16.0)).desired_width(f32::INFINITY).hint_text(tr("What is it?")));
         });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if look::check(ui, &mut self.all_day, tr("All day")).changed() {
-                self.check_dates();
-            }
-            if !self.all_day {
-                ui.add_space(12.0);
-                ui.label(RichText::new(tr("Time zone")).size(12.0).color(t::muted()));
-                ui.add(look::field(&mut self.zone).desired_width(190.0).hint_text("America/Toronto"));
-                let z = self.zone.trim();
-                if !z.is_empty() && !zones::known(z) {
-                    ui.label(RichText::new(tr("unknown zone")).size(12.0).color(t::danger()));
+        ui.add_space(gap);
+        if self.occurrence_note(ui) {
+            ui.add_space(gap);
+        }
+        ui.add_enabled_ui(!guest, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+
+            // The organizer account (a new event only: an event stays in its calendar).
+            if self.original.is_none() {
+                look::field_label(ui, tr("Organizer account"));
+                let mut picked: Option<AccountId> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for a in accounts.iter().filter(|a| choices.iter().any(|c| c.account == a.id)) {
+                        if look::choice(ui, true, a.id == self.account, Lead::Dot(a.color), &a.name, 8).clicked() {
+                            picked = Some(a.id);
+                        }
+                    }
+                });
+                if let Some(a) = picked
+                    && a != self.account
+                    && let Some(c) = choices.iter().find(|c| c.account == a)
+                {
+                    self.pick_calendar(c.account, c.calendar.clone());
                 }
+                ui.add_space(gap);
             }
+
+            if !guest {
+                look::field_label(ui, tr("Guests"));
+                let width = ui.available_width();
+                autocomplete::field(ui, Id::unique(("mailalm-event-guests", id)), &mut self.guests, width, tr("name@example.com, …"), suggest);
+                ui.add_space(gap);
+            }
+
+            // Dates and times, side by side.
+            let all_day = self.all_day;
+            ui.columns(if all_day { 2 } else { 4 }, |cols| {
+                let mut col = 0;
+                let mut cell = |cols: &mut [Ui], label: &str, text: &mut String, hint: &str| {
+                    if let Some(ui) = cols.get_mut(col) {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        look::field_label(ui, label);
+                        ui.add(look::field(text).desired_width(f32::INFINITY).hint_text(hint.to_owned()));
+                    }
+                    col += 1;
+                };
+                cell(cols, tr("Start date"), &mut self.start_date, "2026-11-25");
+                if !all_day {
+                    cell(cols, tr("Start"), &mut self.start_time, "14:00");
+                }
+                cell(cols, tr("End date"), &mut self.end_date, "2026-11-25");
+                if !all_day {
+                    cell(cols, tr("End"), &mut self.end_time, "15:00");
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if look::check(ui, &mut self.all_day, tr("All day")).changed() {
+                    self.check_dates();
+                }
+                if !self.all_day {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(tr("Time zone")).size(12.0).color(t::muted()));
+                    ui.add(look::field(&mut self.zone).desired_width(190.0).hint_text("America/Toronto"));
+                    let z = self.zone.trim();
+                    if !z.is_empty() && !zones::known(z) {
+                        ui.label(RichText::new(tr("unknown zone")).size(12.0).color(t::danger()));
+                    }
+                }
+            });
         });
         ui.add_space(gap);
 
         look::field_label(ui, tr("Online meeting"));
-        self.online_choice(ui, provider);
+        if !guest {
+            self.online_choice(ui, provider);
+        } else if !self.link_row(ui) {
+            ui.label(RichText::new(tr("No online meeting.")).size(13.0).color(t::faint()));
+        }
         ui.add_space(gap);
 
-        look::field_label(ui, tr("Location"));
-        ui.add(look::field(&mut self.location).desired_width(f32::INFINITY).hint_text(tr("A place, a room")));
-        ui.add_space(gap);
+        ui.add_enabled_ui(!guest, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            look::field_label(ui, tr("Location"));
+            ui.add(look::field(&mut self.location).desired_width(f32::INFINITY).hint_text(tr("A place, a room")));
+            ui.add_space(gap);
 
-        ui.columns(2, |cols| {
-            if let [left, right] = cols {
-                left.spacing_mut().item_spacing.y = 4.0;
-                right.spacing_mut().item_spacing.y = 4.0;
-                look::field_label(left, tr("Reminder"));
-                self.reminder_choice(left, provider);
-                look::field_label(right, tr("Calendar"));
-                self.calendar_choice(right, choices);
-            }
+            ui.columns(2, |cols| {
+                if let [left, right] = cols {
+                    left.spacing_mut().item_spacing.y = 4.0;
+                    right.spacing_mut().item_spacing.y = 4.0;
+                    look::field_label(left, tr("Reminder"));
+                    self.reminder_choice(left, provider);
+                    look::field_label(right, tr("Calendar"));
+                    self.calendar_choice(right, choices);
+                }
+            });
+            ui.add_space(gap);
+
+            look::field_label(ui, tr("Repeat"));
+            self.repeat_choice(ui);
+            ui.add_space(gap);
+
+            look::field_label(ui, tr("Show as"));
+            ComboBox::from_id_salt(("mailalm-event-busy", id)).selected_text(busy_label(self.busy)).width(200.0).show_ui(ui, |ui| {
+                for b in [BusyStatus::Free, BusyStatus::Tentative, BusyStatus::Busy, BusyStatus::OutOfOffice] {
+                    ui.selectable_value(&mut self.busy, b, busy_label(b));
+                }
+            });
         });
         ui.add_space(gap);
 
-        look::field_label(ui, tr("Repeat"));
-        self.repeat_choice(ui);
-        ui.add_space(gap);
-
-        look::field_label(ui, tr("Show as"));
-        ComboBox::from_id_salt(("mailalm-event-busy", id)).selected_text(busy_label(self.busy)).width(200.0).show_ui(ui, |ui| {
-            for b in [BusyStatus::Free, BusyStatus::Tentative, BusyStatus::Busy, BusyStatus::OutOfOffice] {
-                ui.selectable_value(&mut self.busy, b, busy_label(b));
-            }
-        });
-        ui.add_space(gap);
+        if self.participants(ui, me) {
+            ui.add_space(gap);
+        }
 
         look::field_label(ui, tr("Description"));
-        ui.add(TextEdit::multiline(&mut self.description).background_color(t::panel2()).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(4).hint_text(tr("Notes, plain text")));
+        if guest {
+            // Read, selectable: the organizer's notes.
+            Frame::new().fill(t::panel2()).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(160.0);
+                let text = if self.description.trim().is_empty() { RichText::new(tr("No description.")).color(t::faint()) } else { RichText::new(&self.description).color(t::text()) };
+                ui.add(egui::Label::new(text.size(13.0)).selectable(true).wrap());
+            });
+        } else {
+            ui.add(TextEdit::multiline(&mut self.description).background_color(t::panel2()).margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY).desired_rows(10).hint_text(tr("Notes, plain text")));
+        }
+    }
+
+    /// The occurrence a series was opened from, and how the series repeats since its first
+    /// (as eM Client says it); whether there was one to say.
+    fn occurrence_note(&self, ui: &mut Ui) -> bool {
+        let Some(o) = &self.original else { return false };
+        let Some(r) = &o.recurrence else { return false };
+        let day = |at: i64| if o.all_day { at.div_euclid(86_400) } else { time::local_day(at) };
+        let said = |at: i64| format!("{} {}", time::day_short(day(at)), time::date(day(at)));
+        look::field_label(ui, tr("Occurrence"));
+        Frame::new().fill(t::panel2()).corner_radius(6).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                icons::paint(ui.painter(), rect, Icon::Repeat, t::muted());
+                if let Some((at, _)) = self.occurrence {
+                    ui.label(RichText::new(trf!("This occurrence: {date}", date = said(at))).font(fonts::semibold(13.0)).color(t::text()));
+                }
+                ui.label(RichText::new(trf!("{rule}, since {date}", rule = repeat_text(r), date = said(o.start))).size(12.5).color(t::muted()));
+            });
+            if self.occurrence.is_some() && o.is_organizer {
+                ui.label(RichText::new(tr("A change of the times here moves every occurrence of the series as much.")).size(12.0).color(t::faint()));
+            }
+        });
+        true
+    }
+
+    /// The online meeting's link, shown and opened on a click, with its service; whether the
+    /// event has one.
+    fn link_row(&mut self, ui: &mut Ui) -> bool {
+        let Some(o) = self.original.as_ref().and_then(|o| o.online.clone()) else { return false };
+        if o.url.is_empty() {
+            ui.label(RichText::new(tr("Online meeting: the link is being made by the provider.")).size(13.0).color(t::muted()));
+            return true;
+        }
+        let mut open = false;
+        Frame::new().fill(t::panel2()).corner_radius(6).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                icons::paint(ui.painter(), rect, Icon::Video, t::muted());
+                let link = egui::Label::new(RichText::new(o.url.as_str()).size(13.0).color(t::accent_text()).underline()).sense(Sense::click()).selectable(false).wrap();
+                open = ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Open in the browser")).clicked();
+            });
+            ui.label(RichText::new(meeting_service(&o)).size(12.0).color(t::faint()));
+        });
+        if open && let Err(e) = open_link(&o.url) {
+            self.error = Some(e);
+        }
+        true
+    }
+
+    /// Who is invited, as eM Client lists them: the organizer first, each with their address,
+    /// their part (organizer, the user, optional, a room) and their answer; whether the event is
+    /// a meeting.
+    fn participants(&self, ui: &mut Ui, me: &str) -> bool {
+        let Some(o) = self.original.as_ref().filter(|o| o.is_meeting()) else { return false };
+        let mut people: Vec<&Attendee> = Vec::new();
+        if let Some(org) = o.organizer.as_ref().filter(|x| !o.attendees.iter().any(|a| a.is(&x.email))) {
+            people.push(org);
+        }
+        people.extend(o.attendees.iter());
+        // The organizer first.
+        let organizer = o.organizer.as_ref().map(|x| x.email.clone()).unwrap_or_default();
+        people.sort_by_key(|a| !a.is(&organizer));
+        look::field_label(ui, tr("Participants"));
+        for a in people.iter().take(60) {
+            let name = if a.name.trim().is_empty() { a.email.as_str() } else { a.name.as_str() };
+            let role = if a.is(&organizer) {
+                Some(tr("Organizer"))
+            } else if !me.is_empty() && a.is(me) {
+                Some(tr("You"))
+            } else {
+                match a.kind {
+                    AttendeeKind::Optional => Some(tr("Optional")),
+                    AttendeeKind::Resource => Some(tr("Room")),
+                    AttendeeKind::Required => None,
+                }
+            };
+            Frame::new().fill(t::panel2()).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    // Their initials in a disc.
+                    let (disc, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                    ui.painter().circle_filled(disc.center(), 13.0, t::raised());
+                    let initials: String = name.split_whitespace().filter_map(|w| w.chars().next()).take(2).flat_map(char::to_uppercase).collect();
+                    ui.painter().text(disc.center(), Align2::CENTER_CENTER, initials, fonts::semibold(11.0), t::muted());
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(RichText::new(name).font(fonts::semibold(13.0)).color(t::text()));
+                        if !a.name.trim().is_empty() {
+                            ui.label(RichText::new(a.email.as_str()).size(11.5).color(t::faint()));
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(response_label(a.response)).size(12.0).color(t::muted()));
+                        look::dot(ui, response_color(a.response), 8.0);
+                        if let Some(role) = role {
+                            look::pill(ui, None, role, t::muted(), t::raised());
+                        }
+                    });
+                });
+            });
+            ui.add_space(2.0);
+        }
+        if people.len() > 60 {
+            ui.label(RichText::new(trf!("… and {count} more", count = people.len() - 60)).size(12.0).color(t::faint()));
+        }
+        true
     }
 
     /// Moves a new event to another calendar.
@@ -717,6 +941,10 @@ impl EventEditor {
         };
         ui.add_space(2.0);
         ui.label(RichText::new(format!("{note}{need}").trim()).size(12.0).color(t::muted()));
+        if self.online == Online::Kept {
+            ui.add_space(4.0);
+            self.link_row(ui);
+        }
         if self.online == Online::Link {
             ui.add_space(4.0);
             ui.add(look::field(&mut self.link).desired_width(f32::INFINITY).hint_text("https://…"));
@@ -729,8 +957,16 @@ impl EventEditor {
     fn reminder_choice(&mut self, ui: &mut Ui, provider: Option<Provider>) {
         let mut options: Vec<(Reminder, String)> = vec![(Reminder::None, tr("None").to_owned())];
         options.extend(REMINDERS.iter().map(|(l, m)| (Reminder::Minutes(*m), tr(*l).to_owned())));
-        if provider == Some(Provider::Gmail) {
-            options.push((Reminder::CalendarDefault, tr("The calendar's own").to_owned()));
+        if provider == Some(Provider::Gmail) || self.reminder == Reminder::CalendarDefault {
+            // Said with what the calendar's reminders are ("10 minutes before (the calendar's
+            // own)"), not as "the calendar's own" alone: the user's report, 2026-12-07.
+            let label = if self.calendar_reminders.is_empty() {
+                tr("The calendar's own").to_owned()
+            } else {
+                let list: Vec<String> = self.calendar_reminders.iter().map(|m| reminder_label(*m)).collect();
+                trf!("{reminders} (the calendar's own)", reminders = list.join(", "))
+            };
+            options.push((Reminder::CalendarDefault, label));
         }
         if let Reminder::Kept(v) = &self.reminder {
             let list: Vec<String> = v.iter().map(|m| trf!("{minutes} min", minutes = m)).collect();
@@ -1055,14 +1291,16 @@ impl Pim {
         self.editors.push(ed);
     }
 
-    /// Opens the window of an event of `account` (once).
-    pub fn edit_event(&mut self, _cx: &Ctx<'_>, account: AccountId, e: &CalendarEvent) {
+    /// Opens the window of an event of `account` (once), at its occurrence `at` (start, end)
+    /// when it is a series opened from one of them.
+    pub fn edit_event(&mut self, _cx: &Ctx<'_>, account: AccountId, e: &CalendarEvent, at: Option<(i64, i64)>) {
         if self.editors.iter().any(|ed| ed.shows(account, e)) {
             return;
         }
         let id = self.next_editor;
         self.next_editor += 1;
-        self.editors.push(EventEditor::edit(id, account, e));
+        let calendar_reminders = self.data.get(&account).and_then(|d| d.calendar(&e.calendar)).map(|c| c.default_reminders.clone()).unwrap_or_default();
+        self.editors.push(EventEditor::edit(id, account, e, at, calendar_reminders));
     }
 
     /// Shows the event windows, and sends what they save or delete.
@@ -1077,19 +1315,25 @@ impl Pim {
         let suggest = |typed: &str| book.suggest(typed, 8);
         let generation = self.generation;
         let mut done: Vec<usize> = Vec::new();
-        let mut sends: Vec<(AccountId, PimCommand, &'static str)> = Vec::new();
+        let mut sends: Vec<(AccountId, PimCommand, String)> = Vec::new();
         for (n, ed) in self.editors.iter_mut().enumerate() {
             match ed.show(ctx, &list, &accounts, &srcs, generation, &suggest) {
                 EditorAction::None => {}
                 EditorAction::Close => done.push(n),
                 EditorAction::Save(account, event, notify) => {
                     let text = if notify { tr("The event was saved; its guests are invited.") } else { tr("The event was saved.") };
-                    sends.push((account, PimCommand::SaveEvent { event, notify }, text));
+                    sends.push((account, PimCommand::SaveEvent { event, notify }, text.to_owned()));
                     done.push(n);
                 }
                 EditorAction::Delete(account, event, notify) => {
-                    sends.push((account, PimCommand::DeleteEvent { event, notify }, tr("The event was deleted.")));
+                    sends.push((account, PimCommand::DeleteEvent { event, notify }, tr("The event was deleted.").to_owned()));
                     done.push(n);
+                }
+                EditorAction::Respond(account, event, answer) => {
+                    // The window shows the answer given at once.
+                    ed.answered(answer);
+                    let text = trf!("Your answer ({response}) is being sent to the organizer.", response = response_label(answer));
+                    sends.push((account, PimCommand::Respond { event, answer, send: true, comment: String::new(), proposal: None }, text));
                 }
             }
         }
@@ -1153,6 +1397,33 @@ mod tests {
         assert!(ed.build("me@bell.net").is_ok());
     }
 
+    /// A series opened from one of its occurrences shows that occurrence; saved unchanged, it
+    /// keeps its own times; moved an hour, the whole series moves an hour.
+    #[test]
+    fn a_series_opens_at_the_occurrence_clicked() {
+        let mut ed = EventEditor::new(4, &choice(), 1_795_600_800, false);
+        ed.zone = "UTC".into();
+        ed.start_date = "2026-01-14".into();
+        ed.start_time = "14:00".into();
+        ed.end_date = "2026-01-14".into();
+        ed.end_time = "15:00".into();
+        ed.repeat = Repeat::Every(Freq::Weekly);
+        let series = ed.build("me@bell.net").expect("a series");
+        let week = 7 * 86_400;
+        let at = (series.start + 47 * week, series.end + 47 * week);
+        let mut opened = EventEditor::edit(5, AccountId(1), &series, Some(at), vec![10]);
+        opened.zone = "UTC".into();
+        opened.set_times(at.0, at.1, false);
+        assert_eq!(opened.start_date, "2026-12-09", "the occurrence, not the series' first day");
+        let kept = opened.build("me@bell.net").expect("saved");
+        assert_eq!((kept.start, kept.end), (series.start, series.end));
+        opened.start_time = "15:00".into();
+        opened.end_time = "16:00".into();
+        let moved = opened.build("me@bell.net").expect("moved");
+        assert_eq!((moved.start, moved.end), (series.start + 3600, series.end + 3600));
+        assert!(EventEditor::edit(6, AccountId(1), &series, None, Vec::new()).occurrence.is_none());
+    }
+
     #[test]
     fn free_times_are_the_nearest_clear_ones() {
         // Half-hours from 0 to 8 (units of 1800 s), an hour-long event at 4; taken: [2, 3) and
@@ -1175,7 +1446,7 @@ mod tests {
         let e = ed.build("me@bell.net").expect("an event");
         assert!(e.all_day && e.time_zone.is_empty());
         assert_eq!(e.end - e.start, 2 * 86_400);
-        let reopened = EventEditor::edit(3, AccountId(1), &e);
+        let reopened = EventEditor::edit(3, AccountId(1), &e, None, Vec::new());
         assert_eq!((reopened.start_date.as_str(), reopened.end_date.as_str()), ("2026-11-25", "2026-11-26"));
         assert_eq!(reopened.snapshot(), reopened.initial);
     }
