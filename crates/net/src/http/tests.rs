@@ -327,3 +327,24 @@ fn a_web_picture_is_fetched_plainly() {
     assert!(fetch_picture("https://user@x.example/p.png", 100).is_err(), "no credentials in an address");
     assert!(matches!(fetch_picture(&format!("https://x.example/{}", "a".repeat(5000)), 100), Err(NetError::Invalid(_))));
 }
+
+/// A BIMI logo: one GET asking for SVG, nothing of the user's in it, capped at 32 KB.
+#[test]
+fn a_bimi_logo_is_fetched_plainly_and_capped() {
+    let big = format!("HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\n\r\n{}", MAX_BIMI_LOGO + 1, "x".repeat(MAX_BIMI_LOGO + 1));
+    let (base, h) = serve(vec![
+        b"HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: 6\r\n\r\n<svg/>".to_vec(),
+        big.into_bytes(),
+    ]);
+    assert_eq!(fetch_bimi_logo(&format!("{base}/logo.svg")).unwrap(), b"<svg/>");
+    assert!(matches!(fetch_bimi_logo(&format!("{base}/big.svg")), Err(NetError::TooLarge(_))));
+    let seen = h.join().unwrap();
+    let first = &seen[0];
+    assert!(first.starts_with("GET /logo.svg HTTP/1.1\r\n"), "{first}");
+    let lower = first.to_ascii_lowercase();
+    assert!(lower.contains("accept: image/svg+xml\r\n"), "{first}");
+    for word in ["cookie", "referer", "authorization", "origin"] {
+        assert!(!lower.contains(word), "{word} in {first}");
+    }
+    assert!(matches!(fetch_bimi_logo("https://x.example/a logo.svg"), Err(NetError::Invalid(_))));
+}

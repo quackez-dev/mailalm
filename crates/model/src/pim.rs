@@ -362,6 +362,12 @@ pub struct Contact {
     pub organization: String,
     #[serde(default)]
     pub job_title: String,
+    /// Google contacts: the address of the contact's own photo, as the People API gives it (an
+    /// `https://` address of Google's, checked when read; never Google's generated letter
+    /// picture). Empty when there is none, and for Outlook contacts, whose photo is asked for
+    /// by the contact's id.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub photo_url: String,
 }
 
 impl Contact {

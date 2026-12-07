@@ -525,6 +525,26 @@ const MAX_PICTURE_URL: usize = 4096;
 /// anything is sent. What comes back is hostile: the caller checks its type from its content and
 /// decodes it with limits.
 pub fn fetch_picture(url: &str, max: usize) -> Result<Vec<u8>> {
+    fetch_public(url, max, "image/png,image/jpeg,image/gif")
+}
+
+/// The largest BIMI logo fetched: 32 KB, as the BIMI draft caps an SVG Tiny PS logo.
+pub const MAX_BIMI_LOGO: usize = 32 << 10;
+
+/// The logo a sender's domain names in its BIMI record (`l=`, an SVG Tiny PS file), fetched for
+/// the sender pictures, only for a domain whose mail passed DMARC (the caller sees to it): a
+/// domain the sender chose, as for [`fetch_picture`], with the same guards and the same headers
+/// (no cookie, no `Referer`, no credentials, a connection of its own, no redirect followed, only
+/// a `200` taken), `Accept: image/svg+xml`, at most [`MAX_BIMI_LOGO`] bytes. What comes back is
+/// hostile: the caller reads it with its own capped SVG reader, never with a web engine.
+pub fn fetch_bimi_logo(url: &str) -> Result<Vec<u8>> {
+    fetch_public(url, MAX_BIMI_LOGO, "image/svg+xml")
+}
+
+/// A `GET` of a public `https://` address a message or a domain chose, with only the usual
+/// headers and `Accept`: refused before anything is sent when the address is long, holds spaces
+/// or controls, is plain http (outside tests), or names this computer or its network.
+fn fetch_public(url: &str, max: usize, accept: &str) -> Result<Vec<u8>> {
     if url.len() > MAX_PICTURE_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(NetError::Invalid("not a picture address MailALM fetches".into()));
     }
@@ -535,7 +555,7 @@ pub fn fetch_picture(url: &str, max: usize) -> Result<Vec<u8>> {
     if !cfg!(test) && local_host(&u.host) {
         return Err(NetError::Invalid("a picture is never fetched from this computer or its network".into()));
     }
-    let req = Request::get(url, max).header("Accept", "image/png,image/jpeg,image/gif");
+    let req = Request::get(url, max).header("Accept", accept);
     let resp = send(&req)?;
     match resp.status {
         200 => Ok(resp.body),

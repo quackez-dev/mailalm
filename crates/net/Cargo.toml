@@ -7,8 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[lints]
-workspace = true
+# The workspace's lints, but `unsafe_code` denied rather than forbidden: the Windows DNS lookup
+# (src/dns.rs) allows it in its one module; nothing else in this crate may.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
 
 [dependencies]
 mailalm-model = { workspace = true }
@@ -32,3 +39,5 @@ ring = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 # The certificates Windows distrusts (`Disallowed`), refused even when among the roots.
 schannel = { workspace = true }
+# DNS TXT lookups (the BIMI and DMARC records of a sender's domain) through DnsQuery_W.
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_Dns"] }

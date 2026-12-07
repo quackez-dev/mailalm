@@ -17,6 +17,10 @@
 //!   the servers' search (Graph `$search`, Gmail `q`, IMAP `UID SEARCH`), making the folder or
 //!   label `MailALM/Snoozed`, and [`one_click_unsubscribe`] (RFC 8058), the only request MailALM
 //!   makes to a domain a message chose, and only on the user's confirmation.
+//! * The sender pictures: [`dns::txt_records`] (a sender's domain's BIMI and DMARC records,
+//!   through the system's resolver), [`fetch_bimi_logo`] (the logo such a record names), and the
+//!   photos of the user's own contacts ([`graph::GraphClient::contact_photo`],
+//!   [`google::contact_photo`]).
 //! * The calendars, tasks and contacts (phase 6): [`graph::GraphClient`] for Outlook.com
 //!   (calendars and events, invitations, Teams links, Microsoft To Do, contacts) and
 //!   [`google::GoogleClient`] for a Gmail account (Google Calendar with Meet links, Google Tasks,
@@ -29,6 +33,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 mod base64;
+pub mod dns;
 pub mod gmail;
 pub mod google;
 pub mod graph;
@@ -38,7 +43,7 @@ pub mod oauth;
 pub mod smtp;
 mod stream;
 
-pub use http::{fetch_picture, one_click_unsubscribe};
+pub use http::{fetch_bimi_logo, fetch_picture, one_click_unsubscribe};
 pub use imap::{Fetched, ImapSession, Mailbox};
 
 #[derive(Debug, thiserror::Error)]
