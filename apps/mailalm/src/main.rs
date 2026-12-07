@@ -39,6 +39,7 @@ mod search;
 mod send_queue;
 mod settings;
 mod signatures;
+mod svg;
 mod tasks;
 mod theme;
 mod time;
