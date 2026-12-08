@@ -12,6 +12,11 @@ const MAX_HEADER: usize = 16 << 10;
 const MAX_DEPTH: usize = 32;
 /// The most results read from one header.
 const MAX_RESULTS: usize = 64;
+/// The most domains of passing DKIM signatures kept (a message rarely carries more than two or
+/// three signatures).
+const MAX_DKIM_DOMAINS: usize = 8;
+/// The longest domain name (RFC 1035).
+const MAX_DOMAIN: usize = 253;
 
 /// A check's outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +64,14 @@ pub struct Authentication {
     /// The server that wrote it (`mx.google.com`), when the header names it.
     pub checked_by: Option<String>,
     pub spf: Check,
+    /// The domain SPF was checked for: the domain of its `smtp.mailfrom` (the envelope sender),
+    /// lowercase, when the header says. Never `smtp.helo`: the server's name says nothing of
+    /// the From address.
+    pub spf_domain: Option<String>,
     pub dkim: Check,
+    /// The domains of the DKIM signatures that passed (`header.d`, else the domain of
+    /// `header.i`), lowercase, without repeats, at most 8.
+    pub dkim_domains: Vec<String>,
     pub dmarc: Check,
     /// The domain DMARC was checked for (its `header.from`), lowercase, when the header says.
     pub dmarc_domain: Option<String>,
@@ -74,7 +86,9 @@ impl Default for Authentication {
             found: false,
             checked_by: None,
             spf: Check::missing(),
+            spf_domain: None,
             dkim: Check::missing(),
+            dkim_domains: Vec::new(),
             dmarc: Check::missing(),
             dmarc_domain: None,
             dmarc_action: None,
@@ -86,7 +100,9 @@ impl Default for Authentication {
 /// the From address isn't the one that sent the message, by its own published rules.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DmarcAlert {
-    /// The From address's domain, lowercase.
+    /// The From address's domain, lowercase, without a final dot: the one the message claims to
+    /// come from. The failure may have been reported for a parent of it (`example.com` for
+    /// `news.example.com`): the parent's policy covers its subdomains, so the claim still fails.
     pub domain: String,
     /// The word the header used (`fail`…).
     pub result: String,
@@ -97,26 +113,34 @@ pub struct DmarcAlert {
 }
 
 /// Whether the reading pane shows the DMARC alert for a message from `from_address`: the
-/// provider's DMARC check failed, for the From address's domain (or for no domain said). A
-/// result about another domain proves nothing about this sender, and gives no alert.
+/// provider's DMARC check failed (`fail`, `permerror`…), for the From address's domain, for a
+/// parent of it (relaxed alignment: see [`sender_dmarc`]), or for no domain said. A result about
+/// another domain proves nothing about this sender, and gives no alert.
+///
+/// A failure reported for exactly the From address's domain alerts even when that domain has no
+/// dot (`localhost`): an alert too many is safer than one missed.
 pub fn dmarc_alert(auth: &Authentication, from_address: &str) -> Option<DmarcAlert> {
     if auth.dmarc.verdict != Verdict::Fail {
         return None;
     }
-    let domain = from_address.trim().rsplit_once('@').map(|(_, d)| d.trim_end_matches('>').trim().to_ascii_lowercase()).unwrap_or_default();
+    let domain = from_domain(from_address);
     if domain.is_empty() {
         return None;
     }
-    if auth.dmarc_domain.as_deref().is_some_and(|d| d != domain) {
+    if let Some(d) = auth.dmarc_domain.as_deref()
+        && d.trim_end_matches('.') != domain
+        && !same_or_parent(d, &domain)
+    {
         return None;
     }
     Some(DmarcAlert { domain, result: auth.dmarc.word.clone(), action: auth.dmarc_action.clone(), checked_by: auth.checked_by.clone() })
 }
 
-/// What a message's DMARC result says of its sender (the From address's domain).
+/// What a message's sender checks say of its sender (the From address's domain).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SenderCheck {
-    /// Passed, for the From address's domain (or for no domain said).
+    /// Passed for the From address's domain: DMARC passed for it (or for a parent of it, or for
+    /// no domain said), or, without a DMARC verdict, SPF or DKIM passed for an aligned domain.
     Passed,
     /// Failed, for that domain: the reading pane's red alert ([`dmarc_alert`]).
     Failed,
@@ -124,26 +148,82 @@ pub enum SenderCheck {
     Unknown,
 }
 
-/// What the provider's DMARC check says of the sender of a message from `from_address`: failed
-/// when the reading pane shows its alert, passed when the check passed for the From address's
-/// domain (or for no domain said). The sender pictures look up a domain's logo only for a pass
-/// (MailALM's `senders.rs`), and show nothing for a failure; the message list keeps it
-/// (`Summary::dmarc`), worked out the same way when the summary is made.
+/// What the provider's sender checks say of the sender of a message from `from_address`. The
+/// sender pictures look up a domain's website icon or BIMI logo only for a pass (MailALM's
+/// `senders.rs`), and show nothing for a failure; the message list keeps it (`Summary::dmarc`),
+/// worked out the same way when the summary is made.
+///
+/// - **Failed**: exactly when the reading pane shows its alert ([`dmarc_alert`]): the DMARC
+///   result is a failure and its `header.from` is the From address's domain or a parent of it,
+///   or no domain is said.
+/// - **Passed** when the DMARC result is `pass` and its `header.from` is the From address's
+///   domain or a parent of it (Gmail reports the organizational domain: `header.from=shop.example`
+///   for `news@news.shop.example`), or no domain is said.
+/// - **Passed** too when there is no DMARC verdict of pass or fail (missing, `none`, `neutral`,
+///   `temperror`…) and an authenticated domain is aligned with the From address's domain: a
+///   passing DKIM signature's domain (`header.d`, else the domain of `header.i`), or the domain
+///   of `smtp.mailfrom` when SPF passed (never `smtp.helo`). That is DMARC's own pass condition,
+///   checked here when the provider wrote no DMARC result (a domain without a DMARC record).
+///   An ARC verdict never counts: anyone can seal an ARC claim, and the comments that carry
+///   Gmail's (`arc=pass (… dmarc=pass …)`) are dropped before reading.
+/// - **Unknown** otherwise: a pass for an unrelated domain, a failure for another domain,
+///   nothing aligned.
+///
+/// "Aligned" is DMARC's relaxed alignment, without a Public Suffix List: the two domains,
+/// lowercase and without a final dot, are equal, or one ends with `.` and the other; and the
+/// shorter must hold a dot and no empty label, so a bare `com` or `uk` never aligns anything.
+/// "A parent of" is the same, the reported domain being the shorter. Without a public suffix list,
+/// a pass for `co.uk` would align `a.co.uk` and `b.co.uk`: a theoretical gap, acceptable because
+/// the header read is the receiving provider's own (`mx.google.com`), which reports the domain it
+/// checked, not a value the sender chose.
 pub fn sender_dmarc(auth: &Authentication, from_address: &str) -> SenderCheck {
     if dmarc_alert(auth, from_address).is_some() {
         return SenderCheck::Failed;
     }
-    if auth.dmarc.verdict != Verdict::Pass {
+    let domain = from_domain(from_address);
+    if domain.is_empty() {
         return SenderCheck::Unknown;
     }
-    let domain = from_address.trim().rsplit_once('@').map(|(_, d)| d.trim_end_matches('>').trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
-    let ours = !domain.is_empty() && auth.dmarc_domain.as_deref().is_none_or(|d| d.trim_end_matches('.') == domain);
-    if ours { SenderCheck::Passed } else { SenderCheck::Unknown }
+    let passed = match auth.dmarc.verdict {
+        Verdict::Pass => auth.dmarc_domain.as_deref().is_none_or(|d| same_or_parent(d, &domain)),
+        // A failure for another domain: nothing to say of this one.
+        Verdict::Fail => false,
+        Verdict::Missing | Verdict::Other => {
+            let spf = auth.spf.verdict == Verdict::Pass && auth.spf_domain.as_deref().is_some_and(|d| aligned(d, &domain));
+            spf || auth.dkim_domains.iter().any(|d| aligned(d, &domain))
+        }
+    };
+    if passed { SenderCheck::Passed } else { SenderCheck::Unknown }
+}
+
+/// The domain of an address (`Zoe <zoe@Example.com>`), lowercase, without a final dot; empty
+/// when it has none.
+fn from_domain(address: &str) -> String {
+    address.trim().rsplit_once('@').map(|(_, d)| d.trim_end_matches('>').trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// Whether `parent` is `child` or a parent domain of it (`example.com` of `news.example.com`).
+/// Compared lowercase, without a final dot. `parent` must hold a dot and no empty label: a bare
+/// suffix (`com`) is never anyone's domain.
+fn same_or_parent(parent: &str, child: &str) -> bool {
+    let parent = parent.trim().trim_end_matches('.').to_ascii_lowercase();
+    let child = child.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !parent.contains('.') || parent.split('.').any(str::is_empty) {
+        return false;
+    }
+    child == parent || child.strip_suffix(parent.as_str()).is_some_and(|rest| rest.ends_with('.'))
+}
+
+/// DMARC's relaxed alignment of two domains (see [`sender_dmarc`]): one is the other or a parent
+/// of it.
+fn aligned(a: &str, b: &str) -> bool {
+    same_or_parent(a, b) || same_or_parent(b, a)
 }
 
 /// Reads the value of the message's first `Authentication-Results` header (`None`: it has none).
 ///
-/// DKIM passes when any signature passes; SPF and DMARC take the first result.
+/// DKIM passes when any signature passes (the domains of all those that pass are kept); SPF and
+/// DMARC take the first result.
 pub fn authentication(header: Option<&str>) -> Authentication {
     let Some(header) = header.filter(|h| !h.trim().is_empty()) else { return Authentication::default() };
     let value: String = header.chars().take(MAX_HEADER).collect();
@@ -167,17 +247,66 @@ pub fn authentication(header: Option<&str>) -> Authentication {
         let method = method.split('/').next().unwrap_or("").trim().to_ascii_lowercase();
         let check = Check::of(result.trim().trim_matches('"'));
         match method.as_str() {
-            "spf" if a.spf.verdict == Verdict::Missing => a.spf = check,
+            "spf" if a.spf.verdict == Verdict::Missing => {
+                a.spf = check;
+                a.spf_domain = raw_property(part, "smtp.mailfrom").and_then(address_domain);
+            }
             "dmarc" if a.dmarc.verdict == Verdict::Missing => {
                 a.dmarc = check;
                 a.dmarc_domain = property(part, "header.from").map(|d| d.to_ascii_lowercase());
                 a.dmarc_action = property(part, "action").or_else(|| property(part, "policy.dmarc")).map(|v| v.to_ascii_lowercase());
             }
-            "dkim" if a.dkim.verdict == Verdict::Missing || (check.verdict == Verdict::Pass && a.dkim.verdict != Verdict::Pass) => a.dkim = check,
+            "dkim" => {
+                if check.verdict == Verdict::Pass
+                    && a.dkim_domains.len() < MAX_DKIM_DOMAINS
+                    && let Some(d) = dkim_domain(part)
+                    && !a.dkim_domains.contains(&d)
+                {
+                    a.dkim_domains.push(d);
+                }
+                if a.dkim.verdict == Verdict::Missing || (check.verdict == Verdict::Pass && a.dkim.verdict != Verdict::Pass) {
+                    a.dkim = check;
+                }
+            }
             _ => {}
         }
     }
     a
+}
+
+/// The domain of a DKIM result's signature: its `header.d`, else the domain of its `header.i`
+/// (`@discover.example.com`). A `header.d` that can't be read is not replaced by `header.i`.
+fn dkim_domain(part: &str) -> Option<String> {
+    match raw_property(part, "header.d") {
+        Some(d) => address_domain(d),
+        None => raw_property(part, "header.i").and_then(address_domain),
+    }
+}
+
+/// A result's property as written (`smtp.mailfrom="a+b=c@x.example"`), uncut: the first one of
+/// that name.
+fn raw_property<'a>(part: &'a str, name: &str) -> Option<&'a str> {
+    part.split_whitespace().skip(1).find_map(|t| {
+        let (k, v) = t.split_once('=')?;
+        k.eq_ignore_ascii_case(name).then_some(v)
+    })
+}
+
+/// The domain of an address or domain property (`"a+b=c@x.example"`, `@x.example`,
+/// `x.example`): what follows the last `@`, without quotes, lowercase, without a final dot.
+/// `None` unless it is only a domain's characters. A quoted local part with a space in it is cut
+/// by the split on whitespace (`"a.bank.example @x"@evil.example` gives `"a.bank.example`): an odd
+/// count of quotes says so, and nothing is guessed from such a piece. Only one quote is taken off
+/// each end, so a piece like `""bank.example` is not read as a domain either.
+fn address_domain(value: &str) -> Option<String> {
+    if !value.matches('"').count().is_multiple_of(2) {
+        return None;
+    }
+    let domain = value.rsplit_once('@').map_or(value, |(_, d)| d);
+    let domain = domain.strip_prefix('"').unwrap_or(domain);
+    let domain = domain.strip_suffix('"').unwrap_or(domain).trim_end_matches('.');
+    let ok = !domain.is_empty() && domain.len() <= MAX_DOMAIN && domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    ok.then(|| domain.to_ascii_lowercase())
 }
 
 /// A result's property (`header.from=example.com`), its value cut to a domain's characters.
@@ -187,7 +316,7 @@ fn property(part: &str, name: &str) -> Option<String> {
         if !k.eq_ignore_ascii_case(name) {
             return None;
         }
-        let v: String = v.trim_matches('"').chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(253).collect();
+        let v: String = v.trim_matches('"').chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(MAX_DOMAIN).collect();
         (!v.is_empty()).then_some(v)
     })
 }

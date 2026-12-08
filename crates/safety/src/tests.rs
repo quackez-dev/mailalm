@@ -387,7 +387,7 @@ fn dmarc_alerts() {
     assert_eq!(odd.dmarc_domain.as_deref(), Some("x.examplescript"));
 }
 
-/// What DMARC says of a sender: a pass only for the From address's domain (or for none said), a
+/// What DMARC says of a sender: a pass for the From address's domain (or for none said), a
 /// failure exactly when the reading pane shows its alert.
 #[test]
 fn what_dmarc_says_of_a_sender() {
@@ -402,6 +402,87 @@ fn what_dmarc_says_of_a_sender() {
     assert_eq!(sender_dmarc(&fail, "zoe@other.example"), SenderCheck::Unknown, "another domain's failure: no alert");
     assert_eq!(sender_dmarc(&authentication(Some("mx; dmarc=none header.from=example.com")), "zoe@example.com"), SenderCheck::Unknown);
     assert_eq!(sender_dmarc(&authentication(None), "zoe@example.com"), SenderCheck::Unknown);
+}
+
+/// Two headers in the form Gmail writes for genuine senders: DMARC passed for the parent of the From
+/// address's domain, and no DMARC result but SPF passed for the From address's own domain.
+#[test]
+fn genuine_senders_pass_by_relaxed_alignment() {
+    let shop = authentication(Some(
+        "mx.google.com; dkim=pass header.i=@news.shop.example header.s=s1 header.b=AbCdEf12; spf=pass (google.com: domain of bounce+1a2b3c-alex=example.com@news.shop.example designates 192.0.2.3 as permitted sender) smtp.mailfrom=\"bounce+1a2b3c-alex=example.com@news.shop.example\"; dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=shop.example",
+    ));
+    assert_eq!(shop.spf_domain.as_deref(), Some("news.shop.example"));
+    assert_eq!(shop.dkim_domains, vec!["news.shop.example".to_owned()]);
+    assert_eq!(shop.dmarc_domain.as_deref(), Some("shop.example"));
+    assert_eq!(sender_dmarc(&shop, "news@news.shop.example"), SenderCheck::Passed, "DMARC passed for the parent domain");
+
+    let supplier = authentication(Some(
+        "mx.google.com; arc=pass (i=1 spf=pass spfdomain=supplier.example dkim=pass dkdomain=supplier.example dmarc=pass fromdomain=supplier.example); spf=pass (google.com: domain of sales@supplier.example designates 2001:db8::1 as permitted sender) smtp.mailfrom=sales@supplier.example",
+    ));
+    assert_eq!(supplier.dmarc.verdict, Verdict::Missing, "the ARC comment is not a result");
+    assert_eq!(supplier.dkim.verdict, Verdict::Missing);
+    assert_eq!(supplier.spf_domain.as_deref(), Some("supplier.example"));
+    assert_eq!(sender_dmarc(&supplier, "sales@supplier.example"), SenderCheck::Passed, "aligned SPF, no DMARC result");
+    assert_eq!(sender_dmarc(&supplier, "sales@other.example"), SenderCheck::Unknown);
+}
+
+/// The rules of relaxed alignment, and what never aligns.
+#[test]
+fn what_aligns_with_the_sender() {
+    let check = |header: &str, from: &str| sender_dmarc(&authentication(Some(header)), from);
+
+    // A failure for the parent domain covers its subdomains: the alert names the From's domain.
+    let fail = authentication(Some("mx.google.com; dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=example.com"));
+    assert_eq!(sender_dmarc(&fail, "x@news.example.com"), SenderCheck::Failed);
+    assert_eq!(dmarc_alert(&fail, "x@news.example.com").map(|a| a.domain).as_deref(), Some("news.example.com"));
+    // A failure for a subdomain says nothing of its parent, nor of a look-alike.
+    assert_eq!(check("mx; dmarc=fail header.from=news.example.com", "x@example.com"), SenderCheck::Unknown);
+    assert_eq!(check("mx; dmarc=fail header.from=example.com", "x@notexample.com"), SenderCheck::Unknown);
+
+    // A pass for an unrelated domain, even with an aligned DKIM signature: DMARC had its say.
+    assert_eq!(check("mx; dmarc=pass header.from=unrelated.example", "a@example.com"), SenderCheck::Unknown);
+    assert_eq!(check("mx; dkim=pass header.d=example.com; dmarc=pass header.from=unrelated.example", "a@example.com"), SenderCheck::Unknown);
+    // A pass for a subdomain of the From's domain is not a pass for the From's.
+    assert_eq!(check("mx; dmarc=pass header.from=mail.example.com", "a@example.com"), SenderCheck::Unknown);
+
+    // No DMARC result: SPF counts only when it passed for an aligned smtp.mailfrom.
+    assert_eq!(check("mx; spf=pass smtp.mailfrom=bounce@mailer.example", "a@example.com"), SenderCheck::Unknown, "SPF for another domain");
+    assert_eq!(check("mx; spf=pass smtp.mailfrom=bounce@mail.example.com", "a@example.com"), SenderCheck::Passed);
+    assert_eq!(check("mx; spf=softfail smtp.mailfrom=a@example.com", "a@example.com"), SenderCheck::Unknown);
+    assert_eq!(check("mx; spf=pass smtp.helo=mail.example.com", "a@example.com"), SenderCheck::Unknown, "the HELO name never counts");
+    assert_eq!(authentication(Some("mx; spf=pass smtp.helo=mail.example.com")).spf_domain, None);
+    // A quoted local part cut at its space is not read as a domain.
+    assert_eq!(check("mx; spf=pass smtp.mailfrom=\"a.example.com @x\"@evil.example", "a@example.com"), SenderCheck::Unknown);
+    assert_eq!(check("mx; spf=pass smtp.mailfrom=\"a;b\"@Example.com.", "a@example.com"), SenderCheck::Passed);
+
+    // No DMARC result: DKIM counts when a passing signature's domain is aligned.
+    assert_eq!(check("mx; dkim=pass header.d=example.com", "a@mail.example.com"), SenderCheck::Passed);
+    assert_eq!(check("mx; dkim=pass header.i=@example.com", "a@example.com"), SenderCheck::Passed, "header.i without header.d");
+    assert_eq!(check("mx; dkim=fail header.d=example.com; dkim=pass header.d=esp.example", "a@example.com"), SenderCheck::Unknown, "the aligned one failed");
+    assert_eq!(check("mx; dkim=pass header.d=esp.example; dkim=pass header.d=example.com", "a@example.com"), SenderCheck::Passed, "any passing one");
+    assert_eq!(check("mx; dkim=pass header.d=ample.com", "a@example.com"), SenderCheck::Unknown, "only whole labels");
+    // A neutral DMARC result leaves the question to SPF and DKIM.
+    assert_eq!(check("mx; spf=pass smtp.mailfrom=a@example.com; dmarc=temperror header.from=example.com", "a@example.com"), SenderCheck::Passed);
+
+    // A bare suffix never aligns anything.
+    assert_eq!(check("mx; dmarc=pass header.from=com", "a@example.com"), SenderCheck::Unknown);
+    assert_eq!(check("mx; dkim=pass header.d=com", "a@example.com"), SenderCheck::Unknown);
+    assert_eq!(check("mx; spf=pass smtp.mailfrom=a@com", "a@example.com"), SenderCheck::Unknown);
+    assert_eq!(check("mx; dkim=pass header.d=com", "a@com"), SenderCheck::Unknown);
+    assert_eq!(check("mx; dmarc=fail header.from=com", "a@example.com"), SenderCheck::Unknown, "not this sender's failure");
+
+    // Gmail's ARC comment alone never passes: anyone can seal an ARC claim.
+    let arc = authentication(Some("mx.google.com; arc=pass (i=1 spf=pass spfdomain=example.com dkim=pass dkdomain=example.com dmarc=pass fromdomain=example.com)"));
+    assert_eq!((arc.spf.verdict, arc.dkim.verdict, arc.dmarc.verdict), (Verdict::Missing, Verdict::Missing, Verdict::Missing));
+    assert!(arc.spf_domain.is_none() && arc.dkim_domains.is_empty());
+    assert_eq!(sender_dmarc(&arc, "a@example.com"), SenderCheck::Unknown);
+
+    // Few DKIM domains are kept, each once.
+    let many: String = (0..20).map(|i| format!("dkim=pass header.d=d{i}.example; dkim=pass header.d=d{i}.example")).collect::<Vec<_>>().join("; ");
+    let a = authentication(Some(&format!("mx; {many}")));
+    assert_eq!(a.dkim_domains.len(), 8);
+    assert_eq!(a.dkim_domains.first().map(String::as_str), Some("d0.example"));
+    assert_eq!(a.dkim_domains.get(1).map(String::as_str), Some("d1.example"));
 }
 
 #[test]
