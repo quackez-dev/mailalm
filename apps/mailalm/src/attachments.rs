@@ -178,14 +178,13 @@ impl Review {
 
     /// The file: a tile with its kind's icon, its name (16, bold), its size.
     fn file_row(&self, ui: &mut Ui) {
-        let picture = matches!(&self.state, State::Ready(r) if matches!(r.report.real, RealType::Image(_)));
         Frame::new().inner_margin(Margin::symmetric(22, 18)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
                 let (tile, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
                 let p = ui.painter();
                 p.rect(tile, 10.0, t::raised(), Stroke::new(1.0, t::line()), StrokeKind::Inside);
-                icons::paint_with(p, Rect::from_center_size(tile.center(), Vec2::splat(26.0)), if picture { Icon::Image } else { Icon::File }, t::muted(), 1.6);
+                crate::file_kind::paint(p, tile.center(), 30.0, &self.info.name, &self.info.declared_type);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.add(egui::Label::new(RichText::new(&self.info.name).font(fonts::bold(16.0)).color(t::text())).wrap());

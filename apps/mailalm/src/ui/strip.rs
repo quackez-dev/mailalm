@@ -203,7 +203,7 @@ fn band(ui: &mut Ui, text: &str) {
     });
 }
 
-/// One chip: its kind's icon with the lock (or the check once reviewed), its name (cut at
+/// One chip: its kind's icon (`file_kind.rs`) with the lock (or the check once reviewed), its name (cut at
 /// [`CHIP_NAME`]), its size, and a red triangle when its name says it can harm the PC.
 fn chip(ui: &mut Ui, a: &AttachmentInfo, selected: bool, reviewed: bool, danger: Option<&str>) -> Response {
     let font = fonts::regular(12.0);
@@ -224,8 +224,7 @@ fn chip(ui: &mut Ui, a: &AttachmentInfo, selected: bool, reviewed: bool, danger:
         };
         p.rect(rect, 6.0, fill, Stroke::new(1.0, border), StrokeKind::Inside);
         let tile = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), Vec2::splat(20.0));
-        let kind = if a.declared_type.to_ascii_lowercase().starts_with("image/") { Icon::Image } else { Icon::File };
-        icons::paint_with(p, Rect::from_center_size(tile.center(), Vec2::splat(16.0)), kind, if danger.is_some() { t::danger() } else { t::muted() }, 1.8);
+        crate::file_kind::paint(p, tile.center(), 18.0, &a.name, &a.declared_type);
         // The lock (or the check) in a small round badge on the icon's corner.
         let corner = pos2(tile.right() - 2.5, tile.bottom() - 2.5);
         let (badge, ink) = if reviewed { (t::ok_bg(), t::ok()) } else { (t::warn_bg(), attachments::lock_color(false)) };
@@ -681,7 +680,7 @@ fn file_row(ui: &mut Ui, item: &Item) {
             ui.spacing_mut().item_spacing.x = 12.0;
             let (tile, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
             ui.painter().rect_filled(tile, 6.0, t::raised());
-            icons::paint_with(ui.painter(), Rect::from_center_size(tile.center(), Vec2::splat(16.0)), Icon::File, color, 1.8);
+            crate::file_kind::paint(ui.painter(), tile.center(), 20.0, &item.info.name, &item.info.declared_type);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal_wrapped(|ui| {

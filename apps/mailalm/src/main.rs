@@ -22,6 +22,7 @@ mod compose;
 mod contacts;
 mod drag;
 mod event_window;
+mod file_kind;
 mod fonts;
 mod i18n;
 mod icons;
