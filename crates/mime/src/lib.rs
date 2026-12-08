@@ -195,7 +195,8 @@ pub fn attachment(raw: &[u8], index: usize) -> Result<AttachmentData, String> {
 /// (the server's arrival date) stands in for a missing or unreadable Date header.
 pub fn summary_from_header(uid: u32, header: &[u8], flags: Flags, size: u32, internal_date: Option<i64>) -> Summary {
     let parser = MessageParser::default();
-    let mut s = Summary { uid, flags, size, date: internal_date.unwrap_or(0), ..Summary::default() };
+    // The header was looked at: a result even when it can't be read.
+    let mut s = Summary { uid, flags, size, date: internal_date.unwrap_or(0), dmarc: SenderDmarc::Unknown, ..Summary::default() };
     if let Some(m) = parser.parse(header) {
         s.from = m.from().and_then(|l| people(&l).into_iter().next()).unwrap_or_default();
         s.to = m.to().map(|l| people(&l)).unwrap_or_default();
@@ -230,6 +231,22 @@ pub fn sender_dmarc(authentication_results: Option<&str>, from_address: &str) ->
         mailalm_safety::SenderCheck::Failed => SenderDmarc::Failed,
         mailalm_safety::SenderCheck::Unknown => SenderDmarc::Unknown,
     }
+}
+
+/// The most of a message's source read for its header in [`sender_dmarc_of_source`].
+const MAX_SOURCE_HEADER: usize = 256 << 10;
+
+/// What a message's DMARC result says of its sender, from its source (only its header, at most
+/// 256 KB, is read): for the summaries of a cache written before MailALM read it.
+pub fn sender_dmarc_of_source(raw: &[u8]) -> SenderDmarc {
+    let head = raw.get(..raw.len().min(MAX_SOURCE_HEADER)).unwrap_or_default();
+    let end = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .or_else(|| head.windows(2).position(|w| w == b"\n\n").map(|i| i + 2))
+        .unwrap_or(head.len());
+    summary_from_header(0, head.get(..end).unwrap_or_default(), Flags::default(), 0, None).dmarc
 }
 
 /// Completes a summary once the whole message is in the cache: its preview and whether it really

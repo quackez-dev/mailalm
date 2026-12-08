@@ -541,12 +541,14 @@ impl Outlook {
                 }
             }
         }
+        // Graph doesn't list the DMARC result: a message whose whole text is in the cache gives it.
+        local::dmarc_from_cache(&self.store, &path, &mut summaries);
         self.save_folder(&path, &mut summaries, &ids);
         if let Some(d) = &done_link {
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: Some(d.clone()) });
+            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: Some(d.clone()), dmarc_read: false });
         } else if full {
             // An unfinished first pass starts over next time; the numbers given so far are kept.
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: None });
+            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: None, dmarc_read: false });
         }
         self.update_counts(&path, &summaries);
         if done_link.is_some() {

@@ -516,3 +516,17 @@ fn cid_addresses_are_read_from_the_html() {
     assert_eq!(percent_decode("100%"), "100%", "a lone % stays");
     assert_eq!(percent_decode("%C3%A9t%C3%A9"), "été");
 }
+
+/// A summary of a cache written before MailALM read the DMARC result is "unchecked", and gets it
+/// from the message's header alone (the body never counts).
+#[test]
+fn the_dmarc_result_of_an_older_cache_comes_from_the_header() {
+    assert_eq!(Summary::default().dmarc, SenderDmarc::Unchecked);
+    assert_eq!(summary_from_header(1, b"", Flags::default(), 1, None).dmarc, SenderDmarc::Unknown, "an unreadable header was looked at");
+
+    let source = b"Authentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\nFrom: zoe@example.com\r\n\r\nAuthentication-Results: x; dmarc=fail header.from=example.com\r\n";
+    assert_eq!(sender_dmarc_of_source(source), SenderDmarc::Passed);
+    let body_only = b"From: zoe@example.com\n\nAuthentication-Results: mx.google.com; dmarc=pass header.from=example.com\n";
+    assert_eq!(sender_dmarc_of_source(body_only), SenderDmarc::Unknown, "the body is not the header");
+    assert_eq!(sender_dmarc_of_source(b""), SenderDmarc::Unknown);
+}

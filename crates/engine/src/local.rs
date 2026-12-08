@@ -3,7 +3,7 @@
 
 use mailalm_model::pim::ZoneRules;
 use mailalm_model::pim::ical::{self, Invitation};
-use mailalm_model::{AccountId, Change, Folder, Query, Summary};
+use mailalm_model::{AccountId, Change, Folder, Query, SenderDmarc, Summary};
 use mailalm_store::Store;
 
 use crate::{Event, Reviewed};
@@ -18,6 +18,27 @@ pub(crate) fn apply_to(summaries: &mut Vec<Summary>, change: &Change) {
         Change::SetFlagged { uids, flagged, .. } => summaries.iter_mut().filter(|s| uids.contains(&s.uid)).for_each(|s| s.flags.flagged = *flagged),
         Change::Move { uids, .. } | Change::Delete { uids, .. } | Change::MarkJunk { uids, .. } => summaries.retain(|s| !uids.contains(&s.uid)),
     }
+}
+
+/// The summaries made before MailALM read the DMARC result ([`SenderDmarc::Unchecked`]) given
+/// it from their message's header, for those whose whole text is in the cache. Whether any
+/// changed.
+pub(crate) fn dmarc_from_cache(store: &Store, path: &str, summaries: &mut [Summary]) -> bool {
+    let mut changed = false;
+    for s in summaries.iter_mut().filter(|s| s.dmarc == SenderDmarc::Unchecked) {
+        if let Some(raw) = store.message(path, s.uid) {
+            s.dmarc = mailalm_mime::sender_dmarc_of_source(&raw);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The summaries still without their DMARC result, newest first: their numbers.
+pub(crate) fn dmarc_unchecked(summaries: &[Summary]) -> Vec<u32> {
+    let mut wanted: Vec<(i64, u32)> = summaries.iter().filter(|s| s.dmarc == SenderDmarc::Unchecked).map(|s| (s.date, s.uid)).collect();
+    wanted.sort_unstable_by(|a, b| b.cmp(a));
+    wanted.into_iter().map(|(_, uid)| uid).collect()
 }
 
 /// The messages a change takes out of its folder.

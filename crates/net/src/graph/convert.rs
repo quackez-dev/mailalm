@@ -161,7 +161,7 @@ pub(super) fn summary_of(m: &Value) -> Summary {
         // Graph's listings don't give the `Authentication-Results` header (only every header at
         // once, `internetMessageHeaders`, too heavy for a listing): the whole message gives it
         // (`complete_summary`).
-        dmarc: mailalm_model::SenderDmarc::Unknown,
+        dmarc: mailalm_model::SenderDmarc::Unchecked,
     }
 }
 

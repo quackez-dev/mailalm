@@ -183,7 +183,7 @@ impl GraphMessage {
             categories: if p.categories { new.categories } else { old.categories.clone() },
             // Worked out from the whole message (Graph never lists it): kept, unless the sender
             // changed.
-            dmarc: if same_sender { old.dmarc } else { mailalm_model::SenderDmarc::Unknown },
+            dmarc: if same_sender { old.dmarc } else { mailalm_model::SenderDmarc::Unchecked },
         }
     }
 }

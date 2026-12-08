@@ -207,17 +207,24 @@ pub struct Summary {
     pub categories: Vec<String>,
     /// What the receiving provider's DMARC check says of the From address (its first
     /// `Authentication-Results`, read as the reading pane reads it), worked out when the summary
-    /// is made: the senders' pictures use it without the message being opened. Unknown in a
-    /// cache written before, and for an Outlook message until its whole text is in the cache.
-    #[serde(default, skip_serializing_if = "SenderDmarc::is_unknown")]
+    /// is made: the senders' pictures use it without the message being opened. Unchecked in a
+    /// cache written before (the sync reads it again), and for an Outlook message until its
+    /// whole text is in the cache.
+    #[serde(default, skip_serializing_if = "SenderDmarc::is_unchecked")]
     pub dmarc: SenderDmarc,
 }
 
 /// What a message's DMARC result says of its sender (the From address's domain).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SenderDmarc {
-    /// No result, another domain's, a neutral one: not known.
+    /// Not looked at yet: a summary made without the message's `Authentication-Results` (a
+    /// cache written before MailALM read it, an Outlook listing). Treated as [`Unknown`] until
+    /// the sync reads it.
+    ///
+    /// [`Unknown`]: SenderDmarc::Unknown
     #[default]
+    Unchecked,
+    /// Looked at: no result, another domain's, a neutral one.
     Unknown,
     /// Passed, for the From address's domain.
     Passed,
@@ -226,8 +233,8 @@ pub enum SenderDmarc {
 }
 
 impl SenderDmarc {
-    pub fn is_unknown(&self) -> bool {
-        *self == SenderDmarc::Unknown
+    pub fn is_unchecked(&self) -> bool {
+        *self == SenderDmarc::Unchecked
     }
 }
 

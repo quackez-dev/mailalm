@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use mailalm_mime::Outgoing;
-use mailalm_model::{Account, AccountId, Change, Flags, Folder, FolderRole, Summary, sort_folders};
+use mailalm_model::{Account, AccountId, Change, Flags, Folder, FolderRole, SenderDmarc, Summary, sort_folders};
 use mailalm_net::{ImapSession, Mailbox, NetError};
 use mailalm_store::{FolderState, Store};
 
@@ -23,6 +23,9 @@ const SYNC_ALL_EVERY: Duration = Duration::from_secs(30 * 60);
 const HEADER_BATCH: usize = 300;
 /// The newest messages whose flags are refreshed at each sync (older ones at a full sync).
 const FLAG_WINDOW: usize = 2_000;
+/// The most summaries of a cache written before MailALM read the DMARC result whose header is
+/// read again in one sync of a folder.
+const MAX_DMARC_READS: usize = 3_000;
 /// Messages fetched whole ahead of time (for their preview and the search): in the Inbox, in other
 /// folders, and the largest such message.
 const PREFETCH_INBOX: usize = 100;
@@ -491,9 +494,10 @@ impl Worker {
         }
 
         self.catch_up(&path, &mut summaries);
+        self.read_dmarc(&path, &mut summaries, commands);
         sort_newest_first(&mut summaries);
         let _ = self.store.save_summaries(&path, &summaries);
-        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: mailbox.uidvalidity, uidnext: mailbox.uidnext, delta: None });
+        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: mailbox.uidvalidity, uidnext: mailbox.uidnext, delta: None, dmarc_read: false });
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path.clone(), summaries: summaries.clone() });
 
@@ -506,6 +510,38 @@ impl Worker {
 
     /// What happened to the folder while the sync was serving the user: changes made in the cache
     /// (still waiting for the server), and previews of messages opened.
+    /// Gives the summaries made before MailALM read the DMARC result theirs, newest first: from
+    /// the cache when the message is in it, else from the server (their header read again, at
+    /// most [`MAX_DMARC_READS`] per sync).
+    fn read_dmarc(&mut self, path: &str, summaries: &mut Vec<Summary>, commands: &Receiver<Command>) {
+        local::dmarc_from_cache(&self.store, path, summaries);
+        let mut wanted = local::dmarc_unchecked(summaries);
+        wanted.truncate(MAX_DMARC_READS);
+        for batch in wanted.chunks(HEADER_BATCH) {
+            let fetched = match self.in_folder(path, |s| s.fetch_headers(batch)) {
+                Ok(f) => f,
+                Err(_) => return,
+            };
+            let mut read: HashMap<u32, SenderDmarc> =
+                fetched.iter().map(|f| (f.uid, mailalm_mime::summary_from_header(f.uid, &f.header, Flags::default(), f.size, None).dmarc)).collect();
+            // One the server didn't give back is looked at all the same (it leaves at the next sync).
+            for uid in batch {
+                read.entry(*uid).or_insert(SenderDmarc::Unknown);
+            }
+            for s in summaries.iter_mut() {
+                if let Some(d) = read.get(&s.uid) {
+                    s.dmarc = *d;
+                }
+            }
+            if self.serve_waiting(commands) {
+                self.catch_up(path, summaries);
+            }
+            if self.stop || self.session.is_none() {
+                return;
+            }
+        }
+    }
+
     fn catch_up(&self, path: &str, summaries: &mut Vec<Summary>) {
         local::overlay_pending(&self.store, path, summaries);
         let cached: HashMap<u32, Summary> = self.store.summaries(path).into_iter().filter(|s| !s.preview.is_empty()).map(|s| (s.uid, s)).collect();

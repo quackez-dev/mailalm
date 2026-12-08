@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use mailalm_mime::Outgoing;
-use mailalm_model::{Account, AccountId, Change, Folder, FolderRole, Summary};
+use mailalm_model::{Account, AccountId, Change, Folder, FolderRole, SenderDmarc, Summary};
 use mailalm_net::NetError;
 use mailalm_net::gmail::{FilterAction, GmailClient, LabelKind};
 use mailalm_net::google::GoogleClient;
@@ -548,7 +548,7 @@ impl Gmail {
         let path = folder.path.clone();
         let state = self.store.folder_state(&path).unwrap_or_else(|| FolderState { path: path.clone(), ..FolderState::default() });
         let mark = history.map(|h| h.to_string());
-        if mark.is_some() && state.delta == mark {
+        if mark.is_some() && state.delta == mark && state.dmarc_read {
             // Nothing changed in the mailbox since this folder's last complete sync.
             return;
         }
@@ -670,10 +670,13 @@ impl Gmail {
                 s.flags.flagged = is_starred;
             }
         }
+        // The DMARC result of the summaries a cache written before MailALM read it holds, in
+        // what is left of this sync's reads (the rest at the next one).
+        let dmarc_read = complete && self.read_dmarc(folder, &mut summaries, &mut ids, MAX_FETCH.saturating_sub(fetched), commands);
         self.save_folder(&path, &mut summaries, &mut ids);
         // The history id is kept only once the folder is whole: else the next sync goes on.
         let delta = if complete { mark } else { None };
-        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta });
+        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta, dmarc_read });
         self.update_counts(&path, &summaries);
         if complete {
             self.prefetch(folder, &summaries, &ids, commands);
@@ -682,6 +685,56 @@ impl Gmail {
                 rules::run_new(self, &path);
             }
         }
+    }
+
+    /// Gives the summaries made before MailALM read the DMARC result theirs, newest first: from
+    /// the cache when the message is in it, else from Gmail (its header fields read again, at
+    /// most `budget` of them). Whether none is left without it.
+    fn read_dmarc(&mut self, folder: &Folder, summaries: &mut Vec<Summary>, ids: &mut Ids, budget: usize, commands: &Receiver<Command>) -> bool {
+        let path = folder.path.clone();
+        local::dmarc_from_cache(&self.store, &path, summaries);
+        let wanted = local::dmarc_unchecked(summaries);
+        if wanted.is_empty() {
+            return true;
+        }
+        let mut fetched = 0usize;
+        for uid in wanted {
+            let Some(id) = ids.by_uid.get(&uid).cloned() else { continue };
+            let known = self.details.get(id.as_str()).map(|d| d.dmarc).filter(|d| *d != SenderDmarc::Unchecked);
+            let fresh = known.is_none();
+            let dmarc = match known {
+                Some(d) => d,
+                None => {
+                    if fetched >= budget {
+                        return false;
+                    }
+                    fetched += 1;
+                    match self.call(|c| c.metadata(&id)) {
+                        Ok(Some(m)) => {
+                            self.remember(&id, &m.summary);
+                            m.summary.dmarc
+                        }
+                        // Gone: it leaves the folder at the next sync.
+                        Ok(None) => SenderDmarc::Unknown,
+                        Err(_) => return false,
+                    }
+                }
+            };
+            if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
+                s.dmarc = dmarc;
+            }
+            if fresh && fetched % SAVE_EVERY == 0 {
+                self.activity(Some(format!("Syncing {}… the senders' checks", folder.name())));
+                self.save_folder(&path, summaries, ids);
+                if self.serve_waiting(commands) {
+                    local::overlay_pending(&self.store, &path, summaries);
+                }
+                if self.stop {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Keeps a message's details for the other folders it is in.

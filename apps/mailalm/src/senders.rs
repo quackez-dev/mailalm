@@ -166,7 +166,7 @@ pub(crate) fn allowed(dmarc: Dmarc, junk: bool) -> (bool, bool) {
     }
     match dmarc {
         Dmarc::Failed => (false, false),
-        Dmarc::Unknown => (true, false),
+        Dmarc::Unknown | Dmarc::Unchecked => (true, false),
         Dmarc::Passed => (true, true),
     }
 }

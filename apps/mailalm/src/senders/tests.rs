@@ -249,6 +249,7 @@ fn a_failed_message_or_junk_shows_nothing_an_unverified_one_nothing_from_the_int
     assert_eq!(allowed(Dmarc::Passed, false), (true, true));
     assert_eq!(allowed(Dmarc::Passed, true), (false, false), "nothing in Junk");
     assert_eq!(allowed(Dmarc::Unknown, true), (false, false));
+    assert_eq!(allowed(Dmarc::Unchecked, false), (true, false), "not read yet: as unknown");
 }
 
 /// An empty folder of its own for a test.

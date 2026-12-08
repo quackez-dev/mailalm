@@ -47,6 +47,10 @@ pub struct FolderState {
     /// then the next local number to give a message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta: Option<String>,
+    /// Gmail: every summary of the folder has its DMARC result (those of a cache written before
+    /// MailALM read it were read again).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dmarc_read: bool,
 }
 
 /// Where MailALM's own rules stand in the Inbox: the newest message they have seen (its number).
@@ -201,7 +205,7 @@ impl Store {
     /// same UIDs. The index is read and written once for the whole batch, so a large import
     /// goes in batches of a few hundred messages.
     pub fn import_messages(&self, path: &str, batch: Vec<(Vec<u8>, Summary, String)>) -> io::Result<Vec<u32>> {
-        let mut state = self.folder_state(path).unwrap_or_else(|| FolderState { path: path.to_owned(), uidvalidity: 1, uidnext: 1, delta: None });
+        let mut state = self.folder_state(path).unwrap_or_else(|| FolderState { path: path.to_owned(), uidvalidity: 1, uidnext: 1, delta: None, dmarc_read: false });
         let mut summaries = self.summaries(path);
         let highest = summaries.iter().map(|s| s.uid).max().unwrap_or(0);
         let mut next = state.uidnext.max(highest.saturating_add(1)).max(1);
@@ -314,6 +318,21 @@ mod tests {
         Folder { path: path.into(), wire: path.into(), delimiter: Some('/'), role: FolderRole::Other, total: 0, unread: 0 }
     }
 
+    /// A summary written before MailALM read the DMARC result is "unchecked" (the sync reads it
+    /// again); one looked at keeps its "unknown"; a folder state written before is not yet read.
+    #[test]
+    fn an_older_cache_has_its_dmarc_results_unchecked() {
+        let old = r#"{"uid":3,"from":{"name":"","address":"zoe@example.com"},"to":[],"cc":[],"subject":"","date":0,"flags":{"seen":true,"flagged":false,"answered":false,"draft":false},"size":1,"has_attachments":false,"preview":"","message_id":""}"#;
+        let old: Summary = serde_json::from_str(old).expect("a summary");
+        assert_eq!(old.dmarc, mailalm_model::SenderDmarc::Unchecked);
+        let mut looked = old.clone();
+        looked.dmarc = mailalm_model::SenderDmarc::Unknown;
+        let back: Summary = serde_json::from_str(&serde_json::to_string(&looked).expect("json")).expect("a summary");
+        assert_eq!(back.dmarc, mailalm_model::SenderDmarc::Unknown);
+        let state: FolderState = serde_json::from_str(r#"{"path":"INBOX","uidvalidity":1,"uidnext":2}"#).expect("a state");
+        assert!(!state.dmarc_read);
+    }
+
     #[test]
     fn folders_summaries_and_messages_round_trip() {
         let base = temp("round-trip");
@@ -333,7 +352,7 @@ mod tests {
         s.remove_messages("Work/2026", &[7, 8]).expect("remove");
         assert!(!s.has_message("Work/2026", 7));
 
-        let state = FolderState { path: "Work/2026".into(), uidvalidity: 5, uidnext: 9, delta: Some("https://graph.example/delta".into()) };
+        let state = FolderState { path: "Work/2026".into(), uidvalidity: 5, uidnext: 9, delta: Some("https://graph.example/delta".into()), dmarc_read: true };
         s.save_ids("Work/2026", &[(1, "AAMk-1".into())]).expect("ids");
         assert_eq!(s.ids("Work/2026"), vec![(1, "AAMk-1".to_string())]);
         s.save_folder_state(&state).expect("state");
