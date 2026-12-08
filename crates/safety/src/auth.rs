@@ -113,6 +113,34 @@ pub fn dmarc_alert(auth: &Authentication, from_address: &str) -> Option<DmarcAle
     Some(DmarcAlert { domain, result: auth.dmarc.word.clone(), action: auth.dmarc_action.clone(), checked_by: auth.checked_by.clone() })
 }
 
+/// What a message's DMARC result says of its sender (the From address's domain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderCheck {
+    /// Passed, for the From address's domain (or for no domain said).
+    Passed,
+    /// Failed, for that domain: the reading pane's red alert ([`dmarc_alert`]).
+    Failed,
+    /// Anything else: no result, another domain's, a neutral one.
+    Unknown,
+}
+
+/// What the provider's DMARC check says of the sender of a message from `from_address`: failed
+/// when the reading pane shows its alert, passed when the check passed for the From address's
+/// domain (or for no domain said). The sender pictures look up a domain's logo only for a pass
+/// (MailALM's `senders.rs`), and show nothing for a failure; the message list keeps it
+/// (`Summary::dmarc`), worked out the same way when the summary is made.
+pub fn sender_dmarc(auth: &Authentication, from_address: &str) -> SenderCheck {
+    if dmarc_alert(auth, from_address).is_some() {
+        return SenderCheck::Failed;
+    }
+    if auth.dmarc.verdict != Verdict::Pass {
+        return SenderCheck::Unknown;
+    }
+    let domain = from_address.trim().rsplit_once('@').map(|(_, d)| d.trim_end_matches('>').trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
+    let ours = !domain.is_empty() && auth.dmarc_domain.as_deref().is_none_or(|d| d.trim_end_matches('.') == domain);
+    if ours { SenderCheck::Passed } else { SenderCheck::Unknown }
+}
+
 /// Reads the value of the message's first `Authentication-Results` header (`None`: it has none).
 ///
 /// DKIM passes when any signature passes; SPF and DMARC take the first result.

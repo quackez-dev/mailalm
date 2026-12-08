@@ -159,6 +159,7 @@ impl GraphMessage {
         let p = self.present;
         let new = self.summary;
         let keep_preview = !p.preview || (new.preview.is_empty() && !old.preview.is_empty());
+        let same_sender = !p.from || new.from.address.eq_ignore_ascii_case(&old.from.address);
         Summary {
             uid: old.uid,
             from: if p.from { new.from } else { old.from.clone() },
@@ -180,6 +181,9 @@ impl GraphMessage {
             references: old.references.clone(),
             thread: if p.thread && !new.thread.is_empty() { new.thread } else { old.thread.clone() },
             categories: if p.categories { new.categories } else { old.categories.clone() },
+            // Worked out from the whole message (Graph never lists it): kept, unless the sender
+            // changed.
+            dmarc: if same_sender { old.dmarc } else { mailalm_model::SenderDmarc::Unknown },
         }
     }
 }

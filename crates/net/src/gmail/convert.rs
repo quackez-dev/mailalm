@@ -12,8 +12,10 @@ use serde_json::{Map, Value};
 use super::{Filter, FilterAction, Label, LabelKind};
 
 /// The header fields asked for with a message's metadata: what the message list shows.
-/// `In-Reply-To` and `References` follow the thread, for the follow-ups.
-pub(super) const HEADERS: [&str; 9] = ["From", "To", "Cc", "Subject", "Date", "Message-ID", "In-Reply-To", "References", "Content-Type"];
+/// `In-Reply-To` and `References` follow the thread, for the follow-ups; `Authentication-Results`
+/// (Gmail's own, on top) says whether the sender passed DMARC, for the senders' pictures.
+pub(super) const HEADERS: [&str; 10] =
+    ["From", "To", "Cc", "Subject", "Date", "Message-ID", "In-Reply-To", "References", "Content-Type", "Authentication-Results"];
 
 /// Longest message or label id taken (Gmail's are 16 hex digits, `INBOX`, `Label_123`…).
 const MAX_ID: usize = 256;
