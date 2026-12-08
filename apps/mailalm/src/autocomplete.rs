@@ -288,7 +288,7 @@ fn row(ui: &mut Ui, people: &People<'_>, s: &Suggestion, selected: bool) -> RowA
     if !s.contact {
         let x_rect = Rect::from_center_size(pos2(right - FORGET_SIDE / 2.0, rect.center().y), Vec2::splat(FORGET_SIDE));
         right -= FORGET_SIDE + 6.0;
-        let x = ui.interact(x_rect, ui.id().with(("mailalm-forget", address)), Sense::CLICK).on_hover_text(tr("Forget this address"));
+        let x = ui.interact(x_rect, ui.scope_id().with(("mailalm-forget", address)), Sense::CLICK).on_hover_text(tr("Forget this address"));
         if x.hovered() {
             painter.rect_filled(x_rect, 4, t::line());
         }

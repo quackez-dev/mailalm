@@ -74,7 +74,7 @@ impl MailApp {
             let book = &self.pim.book;
             let senders = &self.senders;
             let suggest = |typed: &str| book.suggest(typed, 8);
-            let picture = |address: &str| senders.picture(address, None, false);
+            let picture = |address: &str| senders.picture(address, None, crate::senders::Dmarc::Unknown, false);
             let people = People::new(&suggest, &picture);
             let cx = ComposeCtx {
                 accounts: &accounts,
@@ -149,7 +149,7 @@ impl MailApp {
     /// up, and the addresses forgotten are kept in the settings and offered no more.
     pub(super) fn people_noted(&mut self, noted: Noted) {
         for address in &noted.wanted {
-            self.senders.want(address, None, false);
+            self.senders.want(address, None, crate::senders::Dmarc::Unknown, false);
         }
         let mut forgot = false;
         for address in &noted.forgotten {
