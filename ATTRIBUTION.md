@@ -27,6 +27,7 @@ file starts with a comment naming its origin and what changed. The copy was read
 | `crates/net/src/imap/sign_in.rs` | `crates/net/src/protocols/imap/sign_in.rs` | MIT OR Apache-2.0 |
 | `crates/net/src/imap/folders.rs` | `crates/net/src/protocols/imap/folders.rs`, with `FolderRole::from_attribute` from `crates/model/src/folder.rs` | MIT OR Apache-2.0 |
 | `crates/net/src/imap/messages.rs` | `crates/net/src/protocols/imap/messages.rs` | MIT OR Apache-2.0 |
+| `crates/net/src/imap/idle.rs` | `crates/net/src/protocols/imap/idle.rs` | MIT OR Apache-2.0 |
 | `crates/net/src/imap/utf7.rs` | `crates/model/src/encoding/utf7.rs` | MIT OR Apache-2.0 |
 | `crates/net/src/imap/tests.rs` | `crates/net/src/protocols/imap/tests.rs` | MIT OR Apache-2.0 |
 | `crates/net/src/smtp.rs` | `crates/net/src/protocols/smtp.rs` | MIT OR Apache-2.0 |

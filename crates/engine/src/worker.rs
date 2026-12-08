@@ -1,12 +1,19 @@
 //! One account's worker: its cache, its IMAP connection, its queue of changes.
+//!
+//! The connection stays open. Between commands, on a server that offers IDLE (RFC 2177), it idles
+//! on the Inbox: the server tells of new mail as it comes, and a command from the interface ends
+//! the wait within half a second. Without IDLE, the Inbox and the open folder are looked at every
+//! three minutes. Every folder is synced every half hour either way.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use mailalm_mime::Outgoing;
+use mailalm_model::later::Later;
 use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Flags, Folder, FolderRole, SenderDmarc, Summary, sort_folders};
-use mailalm_net::{ImapSession, Mailbox, NetError};
+use mailalm_net::oauth::now_unix;
+use mailalm_net::{IdleEnd, ImapSession, Mailbox, NetError};
 use mailalm_store::{FolderState, Store};
 
 use crate::local::{self, sort_newest_first};
@@ -14,11 +21,22 @@ use crate::{Command, Event, Link, drafts, Start, Wake, Zones, find, later, rules
 
 mod features;
 mod pim;
+#[cfg(test)]
+mod tests;
 
-/// How often the Inbox and the open folder are checked for new mail.
+/// How often the Inbox and the open folder are checked for new mail on a server that doesn't
+/// push it (no IDLE).
 const CHECK_EVERY: Duration = Duration::from_secs(3 * 60);
 /// How often every folder is synced.
 const SYNC_ALL_EVERY: Duration = Duration::from_secs(30 * 60);
+/// The longest wait for a command without IDLE: between two, a NOOP keeps the connection alive.
+const POLL_WAIT: Duration = Duration::from_secs(20);
+/// The least time between two looks for new mail the server asked for by IDLE: a server that says
+/// the Inbox changed again and again is not followed in a loop.
+const MIN_CHECK_GAP: Duration = Duration::from_secs(15);
+/// How soon after the last look for new mail the connection is opened again when IDLE lost it:
+/// at once after a long wait, not in a loop when IDLE fails each time it starts.
+const RETRY_GAP: Duration = Duration::from_secs(60);
 /// Headers fetched per round trip, newest first.
 const HEADER_BATCH: usize = 300;
 /// The newest messages whose flags are refreshed at each sync (older ones at a full sync).
@@ -51,6 +69,7 @@ pub fn run(account: Account, start: Start) {
         zones,
         session: None,
         selected: None,
+        no_idle: false,
         folders: Vec::new(),
         viewed: None,
         refused: false,
@@ -63,43 +82,117 @@ pub fn run(account: Account, start: Start) {
     later::show(&w);
     w.sync_all(&commands);
     later::tick(&mut w, &commands);
-    let mut last_check = Instant::now();
-    let mut last_full = Instant::now();
-    let mut last_later = Instant::now();
+    let mut clock = Clock::new(Instant::now());
     while !w.stop {
-        let next = w.queued.pop();
-        let cmd = match next {
-            Some(c) => Ok(c),
-            None => commands.recv_timeout(Duration::from_secs(20)),
+        let got = match w.queued.pop() {
+            Some(c) => Got::Command(c),
+            None => w.wait(&commands, &mut clock),
         };
-        match cmd {
-            Ok(c) => w.handle(c, &commands),
-            Err(RecvTimeoutError::Timeout) => {
-                if last_full.elapsed() >= SYNC_ALL_EVERY {
-                    last_full = Instant::now();
-                    last_check = Instant::now();
-                    w.sync_all(&commands);
-                } else if last_check.elapsed() >= CHECK_EVERY {
-                    last_check = Instant::now();
-                    w.check_new(&commands);
-                } else if let Some(s) = w.session.as_mut() {
-                    // Keeps the connection alive; a dead one is dropped and reopened next time.
-                    if s.noop().is_err() {
-                        w.drop_session();
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
+        match got {
+            Got::Command(c) => w.handle(c, &commands),
+            Got::Quiet => w.timed(&commands, &mut clock),
+            Got::Closed => break,
         }
         // Snoozed messages and follow-ups whose time came.
-        if !w.stop && last_later.elapsed() >= later::EVERY {
-            last_later = Instant::now();
+        if !w.stop && clock.later.elapsed() >= later::EVERY {
+            clock.later = Instant::now();
             later::tick(&mut w, &commands);
         }
     }
     if let Some(s) = w.session.take() {
         s.logout();
     }
+}
+
+/// What a wait for a command gave.
+enum Got {
+    Command(Command),
+    /// Nothing asked, or the server said the Inbox changed: time for what is due.
+    Quiet,
+    /// The interface is gone.
+    Closed,
+}
+
+/// A timed job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Job {
+    /// Every folder synced.
+    SyncAll,
+    /// The Inbox and the open folder looked at for new mail ([`Worker::check_new`]).
+    Check,
+}
+
+/// When the worker's timed jobs were last done, and when a look for new mail is wanted.
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    /// The last look for new mail.
+    checked: Instant,
+    /// The last sync of every folder.
+    synced: Instant,
+    /// The last look at what is snoozed or followed ([`later::tick`]).
+    later: Instant,
+    /// A look for new mail wanted then: the server said the Inbox changed (IDLE), or IDLE lost the
+    /// connection.
+    check_at: Option<Instant>,
+}
+
+impl Clock {
+    fn new(now: Instant) -> Self {
+        Clock { checked: now, synced: now, later: now, check_at: None }
+    }
+
+    /// A look for new mail is wanted, `gap` after the last one at the soonest.
+    fn want_check(&mut self, now: Instant, gap: Duration) {
+        let at = self.checked.checked_add(gap).unwrap_or(now).max(now);
+        self.check_at = Some(self.check_at.map_or(at, |c| c.min(at)));
+    }
+
+    /// What is due at `now`: every folder's sync, every half hour; else a look for new mail, when
+    /// one is wanted or, on a server that doesn't push new mail (`idle` false), every three
+    /// minutes.
+    fn due(&self, now: Instant, idle: bool) -> Option<Job> {
+        if self.synced.checked_add(SYNC_ALL_EVERY).is_none_or(|at| now >= at) {
+            return Some(Job::SyncAll);
+        }
+        let polled = if idle { None } else { self.checked.checked_add(CHECK_EVERY) };
+        let check = match (self.check_at, polled) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        check.filter(|at| now >= *at).map(|_| Job::Check)
+    }
+
+    /// When the wait ends: the next job due (as [`Clock::due`] says), or what is snoozed or followed
+    /// to be looked at, `later_in` from now (a minute after the last look at the soonest).
+    fn next(&self, now: Instant, idle: bool, later_in: Option<Duration>) -> Instant {
+        let mut next = self.synced.checked_add(SYNC_ALL_EVERY).unwrap_or(now);
+        if let Some(at) = self.check_at {
+            next = next.min(at);
+        }
+        if !idle && let Some(at) = self.checked.checked_add(CHECK_EVERY) {
+            next = next.min(at);
+        }
+        if let Some(at) = later_in.and_then(|d| now.checked_add(d)) {
+            next = next.min(at.max(self.later.checked_add(later::EVERY).unwrap_or(now)));
+        }
+        next
+    }
+
+    /// `job` done at `now` (a sync of every folder looks for new mail too).
+    fn done(&mut self, job: Job, now: Instant) {
+        if job == Job::SyncAll {
+            self.synced = now;
+        }
+        self.checked = now;
+        self.check_at = None;
+    }
+}
+
+/// How long until something snoozed or followed is due (zero when something is already); `None`
+/// when nothing is waiting.
+fn later_in(later: &Later, now: i64) -> Option<Duration> {
+    let soonest = later.snoozed.iter().map(|s| s.until).chain(later.follow_ups.iter().filter(|f| !f.fired).map(|f| f.by)).min()?;
+    Some(Duration::from_secs(u64::try_from(soonest.saturating_sub(now)).unwrap_or(0)))
 }
 
 struct Worker {
@@ -111,8 +204,11 @@ struct Worker {
     /// The zone rules meeting messages are written with.
     zones: Zones,
     session: Option<ImapSession>,
-    /// The folder selected on the connection.
+    /// The folder selected on the connection (the Inbox after an IDLE).
     selected: Option<String>,
+    /// The server refused IDLE on this connection (or selecting the Inbox for it): it is looked
+    /// at every three minutes until the connection is opened again.
+    no_idle: bool,
     folders: Vec<Folder>,
     /// The folder the user is looking at.
     viewed: Option<String>,
@@ -266,6 +362,7 @@ impl Worker {
                 Ok(s) => {
                     self.session = Some(s);
                     self.selected = None;
+                    self.no_idle = false;
                     self.link(Link::Online, server.host.clone());
                     self.flush_pending();
                 }
@@ -316,6 +413,131 @@ impl Worker {
             self.drop_session();
         }
         describe(e)
+    }
+
+    // ---- Waiting ----
+
+    /// Whether the waits idle on the Inbox: online, on a server that offers IDLE and didn't refuse
+    /// it on this connection, with an Inbox. The same connection serves the commands: one IDLE
+    /// ends before a command is sent.
+    fn can_idle(&self) -> bool {
+        !self.no_idle && self.session.as_ref().is_some_and(ImapSession::can_idle) && self.folders.iter().any(|f| f.role == FolderRole::Inbox)
+    }
+
+    /// Waits for a command or the next timed job. On a server that offers IDLE the Inbox idles
+    /// ([`Worker::idle`]); else a plain wait, of [`POLL_WAIT`] at most.
+    fn wait(&mut self, commands: &Receiver<Command>, clock: &mut Clock) -> Got {
+        let now = Instant::now();
+        let due_later = later_in(&self.store.later(), now_unix());
+        if self.can_idle() {
+            let until = clock.next(now, true, due_later);
+            // Something is due already: done before idling.
+            if until <= now {
+                return Got::Quiet;
+            }
+            return self.idle(commands, clock, until);
+        }
+        let wait = clock.next(now, false, due_later).saturating_duration_since(now).min(POLL_WAIT);
+        match commands.recv_timeout(wait) {
+            Ok(c) => Got::Command(c),
+            Err(RecvTimeoutError::Timeout) => Got::Quiet,
+            Err(RecvTimeoutError::Disconnected) => Got::Closed,
+        }
+    }
+
+    /// IDLE on the Inbox until `until`, a command, or the server saying the Inbox changed (a look
+    /// for new mail is then wanted). New mail the server won't tell of while idling is looked for
+    /// first: that which came while another folder was selected (the Inbox's next UID is not the
+    /// one of its last sync), and that which a command's answer told of in passing. A command
+    /// taken from the channel to end the wait is the one given back: none is lost or put out of
+    /// order.
+    fn idle(&mut self, commands: &Receiver<Command>, clock: &mut Clock, until: Instant) -> Got {
+        match commands.try_recv() {
+            Ok(c) => return Got::Command(c),
+            Err(TryRecvError::Disconnected) => return Got::Closed,
+            Err(TryRecvError::Empty) => {}
+        }
+        let Some(inbox) = self.folder_with_role(FolderRole::Inbox) else { return Got::Quiet };
+        if self.selected.as_deref() != Some(inbox.path.as_str()) {
+            let synced = self.store.folder_state(&inbox.path);
+            match self.select(&inbox.path) {
+                Ok(m) => {
+                    if synced.is_none_or(|s| (s.uidvalidity, s.uidnext) != (m.uidvalidity, m.uidnext)) {
+                        clock.want_check(Instant::now(), MIN_CHECK_GAP);
+                        return Got::Quiet;
+                    }
+                }
+                Err(_) => return self.idle_failed(clock),
+            }
+        } else if self.session.as_mut().is_some_and(ImapSession::take_news) {
+            clock.want_check(Instant::now(), MIN_CHECK_GAP);
+            return Got::Quiet;
+        }
+
+        let mut woke: Option<Command> = None;
+        let mut closed = false;
+        let mut wake = || match commands.try_recv() {
+            Ok(c) => {
+                woke = Some(c);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                closed = true;
+                true
+            }
+        };
+        let ended = self.in_folder(&inbox.path, |s| s.idle(until, &mut wake));
+        match ended {
+            Ok(IdleEnd::Changed) => clock.want_check(Instant::now(), MIN_CHECK_GAP),
+            Ok(IdleEnd::Woken | IdleEnd::TimeUp) => {}
+            Err(_) => {
+                self.idle_failed(clock);
+            }
+        }
+        if closed {
+            return Got::Closed;
+        }
+        woke.map_or(Got::Quiet, Got::Command)
+    }
+
+    /// IDLE, or selecting the Inbox for it, failed ([`Worker::failed`] dropped the connection
+    /// unless the server only refused). Refused, the connection goes on without IDLE until it is
+    /// opened again. Lost, it is opened again for a look for new mail, [`RETRY_GAP`] after the
+    /// last at the soonest. What the server said is not logged.
+    fn idle_failed(&mut self, clock: &mut Clock) -> Got {
+        if self.session.is_some() {
+            log::info!("the server refused IDLE: the Inbox is looked at every three minutes on this connection");
+            self.no_idle = true;
+        } else {
+            log::info!("IDLE lost the connection: it is opened again to look for new mail");
+            clock.want_check(Instant::now(), RETRY_GAP);
+        }
+        Got::Quiet
+    }
+
+    /// What the clock says is due: every folder's sync, or a look for new mail. Else, without
+    /// IDLE, a NOOP keeps the connection alive (a dead one is dropped and opened again next time).
+    fn timed(&mut self, commands: &Receiver<Command>, clock: &mut Clock) {
+        let idle = self.can_idle();
+        let now = Instant::now();
+        match clock.due(now, idle) {
+            Some(job) => {
+                clock.done(job, now);
+                match job {
+                    Job::SyncAll => self.sync_all(commands),
+                    Job::Check => self.check_new(commands),
+                }
+            }
+            None if !idle => {
+                if let Some(s) = self.session.as_mut()
+                    && s.noop().is_err()
+                {
+                    self.drop_session();
+                }
+            }
+            None => {}
+        }
     }
 
     // ---- Sync ----

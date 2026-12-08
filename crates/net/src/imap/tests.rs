@@ -1,13 +1,16 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/protocols/imap/tests.rs. MIT OR Apache-2.0.
-// Changed: through MailALM's methods; no NTLM, QRESYNC, IDLE or text-first tests; new tests for STARTTLS, folder roles, moves, flags, appends and the password kept out of errors.
+// Changed: through MailALM's methods; no NTLM, QRESYNC or text-first tests; new tests for STARTTLS, folder roles, moves, flags, appends, the password kept out of errors, and IDLE (MailALM's own, with a server whose reads can time out).
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 use mailalm_model::FolderRole;
 
 use super::conn::{self, Conn, Limits, literal_len};
 use super::quotes::plain_quotes;
 use super::*;
+use crate::stream::{IO_TIMEOUT, ReadTimeout};
 
 /// A canned server: reads are served from `input`; writes are recorded.
 struct Script {
@@ -37,6 +40,12 @@ impl Write for Script {
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ReadTimeout for Script {
+    fn set_read_timeout(&mut self, _: Duration) -> io::Result<()> {
         Ok(())
     }
 }
@@ -543,4 +552,228 @@ fn a_draft_is_found_by_its_message_id() {
         sent(c),
         "M1 UID SEARCH HEADER Message-ID \"<abc.123@videotron.ca>\"\r\nM2 UID SEARCH HEADER Message-ID \"<abc.124@videotron.ca>\"\r\n"
     );
+}
+
+/// A server whose reads can time out, as a quiet one's do while idling: each read gives the next
+/// chunk (`None`: that read times out); the read timeouts set are kept.
+struct Timed {
+    chunks: VecDeque<Option<Vec<u8>>>,
+    written: Vec<u8>,
+    timeouts: Vec<Duration>,
+}
+
+impl Timed {
+    fn new(chunks: &[Option<&str>]) -> Self {
+        Timed { chunks: chunks.iter().map(|c| c.map(|s| s.as_bytes().to_vec())).collect(), written: Vec::new(), timeouts: Vec::new() }
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.chunks.pop_front() {
+            None => Ok(0),
+            Some(None) => Err(io::ErrorKind::TimedOut.into()),
+            Some(Some(mut chunk)) => {
+                let n = chunk.len().min(buf.len());
+                buf[..n].copy_from_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    self.chunks.push_front(Some(chunk.split_off(n)));
+                }
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ReadTimeout for Timed {
+    fn set_read_timeout(&mut self, t: Duration) -> io::Result<()> {
+        self.timeouts.push(t);
+        Ok(())
+    }
+}
+
+/// A minute from now: a deadline an IDLE test never reaches.
+fn in_a_minute() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+/// The server pushes new mail while the Inbox idles: IDLE ends with `DONE`, the folder still
+/// selected, and the count it told is the one known from then on.
+#[test]
+fn idle_ends_when_new_mail_is_pushed() {
+    let s = b"* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\n\
+* 3 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\nM1 OK [READ-WRITE] selected\r\n\
++ idling\r\n* 4 EXISTS\r\n* 1 RECENT\r\nM2 OK idle done\r\n";
+    let mut c = Client::from_stream(Script::new(s)).unwrap();
+    c.select("INBOX").unwrap();
+    let mut asked = 0;
+    let end = c
+        .idle(in_a_minute(), &mut || {
+            asked += 1;
+            false
+        })
+        .unwrap();
+    assert_eq!(end, IdleEnd::Changed);
+    assert!(asked >= 1, "a waiting command is looked for while idling");
+    assert_eq!(c.exists, Some(4));
+    assert_eq!(c.conn.unread(), 0, "the completion of IDLE was read");
+    assert_eq!(sent(c), "M1 SELECT \"INBOX\"\r\nM2 IDLE\r\nDONE\r\n");
+}
+
+/// A command waiting ends IDLE between two reads; what the server says meanwhile without a change
+/// (the count it already said, `OK Still here`) doesn't end it; the half-second read timeout is
+/// set for the wait and the usual one put back.
+#[test]
+fn a_waiting_command_ends_idle() {
+    let mut c = Client::from_stream(Timed::new(&[
+        Some("* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\n"),
+        Some("* 3 EXISTS\r\nM1 OK [READ-WRITE] selected\r\n"),
+        Some("+ idling\r\n"),
+        Some("* 3 EXISTS\r\n"),
+        Some("* OK Still here\r\n"),
+        None,
+        Some("M2 OK done\r\n"),
+    ]))
+    .unwrap();
+    c.select("INBOX").unwrap();
+    let mut asked = 0;
+    let end = c
+        .idle(in_a_minute(), &mut || {
+            asked += 1;
+            asked >= 4
+        })
+        .unwrap();
+    assert_eq!(end, IdleEnd::Woken);
+    assert_eq!(asked, 4);
+    let t = c.conn.into_inner();
+    assert_eq!(t.timeouts, [Duration::from_millis(500), IO_TIMEOUT]);
+    assert_eq!(String::from_utf8_lossy(&t.written), "M1 SELECT \"INBOX\"\r\nM2 IDLE\r\nDONE\r\n");
+}
+
+/// A read that times out halfway through a line loses nothing: the line is finished by the next
+/// read, and framed from where it stopped.
+#[test]
+fn a_read_that_times_out_mid_line_loses_nothing() {
+    let mut c = Client::from_stream(Timed::new(&[
+        Some("* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\n"),
+        Some("+ idling\r\n"),
+        Some("* 4 EX"),
+        None,
+        Some("ISTS\r\n"),
+        Some("M1 OK done\r\n"),
+    ]))
+    .unwrap();
+    assert_eq!(c.idle(in_a_minute(), &mut || false).unwrap(), IdleEnd::Changed);
+    assert_eq!(c.conn.unread(), 0);
+    assert_eq!(sent_timed(c), "M1 IDLE\r\nDONE\r\n");
+}
+
+fn sent_timed(c: Client<Timed>) -> String {
+    String::from_utf8_lossy(&c.conn.into_inner().written).into_owned()
+}
+
+/// The time given runs out: `DONE`, nothing changed. A server that ends IDLE by itself has
+/// nothing to be told `DONE`.
+#[test]
+fn idle_ends_at_its_deadline() {
+    let s = b"* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\n+ idling\r\nM1 OK done\r\n";
+    let mut c = Client::from_stream(Script::new(s)).unwrap();
+    assert_eq!(c.idle(Instant::now(), &mut || false).unwrap(), IdleEnd::TimeUp);
+    assert_eq!(sent(c), "M1 IDLE\r\nDONE\r\n");
+
+    let s = b"* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\n+ idling\r\nM1 OK IDLE terminated\r\n";
+    let mut c = Client::from_stream(Script::new(s)).unwrap();
+    assert_eq!(c.idle(in_a_minute(), &mut || false).unwrap(), IdleEnd::TimeUp);
+    assert_eq!(sent(c), "M1 IDLE\r\n");
+}
+
+/// A server that doesn't offer IDLE is never sent it; one that refuses it leaves the connection
+/// good (not a fatal error), and the password isn't asked again for it.
+#[test]
+fn no_idle_without_the_capability_or_when_refused() {
+    let mut c = Client::from_stream(Script::new(b"* OK [CAPABILITY IMAP4rev1] hi\r\n")).unwrap();
+    assert!(matches!(c.idle(in_a_minute(), &mut || false), Err(NetError::Invalid(_))));
+    assert!(c.conn.into_inner().written.is_empty());
+
+    let mut c = Client::from_stream(Script::new(b"* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\nM1 NO not now\r\n")).unwrap();
+    let e = c.idle(in_a_minute(), &mut || false).err();
+    assert!(matches!(&e, Some(NetError::Server(m)) if m == "not now"), "{e:?}");
+    assert!(e.is_some_and(|e| !e.is_fatal() && !e.is_auth()));
+}
+
+/// `BYE` while idling: the connection is closed (to be opened again), and the usual read timeout
+/// is put back all the same.
+#[test]
+fn bye_during_idle_closes_the_connection() {
+    let mut c = Client::from_stream(Timed::new(&[
+        Some("* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\n"),
+        Some("+ idling\r\n"),
+        None,
+        Some("* BYE going down\r\n"),
+    ]))
+    .unwrap();
+    let e = c.idle(in_a_minute(), &mut || false).err();
+    assert!(matches!(&e, Some(NetError::Closed(m)) if m == "going down"), "{e:?}");
+    assert!(e.as_ref().is_some_and(NetError::is_fatal));
+    let t = c.conn.into_inner();
+    assert_eq!(t.timeouts, [Duration::from_millis(500), IO_TIMEOUT]);
+    assert_eq!(String::from_utf8_lossy(&t.written), "M1 IDLE\r\n");
+}
+
+/// While idling a server says little: a line past 64 KiB, a thousand responses that change
+/// nothing, or a literal past what the wait takes in, and the connection is dropped.
+#[test]
+fn a_hostile_server_while_idling_is_cut_short() {
+    let start = b"* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\n+ idling\r\n".to_vec();
+    let long = [&start[..], b"* OK ", vec![b'a'; 100_000].as_slice(), b"\r\n"].concat();
+    let many = [&start[..], b"* OK Still here\r\n".repeat(1_001).as_slice()].concat();
+    let literal = [&start[..], b"* 1 FETCH (BODY[] {2000000}\r\n"].concat();
+    for (what, s) in [("a long line", long), ("many lines", many), ("a big literal", literal)] {
+        let mut c = Client::from_stream(Script { step: 16 << 10, ..Script::new(&s) }).unwrap();
+        let e = c.idle(in_a_minute(), &mut || false).err();
+        assert!(matches!(&e, Some(NetError::TooLarge(_))), "{what}: {e:?}");
+        assert!(e.as_ref().is_some_and(NetError::is_fatal), "{what}");
+    }
+    // The usual limits are back after a wait: a long line is read again.
+    let mut s = b"* OK [CAPABILITY IMAP4rev1 IDLE] hi\r\n+ idling\r\nM1 OK done\r\n* SEARCH".to_vec();
+    for u in 1..=20_000u32 {
+        s.extend(format!(" {u}").as_bytes());
+    }
+    s.extend(b"\r\nM2 OK done\r\n");
+    let mut c = Client::from_stream(Script { step: 16 << 10, ..Script::new(&s) }).unwrap();
+    assert_eq!(c.idle(Instant::now(), &mut || false).unwrap(), IdleEnd::TimeUp);
+    assert_eq!(c.uids().unwrap().len(), 20_000);
+}
+
+/// New mail a server tells of in passing (in another command's answers) is kept, as IDLE won't
+/// be told it again; the count it already knew, or one that only made up for a message gone, is
+/// none. Selecting a folder starts over.
+#[test]
+fn new_mail_told_in_passing_is_kept() {
+    let s = b"* OK hi\r\n* 3 EXISTS\r\nM1 OK selected\r\n\
+* 3 EXISTS\r\nM2 OK\r\n\
+* 1 EXPUNGE\r\n* 2 EXISTS\r\nM3 OK\r\n\
+* 3 EXISTS\r\nM4 OK\r\n\
+* 9 EXISTS\r\nM5 OK selected\r\n";
+    let mut c = Client::from_stream(Script::new(s)).unwrap();
+    c.select("INBOX").unwrap();
+    c.noop().unwrap();
+    assert!(!std::mem::take(&mut c.news), "the same count");
+    c.noop().unwrap();
+    assert!(!std::mem::take(&mut c.news), "a message gone, said twice");
+    c.noop().unwrap();
+    assert!(std::mem::take(&mut c.news), "one more");
+    assert!(!c.news);
+    c.select("Archive").unwrap();
+    assert!(!c.news && c.exists == Some(9), "another folder: its own count");
 }

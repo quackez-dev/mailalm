@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/protocols/imap.rs (with `quote` from crates/net/src/protocols.rs and `days_from_civil` from crates/model/src/dates.rs). MIT OR Apache-2.0.
-// Changed: MailALM's blocking `ImapSession` over a private generic client; TLS or required STARTTLS only (PREAUTH in the clear refused); no QRESYNC, quota, IDLE or new-mail tracking; `UID SEARCH` from the search box and `CREATE` (imap/search.rs, MailALM's own, phase 8).
+// Changed: MailALM's blocking `ImapSession` over a private generic client; TLS or required STARTTLS only (PREAUTH in the clear refused); no QRESYNC or quota; IDLE on the selected folder, ended by a change, a deadline or a waiting command (imap/idle.rs), and new mail heard in passing told by the selected folder's message count; `UID SEARCH` from the search box and `CREATE` (imap/search.rs, MailALM's own, phase 8).
 
 //! A small IMAP4rev1 client (RFC 3501).
 //!
@@ -9,8 +9,9 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
+use std::time::Instant;
 
-use imap_proto::{Capability, Response, ResponseCode, Status};
+use imap_proto::{Capability, MailboxDatum, Response, ResponseCode, Status};
 use mailalm_model::{Folder, Security, Server};
 
 use crate::stream::{self, Stream};
@@ -18,12 +19,14 @@ use crate::{NetError, Result, clip};
 
 mod conn;
 mod folders;
+mod idle;
 mod messages;
 mod quotes;
 mod search;
 mod sign_in;
 mod utf7;
 use conn::Conn;
+pub use idle::{IdleEnd, MAX_IDLE};
 
 /// Largest literal accepted (a message source), and largest message appended.
 const MAX_LITERAL: usize = 64 << 20;
@@ -68,7 +71,38 @@ impl ImapSession {
         if !client.preauth {
             client.login(login, password)?;
         }
+        // What the server offers once signed in (IDLE among it); a server that signed in at its
+        // greeting may not have said. One that won't say is taken as offering nothing more.
+        if client.caps.is_empty()
+            && let Err(e) = client.capability()
+            && e.is_fatal()
+        {
+            return Err(e);
+        }
         Ok(ImapSession { client })
+    }
+
+    /// Whether the server offers IDLE (RFC 2177), as it said once signed in.
+    pub fn can_idle(&self) -> bool {
+        self.client.has("IDLE")
+    }
+
+    /// Whether the selected folder's message count grew in a command's answers since it was
+    /// selected or this was last asked: new mail the server told of in passing, which it won't
+    /// tell again in the next IDLE.
+    pub fn take_news(&mut self) -> bool {
+        std::mem::take(&mut self.client.news)
+    }
+
+    /// IDLE (RFC 2177) on the selected folder, until the server says it changed
+    /// ([`IdleEnd::Changed`]), `wake` says a command is waiting ([`IdleEnd::Woken`]: it is asked
+    /// at least every half second), or `until` ([`IdleEnd::TimeUp`]; at most [`MAX_IDLE`] from
+    /// now). The connection is then ready for the next command, the folder still selected. A
+    /// server without IDLE is [`NetError::Invalid`], with nothing sent; one that refuses it,
+    /// [`NetError::Server`] (the connection still good). `BYE`, a timeout, or more than an IDLE
+    /// takes in, and the connection is to be dropped.
+    pub fn idle(&mut self, until: Instant, wake: &mut dyn FnMut() -> bool) -> Result<IdleEnd> {
+        self.client.idle(until, wake)
     }
 
     /// `LIST "" "*"` (with SPECIAL-USE roles when the server has them, else
@@ -279,6 +313,11 @@ struct Client<S> {
     caps: HashSet<String>,
     /// The server greeted with `PREAUTH`: signed in already, with no password asked.
     preauth: bool,
+    /// How many messages the selected folder holds, as the server last said (`SELECT`, then its
+    /// `EXISTS`, less one for each `EXPUNGE`); `None` with no folder selected.
+    exists: Option<u32>,
+    /// That count grew since the folder was selected or [`ImapSession::take_news`] last asked.
+    news: bool,
 }
 
 fn caps_from(list: &[Capability<'_>]) -> HashSet<String> {
@@ -312,7 +351,7 @@ impl Client<Stream> {
 impl<S: Read + Write> Client<S> {
     /// A session on `s` that knows nothing of the server yet.
     fn new(s: S) -> Client<S> {
-        Client { conn: Conn::new(s), caps: HashSet::new(), preauth: false }
+        Client { conn: Conn::new(s), caps: HashSet::new(), preauth: false, exists: None, news: false }
     }
 
     /// Wrap a connected stream and read the server greeting.
@@ -369,9 +408,36 @@ impl<S: Read + Write> Client<S> {
         Ok(())
     }
 
-    /// Run a command: its untagged responses, then its tagged completion.
+    /// Run a command: its untagged responses, then its tagged completion. What they say of the
+    /// selected folder's count is kept ([`Client::heard`]).
     fn cmd(&mut self, parts: &[Part<'_>]) -> Result<Vec<Response<'static>>> {
-        self.conn.run(parts)
+        let rs = self.conn.run(parts)?;
+        for r in &rs {
+            self.heard(r);
+        }
+        Ok(rs)
+    }
+
+    /// Keeps up with what the server says of the selected folder: its message count, and whether
+    /// it grew. Whether `r` tells of a change there: a count other than the one known, a message
+    /// gone, flags changed (`FETCH`), recent mail.
+    fn heard(&mut self, r: &Response<'_>) -> bool {
+        match r {
+            Response::MailboxData(MailboxDatum::Exists(n)) => {
+                let known = self.exists.replace(*n);
+                if known.is_some_and(|k| *n > k) {
+                    self.news = true;
+                }
+                known != Some(*n)
+            }
+            Response::MailboxData(MailboxDatum::Recent(n)) => *n > 0,
+            Response::Expunge(_) => {
+                self.exists = self.exists.map(|k| k.saturating_sub(1));
+                true
+            }
+            Response::Fetch(..) | Response::Vanished { .. } => true,
+            _ => false,
+        }
     }
 
     fn noop(&mut self) -> Result<()> {

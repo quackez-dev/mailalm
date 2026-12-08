@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/stream.rs. MIT OR Apache-2.0.
-// Changed: one strict TLS check for every connection (no certificate trusted by hand), no IDLE timeouts, no "internet only" connections for web pictures; the STARTTLS check for early data is done by the IMAP client.
+// Changed: one strict TLS check for every connection (no certificate trusted by hand), IDLE's short read timeouts on the socket under TLS (`ReadTimeout`, a `&mut` trait), no "internet only" connections for web pictures; the STARTTLS check for early data is done by the IMAP client.
 
 //! Connections: TCP with timeouts, wrapped in TLS checked against Mozilla's roots and the
 //! system's, less what the system distrusts ([`trust`]).
@@ -38,6 +38,23 @@ impl Stream {
     /// Whether the connection is encrypted.
     pub(crate) fn is_tls(&self) -> bool {
         matches!(self, Stream::Tls(_))
+    }
+}
+
+/// A connection whose read timeout can change: IMAP's IDLE waits in short slices, to look between
+/// two whether a command is waiting, then puts [`IO_TIMEOUT`] back.
+pub(crate) trait ReadTimeout {
+    fn set_read_timeout(&mut self, t: Duration) -> io::Result<()>;
+}
+
+impl ReadTimeout for Stream {
+    fn set_read_timeout(&mut self, t: Duration) -> io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.set_read_timeout(Some(t)),
+            // TLS reads from the socket under it: the timeout is the socket's. A read that times
+            // out keeps what came of a record in rustls' buffer, to be finished by the next one.
+            Stream::Tls(s) => s.sock.set_read_timeout(Some(t)),
+        }
     }
 }
 
