@@ -3,7 +3,7 @@
 
 use mailalm_model::pim::ZoneRules;
 use mailalm_model::pim::ical::{self, Invitation};
-use mailalm_model::{AccountId, Change, Folder, Query, SenderDmarc, Summary};
+use mailalm_model::{AccountId, Change, DMARC_RULES, Folder, Query, SenderDmarc, Summary};
 use mailalm_store::Store;
 
 use crate::{Event, Reviewed};
@@ -32,6 +32,19 @@ pub(crate) fn dmarc_from_cache(store: &Store, path: &str, summaries: &mut [Summa
         }
     }
     changed
+}
+
+/// When the folder's DMARC results were worked out with older rules than [`DMARC_RULES`]: its
+/// `Unknown` ones are made `Unchecked`, to be looked at again (a pass or a failure stays). Whether
+/// they were.
+pub(crate) fn dmarc_outdated(version: u32, summaries: &mut [Summary]) -> bool {
+    if version >= DMARC_RULES {
+        return false;
+    }
+    for s in summaries.iter_mut().filter(|s| s.dmarc == SenderDmarc::Unknown) {
+        s.dmarc = SenderDmarc::Unchecked;
+    }
+    true
 }
 
 /// The summaries still without their DMARC result, newest first: their numbers.

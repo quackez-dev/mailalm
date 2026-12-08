@@ -214,6 +214,11 @@ pub struct Summary {
     pub dmarc: SenderDmarc,
 }
 
+/// The version of the rules [`SenderDmarc`] is worked out with: a folder whose results were
+/// worked out with older ones has its `Unknown` ones looked at again (2: the organizational
+/// domain a DMARC result names counts, and an aligned SPF or DKIM pass when there is no result).
+pub const DMARC_RULES: u32 = 2;
+
 /// What a message's DMARC result says of its sender (the From address's domain).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SenderDmarc {

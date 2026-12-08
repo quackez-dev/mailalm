@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use mailalm_mime::Outgoing;
-use mailalm_model::{Account, AccountId, Change, Flags, Folder, FolderRole, SenderDmarc, Summary, sort_folders};
+use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Flags, Folder, FolderRole, SenderDmarc, Summary, sort_folders};
 use mailalm_net::{ImapSession, Mailbox, NetError};
 use mailalm_store::{FolderState, Store};
 
@@ -494,10 +494,12 @@ impl Worker {
         }
 
         self.catch_up(&path, &mut summaries);
+        // Newer DMARC rules: the unknown results are looked at again.
+        local::dmarc_outdated(state.as_ref().map_or(DMARC_RULES, |s| s.dmarc_version), &mut summaries);
         self.read_dmarc(&path, &mut summaries, commands);
         sort_newest_first(&mut summaries);
         let _ = self.store.save_summaries(&path, &summaries);
-        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: mailbox.uidvalidity, uidnext: mailbox.uidnext, delta: None, dmarc_read: false });
+        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: mailbox.uidvalidity, uidnext: mailbox.uidnext, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES });
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path.clone(), summaries: summaries.clone() });
 

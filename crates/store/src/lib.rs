@@ -51,6 +51,10 @@ pub struct FolderState {
     /// MailALM read it were read again).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dmarc_read: bool,
+    /// The version of the DMARC rules ([`mailalm_model::DMARC_RULES`]) the folder's results were
+    /// last reset for: older, its `Unknown` results are looked at again.
+    #[serde(default)]
+    pub dmarc_version: u32,
 }
 
 /// Where MailALM's own rules stand in the Inbox: the newest message they have seen (its number).
@@ -205,7 +209,7 @@ impl Store {
     /// same UIDs. The index is read and written once for the whole batch, so a large import
     /// goes in batches of a few hundred messages.
     pub fn import_messages(&self, path: &str, batch: Vec<(Vec<u8>, Summary, String)>) -> io::Result<Vec<u32>> {
-        let mut state = self.folder_state(path).unwrap_or_else(|| FolderState { path: path.to_owned(), uidvalidity: 1, uidnext: 1, delta: None, dmarc_read: false });
+        let mut state = self.folder_state(path).unwrap_or_else(|| FolderState { path: path.to_owned(), uidvalidity: 1, uidnext: 1, delta: None, ..FolderState::default() });
         let mut summaries = self.summaries(path);
         let highest = summaries.iter().map(|s| s.uid).max().unwrap_or(0);
         let mut next = state.uidnext.max(highest.saturating_add(1)).max(1);
@@ -331,6 +335,7 @@ mod tests {
         assert_eq!(back.dmarc, mailalm_model::SenderDmarc::Unknown);
         let state: FolderState = serde_json::from_str(r#"{"path":"INBOX","uidvalidity":1,"uidnext":2}"#).expect("a state");
         assert!(!state.dmarc_read);
+        assert_eq!(state.dmarc_version, 0, "written before: its unknown results are looked at again");
     }
 
     #[test]
@@ -352,7 +357,7 @@ mod tests {
         s.remove_messages("Work/2026", &[7, 8]).expect("remove");
         assert!(!s.has_message("Work/2026", 7));
 
-        let state = FolderState { path: "Work/2026".into(), uidvalidity: 5, uidnext: 9, delta: Some("https://graph.example/delta".into()), dmarc_read: true };
+        let state = FolderState { path: "Work/2026".into(), uidvalidity: 5, uidnext: 9, delta: Some("https://graph.example/delta".into()), dmarc_read: true, dmarc_version: 2 };
         s.save_ids("Work/2026", &[(1, "AAMk-1".into())]).expect("ids");
         assert_eq!(s.ids("Work/2026"), vec![(1, "AAMk-1".to_string())]);
         s.save_folder_state(&state).expect("state");

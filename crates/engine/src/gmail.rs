@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use mailalm_mime::Outgoing;
-use mailalm_model::{Account, AccountId, Change, Folder, FolderRole, SenderDmarc, Summary};
+use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole, SenderDmarc, Summary};
 use mailalm_net::NetError;
 use mailalm_net::gmail::{FilterAction, GmailClient, LabelKind};
 use mailalm_net::google::GoogleClient;
@@ -511,11 +511,18 @@ impl Gmail {
             }
             let path = f.path.clone();
             let Some(mut state) = self.store.folder_state(&path) else { continue };
-            if state.dmarc_read {
+            if state.dmarc_read && state.dmarc_version >= DMARC_RULES {
                 continue;
             }
             let mut summaries = self.store.summaries(&path);
             let mut ids = Ids::load(&self.store, &path, state.uidnext);
+            // Newer rules: the unknown results are looked at again, once (kept so before reading).
+            if local::dmarc_outdated(state.dmarc_version, &mut summaries) {
+                self.save_folder(&path, &mut summaries, &mut ids);
+                state.dmarc_version = DMARC_RULES;
+                state.dmarc_read = false;
+                let _ = self.store.save_folder_state(&state);
+            }
             let done = self.read_dmarc(f, &mut summaries, &mut ids, commands);
             self.save_folder(&path, &mut summaries, &mut ids);
             if done {
@@ -570,7 +577,8 @@ impl Gmail {
     /// Syncs one folder. `history`: the mailbox's history id read just before (`None`: unknown).
     fn sync_folder(&mut self, folder: &Folder, history: Option<u64>, commands: &Receiver<Command>) {
         let path = folder.path.clone();
-        let state = self.store.folder_state(&path).unwrap_or_else(|| FolderState { path: path.clone(), ..FolderState::default() });
+        // A folder new to the cache: its summaries are made with the current DMARC rules.
+        let state = self.store.folder_state(&path).unwrap_or_else(|| FolderState { path: path.clone(), dmarc_read: true, dmarc_version: DMARC_RULES, ..FolderState::default() });
         let mark = history.map(|h| h.to_string());
         if mark.is_some() && state.delta == mark {
             // Nothing changed in the mailbox since this folder's last complete sync.
@@ -696,10 +704,10 @@ impl Gmail {
             }
         }
         self.save_folder(&path, &mut summaries, &mut ids);
-        let dmarc_read = state.dmarc_read;
+        let (dmarc_read, dmarc_version) = (state.dmarc_read, state.dmarc_version);
         // The history id is kept only once the folder is whole: else the next sync goes on.
         let delta = if complete { mark } else { None };
-        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta, dmarc_read });
+        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta, dmarc_read, dmarc_version });
         self.update_counts(&path, &summaries);
         if complete {
             self.prefetch(folder, &summaries, &ids, commands);

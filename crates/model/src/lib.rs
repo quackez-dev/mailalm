@@ -18,7 +18,7 @@ pub mod pim;
 pub mod query;
 pub mod rules;
 
-pub use mail::{Change, Flags, Folder, FolderRole, Person, Security, SenderDmarc, Server, Summary, sort_folders};
+pub use mail::{Change, DMARC_RULES, Flags, Folder, FolderRole, Person, Security, SenderDmarc, Server, Summary, sort_folders};
 pub use query::{FolderScope, Query, SavedSearch};
 
 use serde::{Deserialize, Serialize};

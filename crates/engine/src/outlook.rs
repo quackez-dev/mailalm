@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use mailalm_mime::Outgoing;
-use mailalm_model::{Account, AccountId, Change, Folder, FolderRole, Summary};
+use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole, Summary};
 use mailalm_net::NetError;
 use mailalm_net::graph::{DeltaNext, GraphClient};
 use mailalm_net::oauth::{self, Provider, Tokens};
@@ -452,6 +452,8 @@ impl Outlook {
         self.activity(Some(format!("Syncing {}…", folder.name())));
         let state = self.store.folder_state(&path).unwrap_or_else(|| FolderState { path: path.clone(), ..FolderState::default() });
         let mut summaries = self.store.summaries(&path);
+        // Newer DMARC rules: the unknown results are worked out again from the cache below.
+        local::dmarc_outdated(state.dmarc_version, &mut summaries);
         let mut ids = Ids::load(&self.store, &path, state.uidnext);
         let mut link = state.delta.clone();
         let mut full = link.is_none();
@@ -547,10 +549,10 @@ impl Outlook {
         local::dmarc_from_cache(&self.store, &path, &mut summaries);
         self.save_folder(&path, &mut summaries, &ids);
         if let Some(d) = &done_link {
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: Some(d.clone()), dmarc_read: false });
+            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: Some(d.clone()), dmarc_read: false, dmarc_version: DMARC_RULES });
         } else if full {
             // An unfinished first pass starts over next time; the numbers given so far are kept.
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: None, dmarc_read: false });
+            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES });
         }
         self.update_counts(&path, &summaries);
         if done_link.is_some() {
