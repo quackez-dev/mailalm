@@ -198,6 +198,21 @@ clic.
 
 ### 5.3 IMAP classique (Vidéotron, Bell, autres)
 
+- **Nouveaux courriels poussés par le serveur** : si le serveur offre IDLE (RFC 2177), la connexion IMAP du
+  compte reste ouverte et attend sur la Boîte de réception. Le serveur annonce un nouveau courriel dès son
+  arrivée ; MailALM lit alors la Boîte de réception (et le dossier ouvert) aussitôt, au plus une fois par
+  15 secondes.
+  - Une seule connexion : celle des commandes. Une commande de l'interface (ouvrir, déplacer, marquer) interrompt
+    l'attente en une demi-seconde au plus, plus un aller-retour avec le serveur.
+  - L'attente est relancée au moins toutes les 25 minutes (un serveur peut fermer une connexion muette après
+    30), et plus tôt pour un message mis en attente ou un suivi arrivé à échéance.
+  - Le courrier arrivé pendant qu'un autre dossier était ouvert, ou annoncé en passant dans la réponse à une
+    commande, est relu avant de reprendre l'attente : le serveur ne le redit pas pendant IDLE.
+  - Une connexion perdue pendant l'attente est rouverte, une minute après la dernière vérification au plus
+    tôt ; un serveur qui refuse IDLE passe à la vérification toutes les 3 minutes.
+  - Sans IDLE, la Boîte de réception et le dossier ouvert sont vérifiés toutes les 3 minutes. Dans les deux
+    cas, tous les dossiers sont resynchronisés toutes les 30 minutes.
+  - IDLE chez Vidéotron et Bell : à vérifier avec l'utilisateur (MailALM le détecte seul).
 - Le blocage et l'autorisation sont **locaux** : l'expéditeur bloqué va dans le dossier Indésirables du serveur
   à la réception, quand MailALM tourne.
 - Si le serveur offre ManageSieve, le blocage peut devenir une règle Sieve côté serveur (à vérifier pour

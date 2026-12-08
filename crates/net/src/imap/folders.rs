@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/protocols/imap/folders.rs (with `FolderRole::from_attribute` from crates/model/src/folder.rs). MIT OR Apache-2.0.
-// Changed: MailALM's `Folder` (name decoded from modified UTF-7, the server's name kept as `wire`); `\Noselect` and `\NonExistent` folders left out; `SELECT` gives a `Mailbox`; no QRESYNC, no create, rename, delete or empty.
+// Changed: MailALM's `Folder` (name decoded from modified UTF-7, the server's name kept as `wire`); `\Noselect` and `\NonExistent` folders left out; `SELECT` gives a `Mailbox` and starts the count new mail is told by; no QRESYNC, no create, rename, delete or empty.
 
 //! Folders: listed with their roles, counted and selected.
 
@@ -58,8 +58,12 @@ impl<S: Read + Write> Client<S> {
         Ok(out)
     }
 
-    /// `SELECT`, read-write: the folder's UIDVALIDITY, next UID and message count.
+    /// `SELECT`, read-write: the folder's UIDVALIDITY, next UID and message count. The count is
+    /// the one new mail is told by from then on ([`Client::heard`]); a `SELECT` that failed left
+    /// no folder selected (RFC 3501 §6.3.1).
     pub(super) fn select(&mut self, wire: &str) -> Result<Mailbox> {
+        self.exists = None;
+        self.news = false;
         let rs = self.cmd(&[Part::Text(&format!("SELECT {}", mailbox_arg(wire)))])?;
         let mut m = Mailbox::default();
         for r in rs {
@@ -73,6 +77,8 @@ impl<S: Read + Write> Client<S> {
                 _ => {}
             }
         }
+        self.exists = Some(m.exists);
+        self.news = false;
         Ok(m)
     }
 

@@ -4,7 +4,8 @@
 //! MailALM's network layer, all of it blocking (it runs on a worker thread):
 //!
 //! * [`ImapSession`]: a small, strict IMAP4rev1 client (RFC 3501) on top of `imap-proto`'s parser.
-//!   Server input is hostile: line, literal and per-command sizes are capped.
+//!   Server input is hostile: line, literal and per-command sizes are capped. New mail is pushed
+//!   by IDLE (RFC 2177) when the server offers it ([`ImapSession::idle`]).
 //! * [`smtp::send`]: message submission through `lettre` (RFC 6409, implicit TLS per RFC 8314, or
 //!   STARTTLS, required).
 //! * [`oauth`]: signing in to a Microsoft personal account or a Google account in the system
@@ -50,7 +51,7 @@ pub use http::{
     MAX_SENDER_PICTURE, MAX_SITE_PAGE, fetch_bimi_logo, fetch_gravatar, fetch_picture, fetch_site_icon, fetch_site_icon_on, fetch_site_page, gravatar_url,
     one_click_unsubscribe,
 };
-pub use imap::{Fetched, ImapSession, Mailbox};
+pub use imap::{Fetched, IdleEnd, ImapSession, MAX_IDLE, Mailbox};
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetError {

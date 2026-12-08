@@ -1,12 +1,12 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/protocols/imap/conn.rs. MIT OR Apache-2.0.
-// Changed: size caps fail with `TooLarge`, NO and BAD with `Server`; no IDLE wait; an unparsed response is logged by its length only; server text in errors is clipped.
+// Changed: size caps fail with `TooLarge`, NO and BAD with `Server`; the line cap is part of the limits (IDLE's are smaller), and IDLE's wait reads once at a time, a read that times out being no error; an unparsed response is logged by its length only; server text in errors is clipped.
 
 //! Response framing and the command loop: a response is one line plus any `{n}` literals it
-//! announces, taken off the buffer only once complete. Server input is hostile: a line, a
-//! literal and the whole of one command's responses are capped, and a command has an overall
-//! deadline.
+//! announces, taken off the buffer only once complete, so a read that times out (IDLE waits in
+//! short slices) leaves nothing half taken. Server input is hostile: a line, a literal and the
+//! whole of one command's responses are capped, and a command has an overall deadline.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
 use imap_proto::{Response, Status};
@@ -71,11 +71,13 @@ pub(super) struct Limits {
     /// Wall time for one command, so a server trickling a byte just inside the read timeout
     /// can't hold a command forever.
     pub(super) time: Duration,
+    /// Longest line outside literals ([`MAX_LINE`]; IDLE takes much less).
+    pub(super) line: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { bytes: 4 * MAX_LITERAL, responses: 1_000_000, time: Duration::from_secs(15 * 60) }
+        Limits { bytes: 4 * MAX_LITERAL, responses: 1_000_000, time: Duration::from_secs(15 * 60), line: MAX_LINE }
     }
 }
 
@@ -128,10 +130,12 @@ impl<S: Read + Write> Conn<S> {
         }
     }
 
-    /// Replace the per-command budget (the hostile-server tests shrink it).
-    #[cfg(test)]
-    pub(super) fn set_limits(&mut self, budget: Limits) {
-        self.limits = budget;
+    /// Replace the per-command budget, counting from now on as a new command does: IDLE's wait
+    /// has its own, and the hostile-server tests shrink it. The budget replaced is given back.
+    pub(super) fn set_limits(&mut self, budget: Limits) -> Limits {
+        let before = std::mem::replace(&mut self.limits, budget);
+        self.begin();
+        before
     }
 
     /// Give back the underlying stream (STARTTLS wraps it; tests read what was written).
@@ -144,12 +148,17 @@ impl<S: Read + Write> Conn<S> {
         &self.s
     }
 
+    /// The underlying stream, to change its read timeout (IDLE).
+    pub(super) fn stream_mut(&mut self) -> &mut S {
+        &mut self.s
+    }
+
     /// How many bytes were read from the server and not yet taken as a response.
     pub(super) fn unread(&self) -> usize {
         self.buf.get(self.pos..).map_or(0, <[u8]>::len)
     }
 
-    fn next_tag(&mut self) -> String {
+    pub(super) fn next_tag(&mut self) -> String {
         self.tag = self.tag.wrapping_add(1);
         format!("M{}", self.tag)
     }
@@ -180,13 +189,13 @@ impl<S: Read + Write> Conn<S> {
                     // The line's bytes looked through already hold no line end.
                     let from = searched.saturating_sub(i);
                     let Some(nl) = rest.get(from..).and_then(|r| r.iter().position(|&b| b == b'\n')).map(|p| p + from) else {
-                        if rest.len() > MAX_LINE {
+                        if rest.len() > self.limits.line {
                             return Err(NetError::TooLarge("response line too long".into()));
                         }
                         self.scanned = Scanned { i, searched: data.len(), literal: None };
                         return Ok(None);
                     };
-                    if nl > MAX_LINE {
+                    if nl > self.limits.line {
                         return Err(NetError::TooLarge("response line too long".into()));
                     }
                     let line = rest.get(..nl).unwrap_or_default();
@@ -219,6 +228,13 @@ impl<S: Read + Write> Conn<S> {
     }
 
     fn fill(&mut self) -> Result<()> {
+        self.read_more(false).map(drop)
+    }
+
+    /// One read from the server into the buffer. `quiet`: a read that times out is `Ok(false)`
+    /// rather than an error (IDLE waits in short slices); what came before it stays in the
+    /// buffer, and the response it is part of is framed from where the last look stopped.
+    fn read_more(&mut self, quiet: bool) -> Result<bool> {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(NetError::Io("the server took too long to answer one command".into()));
         }
@@ -227,12 +243,28 @@ impl<S: Read + Write> Conn<S> {
             self.pos = 0;
         }
         let mut tmp = [0u8; 32 << 10];
-        let n = self.s.read(&mut tmp)?;
+        let n = match self.s.read(&mut tmp) {
+            Ok(n) => n,
+            // Unix says a read timed out with `WouldBlock`, Windows with `TimedOut`.
+            Err(e) if quiet && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             return Err(NetError::Closed("connection closed".into()));
         }
         self.buf.extend_from_slice(tmp.get(..n).unwrap_or_default());
-        Ok(())
+        Ok(true)
+    }
+
+    /// IDLE's wait: the next response, parsed (as [`Conn::read`]), when one is whole in the
+    /// buffer or with at most one more read; `None` when that read timed out or brought only part
+    /// of one, which stays for the next call. One call waits one read timeout at most, unless a
+    /// server trickles a TLS record a byte at a time.
+    pub(super) fn read_waiting(&mut self) -> Result<Option<std::result::Result<Response<'static>, Vec<u8>>>> {
+        if self.complete_len()?.is_none() && (!self.read_more(true)? || self.complete_len()?.is_none()) {
+            return Ok(None);
+        }
+        self.read().map(Some)
     }
 
     /// The next complete response's bytes, counted against the current command's limits.
@@ -271,7 +303,7 @@ impl<S: Read + Write> Conn<S> {
         })
     }
 
-    fn send(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(super) fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.s.write_all(bytes)?;
         self.s.flush()?;
         Ok(())
@@ -302,7 +334,7 @@ impl<S: Read + Write> Conn<S> {
 
     /// Wait for the server's `+` go-ahead to send a literal. A completion instead is a refusal:
     /// the literal (a password, a message) is never sent.
-    fn wait_continue(&mut self, tag: &str, collected: &mut Vec<Response<'static>>) -> Result<()> {
+    pub(super) fn wait_continue(&mut self, tag: &str, collected: &mut Vec<Response<'static>>) -> Result<()> {
         loop {
             match self.read()? {
                 Ok(Response::Continue(_)) => return Ok(()),
@@ -314,7 +346,7 @@ impl<S: Read + Write> Conn<S> {
         }
     }
 
-    fn finish(&mut self, tag: &str, mut collected: Vec<Response<'static>>) -> Result<Vec<Response<'static>>> {
+    pub(super) fn finish(&mut self, tag: &str, mut collected: Vec<Response<'static>>) -> Result<Vec<Response<'static>>> {
         loop {
             match self.read()? {
                 Ok(Response::Done { tag: t, status, outcome }) if t.0 == tag => {
@@ -399,7 +431,7 @@ fn crlf_line_ends(raw: Vec<u8>) -> Vec<u8> {
 /// A response `imap-proto` couldn't parse: harmless if untagged; for our tag, read the status
 /// by hand so an odd completion line doesn't hang the command. Only its length is logged: what
 /// the server sends is never written to the log.
-fn check_unknown(tag: &str, raw: &[u8]) -> Result<()> {
+pub(super) fn check_unknown(tag: &str, raw: &[u8]) -> Result<()> {
     let text = String::from_utf8_lossy(raw);
     let mut words = text.split_whitespace();
     if words.next() == Some(tag) {
