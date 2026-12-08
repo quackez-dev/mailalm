@@ -22,7 +22,8 @@
 //!   photos of the user's own contacts, other contacts and directory
 //!   ([`graph::GraphClient::contact_photo`], [`google::contact_photo`]), a sender's Gravatar
 //!   picture ([`fetch_gravatar`]: Gravatar is told the address's SHA-256) and an icon of the
-//!   sender's own website ([`fetch_site_icon`]).
+//!   sender's own website ([`fetch_site_icon`], [`fetch_site_icon_on`] for `www.` of it, and
+//!   [`fetch_site_page`]: the start of its home page, where it declares its icon).
 //! * The calendars, tasks and contacts (phase 6): [`graph::GraphClient`] for Outlook.com
 //!   (calendars and events, invitations, Teams links, Microsoft To Do, contacts) and
 //!   [`google::GoogleClient`] for a Gmail account (Google Calendar with Meet links, Google Tasks,
@@ -45,7 +46,10 @@ pub mod oauth;
 pub mod smtp;
 mod stream;
 
-pub use http::{MAX_SENDER_PICTURE, fetch_bimi_logo, fetch_gravatar, fetch_picture, fetch_site_icon, gravatar_url, one_click_unsubscribe};
+pub use http::{
+    MAX_SENDER_PICTURE, MAX_SITE_PAGE, fetch_bimi_logo, fetch_gravatar, fetch_picture, fetch_site_icon, fetch_site_icon_on, fetch_site_page, gravatar_url,
+    one_click_unsubscribe,
+};
 pub use imap::{Fetched, ImapSession, Mailbox};
 
 #[derive(Debug, thiserror::Error)]

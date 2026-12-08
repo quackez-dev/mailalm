@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/http.rs. MIT OR Apache-2.0.
-// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on; a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only (MailALM's own).
+// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on; a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused (MailALM's own).
 
 //! A small blocking HTTP/1.1 client (RFC 9112) for the web services MailALM talks to: Microsoft's
 //! and Google's sign-in services (OAuth), Microsoft Graph and the Gmail API.
@@ -7,8 +7,9 @@
 //! Every connection is TLS through the same strict setup as IMAP ([`stream::tls`]); plain
 //! `http://` exists only in tests, to a server on this computer. `Content-Length` and `chunked`
 //! bodies; no redirect is followed (a 3xx is an answer like any other), but for the sender
-//! pictures' Gravatar and website icons, which follow one within the same site only. Answers are
-//! hostile input: the head and the body are capped, every number is checked.
+//! pictures' Gravatar and website icons (and the home page that declares one), which follow one
+//! within the same site only. Answers are hostile input: the head and the body are capped, every
+//! number is checked.
 
 use std::io::{self, ErrorKind, Read, Write};
 
@@ -147,6 +148,10 @@ pub(crate) struct Request {
     pub(crate) body: Vec<u8>,
     /// Largest body accepted in the answer.
     pub(crate) max: usize,
+    /// A larger body is no error: its first `max` bytes are kept, the rest is never read, and the
+    /// connection carries no other request (where the next answer would start is unknown). False
+    /// unless set: a body larger than `max` is then [`NetError::TooLarge`].
+    pub(crate) keep_first: bool,
 }
 
 impl std::fmt::Debug for Request {
@@ -158,7 +163,7 @@ impl std::fmt::Debug for Request {
 
 impl Request {
     pub(crate) fn new(method: &'static str, url: &str, max: usize) -> Request {
-        Request { method, url: url.into(), headers: Vec::new(), body: Vec::new(), max }
+        Request { method, url: url.into(), headers: Vec::new(), body: Vec::new(), max, keep_first: false }
     }
 
     pub(crate) fn get(url: &str, max: usize) -> Request {
@@ -263,7 +268,7 @@ impl Conn {
         if let Err(e) = write_request(&mut watch, req, url, keep) {
             return Err(Failure { error: e, sent: false, stale: watch.closed });
         }
-        match read_answer(&mut watch, req.max, req.method == "HEAD") {
+        match read_answer(&mut watch, req.max, req.keep_first, req.method == "HEAD") {
             Ok((resp, cut)) => {
                 let length_known = resp.header("Content-Length").is_some() || resp.header("Transfer-Encoding").is_some();
                 self.closing = !keep
@@ -443,8 +448,9 @@ fn read_head<S: Read>(s: &mut S, mut buf: Vec<u8>) -> Result<(u16, Vec<(String, 
 }
 
 /// The answer and its body (at most `max` bytes), read whole, and whether the connection can
-/// carry no other answer though this one came whole.
-fn read_answer<S: Read>(s: &mut S, max: usize, head_only: bool) -> Result<(Response, bool)> {
+/// carry no other answer though this one came whole. With `keep_first`, a larger body is cut to
+/// its first `max` bytes, and the connection then carries no other answer.
+fn read_answer<S: Read>(s: &mut S, max: usize, keep_first: bool, head_only: bool) -> Result<(Response, bool)> {
     let mut rest = Vec::new();
     for _ in 0..=MAX_INTERIM {
         let (status, headers, after) = read_head(s, rest)?;
@@ -462,9 +468,10 @@ fn read_answer<S: Read>(s: &mut S, max: usize, head_only: bool) -> Result<(Respo
         }
         let mut ahead = body::Ahead::new(s, rest);
         let both = resp.header("Content-Length").is_some() && resp.header("Transfer-Encoding").is_some();
-        body::copy_body(&mut ahead, &resp.headers, u64::try_from(max).unwrap_or(u64::MAX), &mut resp.body)?;
-        // Both lengths (RFC 9112 §6.3: the chunks count, and the connection is closed after), or
-        // bytes after the answer that nobody asked for.
+        body::copy_body(&mut ahead, &resp.headers, u64::try_from(max).unwrap_or(u64::MAX), keep_first, &mut resp.body)?;
+        // A body cut (its trailer lost, or its end left unread on purpose), both lengths (RFC 9112
+        // §6.3: the chunks count, and the connection is closed after), or bytes after the answer
+        // that nobody asked for.
         let cut = ahead.cut() || ahead.leftover() || both;
         return Ok((resp, cut));
     }
@@ -584,12 +591,75 @@ pub fn fetch_gravatar(address: &str) -> Result<Option<Vec<u8>>> {
 /// under it (`www.`), never elsewhere. `Ok(None)`: the site has none (a 4xx). Nothing is asked of
 /// a domain that isn't a name, nor of this computer or its network. What comes back is hostile:
 /// the caller checks its type from its content (no SVG, no HTML read) and decodes it with limits.
+/// [`fetch_site_icon_on`] with `domain` as both the site and the host.
 pub fn fetch_site_icon(domain: &str, path: &str) -> Result<Option<Vec<u8>>> {
-    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    if !crate::dns::name_ok(&domain) || local_host(&domain) || !path.starts_with('/') || path.len() > 256 || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(NetError::Invalid("not a website MailALM asks for its icon".into()));
-    }
-    fetch_within(&format!("https://{domain}{path}"), &domain, MAX_SENDER_PICTURE, "image/png,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/gif")
+    fetch_site_icon_on(domain, domain, path)
+}
+
+/// What a website's icon is asked as.
+const ICON_TYPES: &str = "image/png,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/gif";
+
+/// The longest path asked of a website for its icon. A path the site's home page declares
+/// (`<link rel="icon" href="…">`) may carry a version query (`/favicon?v=2`) or, on some sites, an
+/// image service's address percent-encoded in its query (`/_next/image?url=%2F_next%2F…&w=64`),
+/// longer than the 256 characters fixed paths needed; 512 still keeps the request line short.
+const MAX_ICON_PATH: usize = 512;
+
+/// Whether `path` may be asked of a website for its icon: it starts with `/` (so it can't name
+/// another host: the address's host ends at that `/`), is at most [`MAX_ICON_PATH`] long, and
+/// holds printable ASCII only (the usual URL characters, `?`, `&`, `=`, `%`…): no white space, no
+/// control, nothing that could change the request line it goes into. Anything else is to be
+/// percent-encoded by the caller.
+fn icon_path_ok(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= MAX_ICON_PATH && path.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// `site` and `host` as MailALM asks a website for its icon: each a DNS name (never an IP
+/// address), not this computer or its network, in lower case without a final dot, and `host`
+/// either `site` itself or a name under it (`www.<site>`), never another domain. `None` for
+/// anything else.
+fn site_and_host(site: &str, host: &str) -> Option<(String, String)> {
+    let normal = |n: &str| n.trim().trim_end_matches('.').to_ascii_lowercase();
+    let (site, host) = (normal(site), normal(host));
+    let public = |n: &str| crate::dns::name_ok(n) && !local_host(n);
+    let under = host == site || host.strip_suffix(site.as_str()).is_some_and(|rest| rest.ends_with('.'));
+    if public(site.as_str()) && public(host.as_str()) && under { Some((site, host)) } else { None }
+}
+
+/// An icon of a sender's own website, as [`fetch_site_icon`], asked of `host`: `site` itself or a
+/// name under it (`www.<site>`, for a site whose bare domain doesn't answer), never another
+/// domain. A `GET` of `https://<host><path>`, where `path` is a fixed one or the one the site's
+/// home page declares ([`fetch_site_page`]), query included (`/favicon?v=2`); printable ASCII
+/// only, at most 512 characters. The same headers only (no cookie, no `Referer`, no credentials,
+/// a connection of its own), at most [`MAX_SENDER_PICTURE`] bytes; a redirect is followed only to
+/// `https://` on `site` or a name under it. `Ok(None)`: nothing there (a 4xx). Nothing is sent
+/// for a site or host that isn't a public name, nor for a host outside the site. What comes back
+/// is hostile: the caller checks its type from its content and decodes it with limits.
+pub fn fetch_site_icon_on(site: &str, host: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let (site, host) = site_and_host(site, host)
+        .filter(|_| icon_path_ok(path))
+        .ok_or_else(|| NetError::Invalid("not a website MailALM asks for its icon".into()))?;
+    fetch_within(&format!("https://{host}{path}"), &site, MAX_SENDER_PICTURE, ICON_TYPES)
+}
+
+/// The most of a website's home page read: 512 KB. The `<link rel="icon">` tags sit in its
+/// `<head>`, in the first few KB; some home pages run past a megabyte.
+pub const MAX_SITE_PAGE: usize = 512 << 10;
+
+/// The start of a sender's website's home page, for the sender pictures: where the site declares
+/// its icon (`<link rel="icon" href="…">`), for a site with none at the usual paths (same
+/// conditions as [`fetch_site_icon`]: the caller sees to them). A `GET` of `https://<host>/`,
+/// `host` being `site` itself or a name under it (`www.<site>`), never another domain, with the
+/// usual headers and `Accept: text/html` only (no cookie, no `Referer`, no credentials, a
+/// connection of its own); a redirect is followed only to `https://` on `site` or a name under
+/// it. A `200` gives the first [`MAX_SITE_PAGE`] bytes of the page: a longer page is cut there,
+/// not refused, the rest never read and that connection closed. `Ok(None)`: no page (a 4xx).
+/// Nothing is sent for a site or host that isn't a public name, nor for a host outside the site.
+/// What comes back is hostile: the caller only looks in it for the icon's path, with its own
+/// limits, never with a web engine (nothing in it is run, nothing else it names is fetched).
+pub fn fetch_site_page(site: &str, host: &str) -> Result<Option<Vec<u8>>> {
+    let (site, host) = site_and_host(site, host).ok_or_else(|| NetError::Invalid("not a website MailALM reads for its icon".into()))?;
+    follow_within(&format!("https://{host}/"), &site, MAX_SITE_PAGE, "text/html", true)
 }
 
 /// Whether an address may be fetched for `site`: `https://` (plain http only in tests), on the
@@ -629,13 +699,19 @@ fn redirect_target(from: &Url, location: &str) -> Option<String> {
 /// `max` bytes; a 4xx but 408 and 429 gives `Ok(None)` (nothing there); anything else is an
 /// error, tried again later.
 fn fetch_within(url: &str, site: &str, max: usize, accept: &str) -> Result<Option<Vec<u8>>> {
+    follow_within(url, site, max, accept, false)
+}
+
+/// [`fetch_within`], where with `keep_first` a body larger than `max` is cut to its first `max`
+/// bytes rather than refused ([`Request::keep_first`]).
+fn follow_within(url: &str, site: &str, max: usize, accept: &str, keep_first: bool) -> Result<Option<Vec<u8>>> {
     let mut url = url.to_owned();
     for _ in 0..=MAX_HOPS {
         let u = Url::parse(&url)?;
         if !within_site(&u, site) {
             return Err(NetError::Invalid("a redirect to another site, which MailALM doesn't follow".into()));
         }
-        let resp = send(&Request::get(&url, max).header("Accept", accept))?;
+        let resp = send(&Request { keep_first, ..Request::get(&url, max) }.header("Accept", accept))?;
         match resp.status {
             200 => return Ok(Some(resp.body)),
             301 | 302 | 303 | 307 | 308 => {

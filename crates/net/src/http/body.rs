@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/http/body.rs. MIT OR Apache-2.0.
-// Changed: bodies go into memory only; no event-stream helpers; conflicting Content-Length fields refused; bytes after the answer reported, so the connection isn't used again.
+// Changed: bodies go into memory only; no event-stream helpers; conflicting Content-Length fields refused; bytes after the answer reported, so the connection isn't used again; a body can be cut at its cap rather than refused (a website's home page, MailALM's own), and that connection isn't used again either.
 
 //! An answer's body as it comes off the connection. Hostile input: the body is capped on its
 //! own bytes (not on the chunk framing around them), a line of the framing is at most 1 KB, and
@@ -20,8 +20,9 @@ pub(super) struct Ahead<'a, S> {
     s: &'a mut S,
     buf: Vec<u8>,
     pos: usize,
-    /// A chunked body came whole but its trailer didn't ([`copy_chunks`]): where the next answer
-    /// would start isn't known.
+    /// A chunked body came whole but its trailer didn't ([`copy_chunks`]), or a body was cut at
+    /// its cap on purpose ([`copy_body`]'s `keep_first`): where the next answer would start isn't
+    /// known.
     cut: bool,
 }
 
@@ -32,7 +33,7 @@ impl<'a, S: Read> Ahead<'a, S> {
     }
 
     /// Whether the body read was whole though the connection failed or ended before the answer
-    /// did: no other request can go on it.
+    /// did, or was cut at its cap with the rest left unread: no other request can go on it.
     pub(super) fn cut(&self) -> bool {
         self.cut
     }
@@ -93,12 +94,14 @@ fn size_text(max: u64) -> String {
 }
 
 /// The body of the answer with `headers`, at most `max` bytes, into `out`: by its chunks, its
-/// length, or to the end of the connection.
-pub(super) fn copy_body<S: Read>(body: &mut Ahead<'_, S>, headers: &[(String, String)], max: u64, out: &mut Vec<u8>) -> Result<u64> {
+/// length, or to the end of the connection. A larger body is [`NetError::TooLarge`], unless
+/// `keep_first`: then its first `max` bytes are kept and the rest is left unread, which marks the
+/// connection as one to send nothing more on ([`Ahead::cut`]).
+pub(super) fn copy_body<S: Read>(body: &mut Ahead<'_, S>, headers: &[(String, String)], max: u64, keep_first: bool, out: &mut Vec<u8>) -> Result<u64> {
     let too_big = || NetError::TooLarge(format!("the answer is larger than {}", size_text(max)));
     let ended = || NetError::Closed("the answer ended early".into());
     if fields(headers, "Transfer-Encoding").any(|t| t.to_ascii_lowercase().contains("chunked")) {
-        return copy_chunks(body, max, out);
+        return copy_chunks(body, max, keep_first, out);
     }
     let mut lengths = fields(headers, "Content-Length");
     if let Some(first) = lengths.next() {
@@ -108,13 +111,28 @@ pub(super) fn copy_body<S: Read>(body: &mut Ahead<'_, S>, headers: &[(String, St
         }
         let len: u64 = first.parse().map_err(|_| NetError::Protocol("bad Content-Length".into()))?;
         if len > max {
-            return Err(too_big());
+            if !keep_first {
+                return Err(too_big());
+            }
+            // The first `max` bytes only; the rest stays on a connection never used again.
+            body.cut = true;
+            return if body.copy(max, out)? == max { Ok(max) } else { Err(ended()) };
         }
         return if body.copy(len, out)? == len { Ok(len) } else { Err(ended()) };
     }
     // No length: the body runs to the end of the connection.
+    let start = out.len();
     let done = body.copy(max.saturating_add(1), out)?;
-    if done > max { Err(too_big()) } else { Ok(done) }
+    if done <= max {
+        return Ok(done);
+    }
+    if !keep_first {
+        return Err(too_big());
+    }
+    // The byte read past the cap goes; the rest of the body is never read.
+    out.truncate(start.saturating_add(usize::try_from(max).unwrap_or(usize::MAX)));
+    body.cut = true;
+    Ok(max)
 }
 
 /// The values of every field called `name`.
@@ -128,7 +146,9 @@ fn fields<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<I
 /// where the next answer starts. The body is whole at its last chunk: a connection that ends,
 /// stalls or fails in the trailer has lost nothing of it, and is marked as one to send nothing
 /// more on ([`Ahead::cut`]). A trailer that breaks the framing's own limits is still refused.
-fn copy_chunks<S: Read>(body: &mut Ahead<'_, S>, max: u64, out: &mut Vec<u8>) -> Result<u64> {
+/// With `keep_first`, a body larger than `max` is cut at `max` bytes (inside the chunk that
+/// crosses it), the rest left unread and the connection marked as cut.
+fn copy_chunks<S: Read>(body: &mut Ahead<'_, S>, max: u64, keep_first: bool, out: &mut Vec<u8>) -> Result<u64> {
     let ended = || NetError::Closed("the answer ended early".into());
     let mut done = 0u64;
     loop {
@@ -137,7 +157,13 @@ fn copy_chunks<S: Read>(body: &mut Ahead<'_, S>, max: u64, out: &mut Vec<u8>) ->
             break;
         }
         if done.saturating_add(size) > max {
-            return Err(NetError::TooLarge(format!("the answer is larger than {}", size_text(max))));
+            if !keep_first {
+                return Err(NetError::TooLarge(format!("the answer is larger than {}", size_text(max))));
+            }
+            // What is left under the cap, from this chunk; nothing after it is read.
+            let left = max.saturating_sub(done);
+            body.cut = true;
+            return if body.copy(left, out)? == left { Ok(max) } else { Err(ended()) };
         }
         if body.copy(size, out)? < size {
             return Err(ended());

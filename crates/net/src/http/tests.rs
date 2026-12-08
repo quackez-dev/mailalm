@@ -407,3 +407,118 @@ fn a_sender_picture_follows_redirects_only_within_its_site() {
         }
     }
 }
+
+/// A body past the cap, for a request that keeps its first bytes: cut to the cap and taken,
+/// whether it comes with its length, in chunks (the cap inside a chunk) or to the end of the
+/// connection, and that connection is never used again. A body exactly at the cap is whole, and
+/// its connection can carry the next request.
+#[test]
+fn a_body_past_the_cap_is_cut_when_its_start_is_kept() {
+    let (n, max) = (300, 100);
+    let long = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n{}", "x".repeat(n)).into_bytes();
+    let to_close = format!("HTTP/1.0 200 OK\r\n\r\n{}", "x".repeat(n)).into_bytes();
+    let exact = format!("HTTP/1.1 200 OK\r\nContent-Length: {max}\r\n\r\n{}", "x".repeat(max)).into_bytes();
+    for (i, (answer, usable)) in [(long, false), (chunked(n, 64), false), (chunked(n, 7), false), (to_close, false), (exact, true)].into_iter().enumerate() {
+        let (base, h) = serve(vec![answer]);
+        let url = Url::parse(&base).unwrap();
+        let mut conn = Conn::open(&url).unwrap();
+        let r = conn.send(&Request { keep_first: true, ..Request::get(&base, max) }, &url, true).unwrap();
+        assert!(r.status == 200 && r.body.len() == max && r.body.iter().all(|b| *b == b'x'), "answer {i}: {} bytes", r.body.len());
+        assert_eq!(conn.usable(), usable, "answer {i}");
+        drop(conn);
+        h.join().unwrap();
+    }
+}
+
+/// A home page past [`MAX_SITE_PAGE`] (some run past a megabyte, their icon declared in the first
+/// few KB) is cut there, not refused, with a length or in chunks; without keeping its start, the
+/// same page is still too large. It is asked as HTML, with nothing of the user's.
+#[test]
+fn a_long_home_page_is_cut_not_refused() {
+    let head = "<!doctype html><html><head><link rel=\"icon\" type=\"image/x-icon\" href=\"/favicon\" /></head><body>";
+    let page = format!("{head}{}", "x".repeat(MAX_SITE_PAGE + 600_000));
+    let with_length = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: id=1\r\nContent-Length: {}\r\n\r\n{page}", page.len()).into_bytes();
+    let (base, h) = serve(vec![
+        with_length.clone(),
+        chunked(MAX_SITE_PAGE * 2, 16 << 10),
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        with_length,
+    ]);
+    let site = "127.0.0.1";
+    let first = follow_within(&format!("{base}/"), site, MAX_SITE_PAGE, "text/html", true).unwrap().unwrap();
+    assert!(first.len() == MAX_SITE_PAGE && first.starts_with(head.as_bytes()), "{} bytes", first.len());
+    let chunks = follow_within(&format!("{base}/"), site, MAX_SITE_PAGE, "text/html", true).unwrap().unwrap();
+    assert_eq!(chunks.len(), MAX_SITE_PAGE);
+    assert_eq!(follow_within(&format!("{base}/"), site, MAX_SITE_PAGE, "text/html", true).unwrap(), None, "no page");
+    assert!(matches!(fetch_within(&format!("{base}/"), site, MAX_SITE_PAGE, "text/html"), Err(NetError::TooLarge(_))), "not cut");
+    let seen = h.join().unwrap();
+    assert_eq!(seen.len(), 4);
+    for req in &seen {
+        assert!(req.starts_with("GET / HTTP/1.1\r\n"), "{req}");
+        let lower = req.to_ascii_lowercase();
+        assert!(lower.contains("accept: text/html\r\n"), "{req}");
+        for word in ["cookie", "referer", "authorization", "origin"] {
+            assert!(!lower.contains(word), "{word} in {req}");
+        }
+    }
+}
+
+/// An icon or a home page is asked of the site or a name under it only (`www.`), never of another
+/// domain, nor of what isn't a public name: nothing is sent then. An icon's path may carry a
+/// query, but no white space, no control, nothing but printable ASCII, at most 512 characters.
+#[test]
+fn a_sites_icon_is_asked_of_the_site_or_a_name_under_it_only() {
+    let pair = |s: &str, h: &str| Some((s.to_owned(), h.to_owned()));
+    assert_eq!(site_and_host("maker.example", "www.maker.example"), pair("maker.example", "www.maker.example"));
+    assert_eq!(site_and_host(" Maker.EXAMPLE. ", "WWW.Maker.example."), pair("maker.example", "www.maker.example"));
+    assert_eq!(site_and_host("maker.example", "maker.example"), pair("maker.example", "maker.example"));
+    let refused = [
+        ("maker.example", "evil.com"),
+        ("maker.example", "notmaker.example"),
+        ("maker.example", "maker.example.evil.com"),
+        ("www.maker.example", "maker.example"),
+        ("maker.example", "127.0.0.1"),
+        ("maker.example", "www.maker.example:8080"),
+        ("maker.example", "printer.local"),
+        ("localhost", "www.localhost"),
+        ("com", "maker.example"),
+    ];
+    for (site, host) in refused {
+        assert_eq!(site_and_host(site, host), None, "{site} {host}");
+        assert!(matches!(fetch_site_icon_on(site, host, "/favicon"), Err(NetError::Invalid(_))), "{site} {host}");
+        assert!(matches!(fetch_site_page(site, host), Err(NetError::Invalid(_))), "{site} {host}");
+    }
+    let longest = format!("/{}", "a".repeat(MAX_ICON_PATH - 1));
+    for path in ["/favicon", "/favicon?v=2", "/_next/image?url=%2Ficon.png&w=64&q=75", "/i/f.ico;v=1", longest.as_str()] {
+        assert!(icon_path_ok(path), "{path}");
+    }
+    let too_long = format!("/{}", "a".repeat(MAX_ICON_PATH));
+    for path in ["favicon", "", "/a b", "/a\tb", "/caf\u{e9}.ico", "/x\r\nHost: evil.com", too_long.as_str()] {
+        assert!(!icon_path_ok(path), "{path:?}");
+        assert!(matches!(fetch_site_icon_on("maker.example", "www.maker.example", path), Err(NetError::Invalid(_))), "{path:?}");
+    }
+}
+
+/// A redirect from a name under the site (`www.<site>`) is followed on the site only, never to
+/// another one. Here the test server's `127.0.0.1`, read as a name, is one under `0.0.1`: it
+/// stands for `www.` of that site.
+#[test]
+fn a_redirect_from_www_to_another_site_is_refused() {
+    let (base, h) = serve(vec![
+        b"HTTP/1.1 301 Moved Permanently\r\nLocation: /home\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n<html>".to_vec(),
+        b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 302 Found\r\nLocation: https://0.0.1.evil.example/favicon\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    ]);
+    let site = "0.0.1";
+    assert_eq!(follow_within(&format!("{base}/"), site, 100, "text/html", true).unwrap().as_deref(), Some(&b"<html>"[..]));
+    assert!(matches!(follow_within(&format!("{base}/"), site, 100, "text/html", true), Err(NetError::Invalid(_))), "another site");
+    assert!(matches!(fetch_within(&format!("{base}/favicon"), site, 100, "image/png"), Err(NetError::Invalid(_))), "a name that only starts like the site");
+    let seen = h.join().unwrap();
+    assert_eq!(seen.len(), 4, "the redirects elsewhere were not followed");
+    assert!(seen[1].starts_with("GET /home HTTP/1.1\r\n"), "{}", seen[1]);
+    // As outside tests: from `www.` of the site to another domain.
+    let on = |s: &str| within_site(&Url::parse(s).unwrap(), "maker.example");
+    assert!(on("https://www.maker.example/favicon") && on("https://maker.example/"));
+    assert!(!on("https://evil.com/") && !on("https://notmaker.example/") && !on("https://www.maker.example.evil.com/"));
+}
