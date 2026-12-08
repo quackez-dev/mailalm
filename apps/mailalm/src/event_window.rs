@@ -477,8 +477,8 @@ impl EventEditor {
     }
 
     /// Shows the window. `choices` are the calendars that can be changed, `sources` every
-    /// account's calendars (for the clashes), `suggest` the addresses offered.
-    pub fn show(&mut self, ctx: &egui::Context, choices: &[CalendarChoice], accounts: &[AccountLook], sources: &[Source<'_>], generation: u64, suggest: &dyn Fn(&str) -> Vec<Person>) -> EditorAction {
+    /// account's calendars (for the clashes), `people` the people search of the guests field.
+    pub fn show(&mut self, ctx: &egui::Context, choices: &[CalendarChoice], accounts: &[AccountLook], sources: &[Source<'_>], generation: u64, people: &autocomplete::People<'_>) -> EditorAction {
         let title = if self.title.trim().is_empty() { if self.original.is_some() { tr("Event") } else { tr("New event") }.to_owned() } else { self.title.trim().to_owned() };
         let builder = ViewportBuilder::default().with_title(format!("{title} · MailALM")).with_app_id("mailalm").with_inner_size([1080.0, 780.0]).with_min_inner_size([640.0, 480.0]);
         ctx.show_viewport_immediate(ViewportId::from_hash_of(("mailalm-event", self.id)), builder, |ui, _class| {
@@ -492,7 +492,7 @@ impl EventEditor {
             self.update_clashes(sources, generation);
             let mut action = EditorAction::None;
             egui::CentralPanel::default().frame(Frame::new().fill(t::panel()).inner_margin(Margin::ZERO)).show(ui, |ui| {
-                action = self.body(ui, choices, accounts, suggest);
+                action = self.body(ui, choices, accounts, people);
             });
             action
         })
@@ -518,7 +518,7 @@ impl EventEditor {
         }
     }
 
-    fn body(&mut self, ui: &mut Ui, choices: &[CalendarChoice], accounts: &[AccountLook], suggest: &dyn Fn(&str) -> Vec<Person>) -> EditorAction {
+    fn body(&mut self, ui: &mut Ui, choices: &[CalendarChoice], accounts: &[AccountLook], people: &autocomplete::People<'_>) -> EditorAction {
         let mut action = EditorAction::None;
         let choice = choices.iter().find(|c| c.account == self.account && c.calendar == self.calendar).cloned();
         let provider = choice.as_ref().map(|c| c.provider);
@@ -666,7 +666,7 @@ impl EventEditor {
                 ui.add_space(side);
                 ui.vertical(|ui| {
                     ui.set_width(width);
-                    self.fields(ui, provider, &me, has_guests, suggest);
+                    self.fields(ui, provider, &me, has_guests, people);
                     if self.assistant_open && !wide {
                         ui.add_space(16.0);
                         ui.separator();
@@ -743,7 +743,7 @@ impl EventEditor {
     /// The form, as the mockup lays it out (eM Client's): a label on the left of each row, two
     /// fields a row where they pair (Reminder and Repeat, Location and Online meeting, Show as and
     /// Visibility), the others across.
-    fn fields(&mut self, ui: &mut Ui, provider: Option<Provider>, me: &str, has_guests: bool, suggest: &dyn Fn(&str) -> Vec<Person>) {
+    fn fields(&mut self, ui: &mut Ui, provider: Option<Provider>, me: &str, has_guests: bool, people: &autocomplete::People<'_>) {
         let id = self.id;
         let f = Form::new(ui.available_width());
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -902,7 +902,7 @@ impl EventEditor {
         // The guests, and the scheduling assistant's button.
         if edit {
             row(ui, tr("Guests"), true, |ui| {
-                autocomplete::field(ui, Id::unique(("mailalm-event-guests", id)), &mut self.guests, f.wide(), tr("name@example.com, …"), suggest);
+                autocomplete::field(ui, Id::unique(("mailalm-event-guests", id)), &mut self.guests, f.wide(), tr("name@example.com, …"), people);
                 if look::choice(ui, true, self.assistant_open, Lead::Icon(Icon::Calendar), tr("Schedule…"), 6).on_hover_text(tr("The scheduling assistant: your day, and free times")).clicked() {
                     self.assistant_open = !self.assistant_open;
                 }
@@ -1668,21 +1668,23 @@ impl Pim {
         self.editors.push(EventEditor::edit(id, account, e, at, calendar_reminders));
     }
 
-    /// Shows the event windows, and sends what they save or delete.
-    pub fn event_windows(&mut self, ctx: &egui::Context, cx: &Ctx<'_>) {
+    /// Shows the event windows, and sends what they save or delete. `picture` gives a person's
+    /// picture for the guests' search, when it is ready; what the search noted is returned.
+    pub fn event_windows(&mut self, ctx: &egui::Context, cx: &Ctx<'_>, picture: &dyn Fn(&str) -> Option<egui::TextureId>) -> autocomplete::Noted {
         if self.editors.is_empty() {
-            return;
+            return autocomplete::Noted::default();
         }
         let list = choices(&self.data, cx.ws);
         let accounts: Vec<AccountLook> = cx.ws.accounts().iter().map(|a| AccountLook { id: a.id, name: a.name.clone(), color: t::account(a.color) }).collect();
         let srcs = sources(&self.data, cx.ws);
         let book = &self.book;
         let suggest = |typed: &str| book.suggest(typed, 8);
+        let people = autocomplete::People::new(&suggest, picture);
         let generation = self.generation;
         let mut done: Vec<usize> = Vec::new();
         let mut sends: Vec<(AccountId, PimCommand, String)> = Vec::new();
         for (n, ed) in self.editors.iter_mut().enumerate() {
-            match ed.show(ctx, &list, &accounts, &srcs, generation, &suggest) {
+            match ed.show(ctx, &list, &accounts, &srcs, generation, &people) {
                 EditorAction::None => {}
                 EditorAction::Close => done.push(n),
                 EditorAction::Save(account, event, notify) => {
@@ -1702,6 +1704,7 @@ impl Pim {
                 }
             }
         }
+        let noted = people.noted();
         drop(srcs);
         for n in done.into_iter().rev() {
             if n < self.editors.len() {
@@ -1715,6 +1718,7 @@ impl Pim {
                 self.warn(tr("The account is not running: nothing was changed."));
             }
         }
+        noted
     }
 }
 

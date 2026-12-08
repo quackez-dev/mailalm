@@ -12,6 +12,7 @@ use mailalm_mime::Outgoing;
 use mailalm_model::AccountId;
 
 use super::MailApp;
+use crate::autocomplete::{Noted, People};
 use crate::compose::{AccountChoice, ButtonLook, Compose, ComposeAction, ComposeCtx, draw_button};
 use crate::fonts;
 use crate::i18n::{tr, trf};
@@ -60,7 +61,7 @@ impl MailApp {
     pub(super) fn compose_windows(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if !self.composes.is_empty() || !self.pim.editors.is_empty() {
-            self.pim.refresh_book(&self.boxes);
+            self.pim.refresh_book(&self.boxes, &self.settings.forgotten_addresses);
         }
         let accounts: Vec<AccountChoice> = self
             .ws
@@ -69,13 +70,16 @@ impl MailApp {
             .map(|a| AccountChoice { id: a.id, name: a.name.clone(), address: a.address.clone(), color: t::account(a.color), limit: SizeLimit::of(a.provider) })
             .collect();
         let mut results: Vec<(usize, ComposeAction)> = Vec::new();
-        {
+        let noted = {
             let book = &self.pim.book;
+            let senders = &self.senders;
             let suggest = |typed: &str| book.suggest(typed, 8);
+            let picture = |address: &str| senders.picture(address, None, false);
+            let people = People::new(&suggest, &picture);
             let cx = ComposeCtx {
                 accounts: &accounts,
                 writing: &self.settings.writing,
-                suggest: &suggest,
+                people: &people,
                 antidote: self.sending.antidote,
                 anti_oups: self.settings.anti_oups,
                 undo_delay: self.settings.undo_delay(),
@@ -89,7 +93,9 @@ impl MailApp {
                     results.push((n, a));
                 }
             }
-        }
+            people.noted()
+        };
+        self.people_noted(noted);
         // From the last, so that the indexes stay right as windows go.
         for (n, a) in results.into_iter().rev() {
             match a {
@@ -135,6 +141,24 @@ impl MailApp {
                         self.engine.send(account, Command::DeleteDraft(id));
                     }
                 }
+            }
+        }
+    }
+
+    /// Acts on what the people fields of the windows noted: the pictures they showed are looked
+    /// up, and the addresses forgotten are kept in the settings and offered no more.
+    pub(super) fn people_noted(&mut self, noted: Noted) {
+        for address in &noted.wanted {
+            self.senders.want(address, None, false);
+        }
+        let mut forgot = false;
+        for address in &noted.forgotten {
+            forgot |= self.settings.forget_address(address);
+        }
+        if forgot {
+            self.pim.rebuild_book();
+            if let Err(e) = self.settings.save() {
+                self.warn(e);
             }
         }
     }

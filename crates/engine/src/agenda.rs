@@ -202,6 +202,14 @@ struct Entry {
     contact: bool,
 }
 
+/// A person offered while typing, and where the address comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub person: Person,
+    /// From an account's address book; otherwise only seen in mail.
+    pub contact: bool,
+}
+
 /// The most addresses kept.
 const MAX_BOOK: usize = 100_000;
 
@@ -246,7 +254,7 @@ impl AddressBook {
 
     /// Up to `limit` people for what is typed: an address or a word of a name that starts with it
     /// first (contacts before addresses seen in mail), then those that contain it.
-    pub fn suggest(&self, typed: &str, limit: usize) -> Vec<Person> {
+    pub fn suggest(&self, typed: &str, limit: usize) -> Vec<Suggestion> {
         let t = typed.trim().to_lowercase();
         if t.is_empty() || limit == 0 {
             return Vec::new();
@@ -263,7 +271,7 @@ impl AddressBook {
             ranked.push((rank, e));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name_lower.cmp(&b.1.name_lower)).then_with(|| a.1.address_lower.cmp(&b.1.address_lower)));
-        ranked.into_iter().take(limit).map(|(_, e)| e.person.clone()).collect()
+        ranked.into_iter().take(limit).map(|(_, e)| Suggestion { person: e.person.clone(), contact: e.contact }).collect()
     }
 }
 
@@ -383,8 +391,9 @@ mod tests {
         book.add("bad", "not an address", true);
         book.add("Liz", "liz@zoetrope.example", false);
         assert_eq!(book.len(), 4);
-        let names: Vec<String> = book.suggest("zo", 10).into_iter().map(|p| p.name).collect();
-        assert_eq!(names, ["Anna Zorn", "Zoé Park (Studio)", "Liz"], "contacts first; a word of a name counts");
+        let found: Vec<(String, bool)> = book.suggest("zo", 10).into_iter().map(|s| (s.person.name, s.contact)).collect();
+        let want = [("Anna Zorn", true), ("Zoé Park (Studio)", true), ("Liz", false)].map(|(n, c)| (n.to_owned(), c));
+        assert_eq!(found, want, "contacts first; a word of a name counts; where each comes from");
         assert_eq!(book.suggest("ZACK", 10).len(), 1);
         assert!(book.suggest("  ", 10).is_empty());
         assert_eq!(book.suggest("example", 1).len(), 1);

@@ -67,7 +67,9 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("Click to select · Ctrl+click or Shift+click for several · right-click for actions · drag to a folder in Explorer", "Clic pour sélectionner · Ctrl+clic ou Maj+clic pour plusieurs · clic droit pour les actions · glisser vers un dossier de l'Explorateur"),
     ("Close the scheduling assistant", "Fermer l'assistant de planification"),
     ("Confidential", "Confidentiel"),
+    ("Contact", "Contact"),
     ("Every file is written with the \"from the internet\" mark: Office opens it in Protected View and Windows asks before running it.", "Chaque fichier est écrit avec la marque «\u{a0}provenant d'Internet\u{a0}»\u{a0}: Office l'ouvre en mode protégé et Windows demande avant de l'exécuter."),
+    ("Forget this address", "Oublier cette adresse"),
     ("Google Calendar creates the Meet link when you save; guests see it in their invitation.", "Google Agenda crée le lien Meet à l'enregistrement\u{a0}; les invités le voient dans leur invitation."),
     ("Guests can", "Les invités peuvent"),
     ("Hide advanced", "Masquer les options avancées"),
@@ -123,6 +125,7 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("This file can harm your PC if you open it. Save it only if you expected it from {sender}.", "Ce fichier peut nuire à votre PC si vous l'ouvrez. Enregistrez-le seulement si vous l'attendiez de {sender}."),
     ("This occurrence: {date}", "Cette occurrence\u{a0}: {date}"),
     ("Visibility", "Visibilité"),
+    ("Written to", "Écrit à"),
     ("You are a guest: only the organizer, {organizer}, can change this meeting. Answer it with the buttons above.", "Vous êtes parmi les invités\u{a0}: seul l'organisateur, {organizer}, peut modifier cette réunion. Répondez avec les boutons ci-dessus."),
     ("[MailALM: only the first {size} KB are shown.]", "[MailALM\u{a0}: seuls les {size} premiers Ko sont affichés.]"),
     ("\"{folder}\", the folders under it and their messages are removed from this PC. They can't be brought back (the files they were imported from are untouched).", "«\u{a0}{folder}\u{a0}», les dossiers qu'il contient et leurs messages sont retirés de ce PC. Ils ne pourront pas être récupérés (les fichiers d'où ils ont été importés ne sont pas touchés)."),
@@ -1365,4 +1368,5 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("The Trash is already empty.", "La corbeille est déjà vide."),
     ("MailALM is still reading this Trash: try again in a moment.", "MailALM lit encore cette corbeille\u{a0}: réessayez dans un instant."),
     ("Delete for good…", "Supprimer définitivement…"),
+    ("↑ ↓ to choose · Enter or Tab to add · Esc to close", "↑ ↓ pour choisir · Entrée ou Tab pour ajouter · Échap pour fermer"),
 ];

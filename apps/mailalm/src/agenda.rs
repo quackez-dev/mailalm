@@ -8,7 +8,7 @@
 //! Everything here came from a server or from mail: the model's readers cleaned and capped it;
 //! the pages show it as text, and a link only by its domain until the user clicks it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use egui::Color32;
@@ -211,12 +211,14 @@ impl Pim {
     }
 
     /// Gathers the addresses offered again, when the contacts or the mail changed (at most every
-    /// ten seconds): every account's contacts, then the people seen in the cached mail.
-    pub fn refresh_book(&mut self, boxes: &Mailboxes) {
+    /// ten seconds): every account's contacts, then the people seen in the cached mail but those
+    /// `forgotten` (lower case).
+    pub fn refresh_book(&mut self, boxes: &Mailboxes, forgotten: &[String]) {
         let key = (self.generation, boxes.generation);
         if key == self.book_key || self.book_at.is_some_and(|at| at.elapsed() < BOOK_EVERY) {
             return;
         }
+        let forgotten: HashSet<&str> = forgotten.iter().map(String::as_str).collect();
         let mut book = AddressBook::new();
         for d in self.data.values() {
             for c in &d.contacts {
@@ -230,7 +232,9 @@ impl Pim {
             for list in state.summaries.values() {
                 for s in list {
                     for p in std::iter::once(&s.from).chain(&s.to).chain(&s.cc) {
-                        book.add(&p.name, &p.address, false);
+                        if forgotten.is_empty() || !forgotten.contains(p.address.trim().to_lowercase().as_str()) {
+                            book.add(&p.name, &p.address, false);
+                        }
                     }
                 }
             }
@@ -238,6 +242,13 @@ impl Pim {
         self.book = book;
         self.book_key = key;
         self.book_at = Some(Instant::now());
+    }
+
+    /// The addresses offered are gathered again at the next [`Pim::refresh_book`], without
+    /// waiting (an address was forgotten).
+    pub fn rebuild_book(&mut self) {
+        self.book_key = (u64::MAX, u64::MAX);
+        self.book_at = None;
     }
 }
 
