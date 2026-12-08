@@ -3,24 +3,31 @@
 //! this order, each source with its own switch (Settings, Security); the first picture found is
 //! shown:
 //!
-//! 1. the photo of a contact with that address: the user's own contacts first (Outlook: Graph's
+//! 1. the photo of a contact with that address in the user's own contacts (Outlook: Graph's
 //!    photo of the contact; Gmail: the contact's own photo the People API names, never Google's
-//!    generated letter), then Gmail's "Other contacts" (people the user wrote to), asked of the
-//!    account's worker ([`mailalm_engine::PimCommand::ContactPhoto`]);
-//! 2. the photo of a colleague in the organization's directory (Google Workspace), asked the
-//!    same way. These two stay in the user's accounts: nothing goes to the sender or anyone else.
+//!    generated letter), or of a colleague in the organization's directory (Google Workspace),
+//!    asked of the account's worker ([`mailalm_engine::PimCommand::ContactPhoto`]). These stay in
+//!    the user's accounts: nothing goes to the sender or anyone else;
+//! 2. the sender's Gravatar picture: Gravatar is told the SHA-256 of the address (it learns who
+//!    writes to the user), 404 when there is none;
 //! 3. the logo the sender's domain publishes with BIMI (`senders/bimi.rs`), only when its DMARC
 //!    policy is enforced (`quarantine` or `reject`), as BIMI requires; an SVG read and drawn by
 //!    MailALM's own capped reader (`crate::svg`), over white;
-//! 4. the sender's Gravatar picture: Gravatar is told the SHA-256 of the address (it learns who
-//!    writes to the user), 404 when there is none;
-//! 5. an icon of the sender's own website (its organizational domain): `/apple-touch-icon.png`,
-//!    then `/favicon.ico`, PNG, JPEG, GIF or ICO (never SVG, never a page read), drawn over
-//!    white; never for a public mail service (gmail.com, outlook.com, videotron.ca…), whose
-//!    senders keep their initials.
+//! 4. an icon of the sender's own website (its organizational domain, then its `www.` name):
+//!    `/apple-touch-icon.png`, `/favicon.ico`, then the icons its home page declares
+//!    (`<link rel="icon">`, read from the page's first 512 KB, never shown nor run), only on the
+//!    same site, never on another domain; PNG, JPEG, GIF or ICO (never SVG), drawn over white;
+//!    never for a public mail service (gmail.com, outlook.com, videotron.ca…), whose senders keep
+//!    their initials;
+//! 5. the photo of the sender in Gmail's "Other contacts" (people the user wrote to), asked as 1.
 //!
-//! Sources 3 to 5 ask the internet: only for a message whose own DMARC check passed for the
-//! From address's domain, as the reading pane reads its `Authentication-Results` (or as the
+//! This is eM Client's order (the user's choice of 2026-12-08), which doesn't read "Other
+//! contacts": a company's logo goes before them.
+//!
+//! Sources 2 to 4 ask the internet: only for a message whose own DMARC check passed for the
+//! From address's domain or its organizational domain, or that, without a DMARC result, has an
+//! SPF or DKIM pass for that same domain ([`mailalm_safety::sender_dmarc`]; never on an ARC
+//! claim), as the reading pane reads its `Authentication-Results` (or as the
 //! message list worked it out when the summary was made: `Summary::dmarc`), never in a Junk
 //! folder. Every fetch is HTTPS, with no cookie and no `Referer`, at most 1 MB (a BIMI logo:
 //! 32 KB), a redirect followed only within the same site (none for a BIMI logo); decoded with
@@ -37,6 +44,7 @@
 
 mod bimi;
 mod cache;
+mod site;
 #[cfg(test)]
 mod tests;
 
@@ -78,8 +86,11 @@ const MAX_CANDIDATES: usize = 4;
 const INNER: u32 = 68;
 /// The smallest website icon taken, in pixels on a side.
 const MIN_ICON: u32 = 8;
-/// What is asked of a sender's website, in this order.
+/// What is asked of a sender's website, in this order (then the icons its home page declares).
 const SITE_ICONS: [&str; 2] = ["/apple-touch-icon.png", "/favicon.ico"];
+/// The tag of a website's icon in the cache: a lookup made before `www.` and the home page's
+/// icons were tried (no tag) is made again.
+const SITE_LOOKUP: &str = "2";
 /// How often the pictures kept on disk are counted again while Settings shows them.
 const KEPT_EVERY: Duration = Duration::from_secs(5);
 
@@ -351,35 +362,37 @@ impl Senders {
         }
     }
 
-    /// Where a sender's picture may come from, in order, each with its tag: the contacts with
-    /// that address whose source is on; then, when `internet`, the domain's BIMI logo (a domain
-    /// that passed DMARC), the Gravatar picture and the website's icon (not a public mail
-    /// service's), those that are on.
+    /// Where a sender's picture may come from, in order, each with its tag, as eM Client looks
+    /// (the user's choice of 2026-12-08): the photos of the user's own contacts and of the
+    /// organization's directory; then, when `internet`, the Gravatar picture, the domain's BIMI
+    /// logo (a domain that passed DMARC) and the website's icon (not a public mail service's),
+    /// those that are on; last, the photos of Gmail's "Other contacts" (people the user wrote to,
+    /// which eM Client doesn't read): a company's logo goes before them.
     fn sources(&self, address: &str, internet: bool, now: i64) -> Vec<(Key, String)> {
-        let mut out = Vec::new();
-        for k in self.contacts.get(address).map(Vec::as_slice).unwrap_or_default() {
-            let on = match k.origin {
-                ContactOrigin::Own | ContactOrigin::Other => self.choice.contacts,
-                ContactOrigin::Directory => self.choice.directory,
-            };
-            if on {
-                out.push((Key::Contact(k.account, k.id.clone()), k.tag.clone()));
+        let contacts = self.contacts.get(address).map(Vec::as_slice).unwrap_or_default();
+        let contact = |k: &&Known| match k.origin {
+            ContactOrigin::Own | ContactOrigin::Other => self.choice.contacts,
+            ContactOrigin::Directory => self.choice.directory,
+        };
+        let mut out: Vec<(Key, String)> = contacts
+            .iter()
+            .filter(|k| k.origin != ContactOrigin::Other)
+            .filter(&contact)
+            .map(|k| (Key::Contact(k.account, k.id.clone()), k.tag.clone()))
+            .collect();
+        if internet && let Some(domain) = bimi::domain_of(address) {
+            if self.choice.gravatar {
+                out.push((Key::Gravatar(address.to_owned()), address.to_owned()));
+            }
+            if self.choice.bimi && self.passes.passed(&domain, now) {
+                out.push((Key::Domain(domain.clone()), String::new()));
+            }
+            let org = bimi::org_domain(&domain);
+            if self.choice.website && !public_mail(&org) {
+                out.push((Key::Site(org), SITE_LOOKUP.to_owned()));
             }
         }
-        if !internet {
-            return out;
-        }
-        let Some(domain) = bimi::domain_of(address) else { return out };
-        if self.choice.bimi && self.passes.passed(&domain, now) {
-            out.push((Key::Domain(domain.clone()), String::new()));
-        }
-        if self.choice.gravatar {
-            out.push((Key::Gravatar(address.to_owned()), address.to_owned()));
-        }
-        let org = bimi::org_domain(&domain);
-        if self.choice.website && !public_mail(&org) {
-            out.push((Key::Site(org), String::new()));
-        }
+        out.extend(contacts.iter().filter(|k| k.origin == ContactOrigin::Other).filter(&contact).map(|k| (Key::Contact(k.account, k.id.clone()), k.tag.clone())));
         out
     }
 
@@ -692,22 +705,49 @@ fn look_up_gravatar(address: &str) -> (Kind, Vec<u8>) {
     }
 }
 
-/// A website's icon: [`SITE_ICONS`] asked in turn, the first that is a picture MailALM takes
-/// kept. None when neither is; failed (tried again sooner) when one couldn't be asked.
+/// A website's icon, on the site itself, then on its `www.` name: [`SITE_ICONS`] asked in turn,
+/// then the icons its home page declares on the same site ([`site::declared_icons`]); the first
+/// that is a picture MailALM takes is kept. None when none is; failed (tried again sooner) only
+/// when neither name answered.
 fn look_up_site(domain: &str) -> (Kind, Vec<u8>) {
-    let mut failed = false;
-    for path in SITE_ICONS {
-        match mailalm_net::fetch_site_icon(domain, path) {
+    let mut answered = false;
+    // What one answer says: a picture, or whether the site answered at all.
+    let mut take = |got: Result<Option<Vec<u8>>, NetError>| -> Option<Vec<u8>> {
+        match got {
             Ok(Some(bytes)) => {
-                if let Some(p) = icon_pixels(&bytes) {
-                    return (Kind::Picture, p);
-                }
+                answered = true;
+                icon_pixels(&bytes)
             }
-            Ok(None) | Err(NetError::Invalid(_) | NetError::TooLarge(_)) => {}
-            Err(_) => failed = true,
+            Ok(None) | Err(NetError::Invalid(_) | NetError::TooLarge(_)) => {
+                answered = true;
+                None
+            }
+            Err(_) => None,
+        }
+    };
+    for host in [domain.to_owned(), format!("www.{domain}")] {
+        for path in SITE_ICONS {
+            if let Some(p) = take(mailalm_net::fetch_site_icon_on(domain, &host, path)) {
+                return (Kind::Picture, p);
+            }
+        }
+        let page = match mailalm_net::fetch_site_page(domain, &host) {
+            Ok(Some(page)) => {
+                let _ = take(Ok(None));
+                page
+            }
+            other => {
+                let _ = take(other.map(|_| None));
+                continue;
+            }
+        };
+        for icon in site::declared_icons(&page, domain, &host) {
+            if let Some(p) = take(mailalm_net::fetch_site_icon_on(domain, &icon.host, &icon.path)) {
+                return (Kind::Picture, p);
+            }
         }
     }
-    if failed { (Kind::Failed, Vec::new()) } else { (Kind::None, Vec::new()) }
+    if answered { (Kind::None, Vec::new()) } else { (Kind::Failed, Vec::new()) }
 }
 
 /// A BIMI logo's pixels: the SVG read and drawn on [`SIDE`] pixels, over white, cut to a disc.

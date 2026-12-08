@@ -346,8 +346,10 @@ clic.
 - **Images des expéditeurs** (décisions du 2026-12-07 et du 2026-12-08) : à la place des initiales (liste,
   volet de lecture, popup), la première image trouvée, dans cet ordre, chaque source avec son interrupteur
   (Réglages, Sécurité, activées par défaut) :
-  1. la photo d'un contact : les contacts de l'utilisateur, puis ses « Autres contacts » Gmail (portée
-     `contacts.other.readonly`). Graph `GET /me/contacts/{id}/photo/$value` (compte Outlook) ; la photo propre
+  L'ordre est celui d'eM Client (décision du 2026-12-08) : 1, 2, 4, 3, 5, puis les « Autres contacts ».
+
+  1. la photo d'un contact : les contacts de l'utilisateur ; ses « Autres contacts » Gmail (portée
+     `contacts.other.readonly`) viennent en dernier, après les logos et les icônes. Graph `GET /me/contacts/{id}/photo/$value` (compte Outlook) ; la photo propre
      d'un contact Google (champ `photos` de l'API People, jamais la lettre générée), sur `*.googleusercontent.com` ;
   2. la photo d'une personne de l'annuaire de l'organisation (Google Workspace, portée `directory.readonly`,
      `people:listDirectoryPeople`). Pas pour Outlook : la connexion Microsoft ne sert que les comptes personnels ;
@@ -355,7 +357,9 @@ clic.
      si sa politique DMARC est appliquée (`quarantine` ou `reject`, `pct=100`), comme BIMI l'exige. `a=`
      (certificat de marque) n'est pas lu : le logo n'est jamais présenté comme une marque vérifiée ;
   4. l'image Gravatar : `https://gravatar.com/avatar/<SHA-256 de l'adresse>?s=96&d=404` ;
-  5. l'icône du site de l'expéditeur (domaine organisationnel) : `/apple-touch-icon.png`, puis `/favicon.ico`.
+  5. l'icône du site de l'expéditeur (domaine organisationnel, puis `www.`) : `/apple-touch-icon.png`,
+     `/favicon.ico`, puis les icônes que sa page d'accueil déclare (`<link rel="icon">`, 512 Ko lus au plus), sur
+     le même site seulement.
      Jamais pour un service de courriel public (gmail.com, outlook.com, hotmail, yahoo, icloud.com, videotron.ca,
      bell.net…).
 
@@ -364,7 +368,7 @@ clic.
   aux images et à l'autocomplétion. Un compte Gmail qui n'a pas accordé les deux portées continue de fonctionner :
   Réglages, Sécurité affiche un bandeau « Reconnecter Gmail ».
   - Les sources 3 à 5 interrogent Internet : **seulement pour un message qui a réussi DMARC** pour le domaine de
-    son `From`, selon l'en-tête `Authentication-Results` du fournisseur, lu à l'ouverture du message ou déjà dans
+    son `From` ou son domaine organisationnel, ou qui, sans résultat DMARC, a un SPF ou un DKIM réussi et aligné, selon l'en-tête `Authentication-Results` du fournisseur, lu à l'ouverture du message ou déjà dans
     la liste des messages (`Summary::dmarc` ; pour Outlook, seulement un message déjà téléchargé en entier).
     Gravatar et l'icône : `https://`, 1 Mo au plus, redirections suivies seulement sur le même site, PNG, JPEG,
     GIF ou ICO décodés avec limites, jamais de SVG.

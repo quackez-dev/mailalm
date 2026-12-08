@@ -32,8 +32,10 @@ block or allow a sender.
       which message or recipient;
     - the sender's Gravatar picture: MailALM sends Gravatar the SHA-256 fingerprint of the sender's address, never
       the address itself; Gravatar can still learn who writes to you;
-    - the icon of the sender's own website (never for public mail services such as gmail.com): that website sees
-      your computer's IP address ask for its icon.
+    - the icon of the sender's own website (never for public mail services such as gmail.com): MailALM asks for
+      its usual icon files and, when there are none, reads the start of its home page only to find the icon it
+      declares, on that same website (never another company's server); that website sees your computer's IP
+      address ask for them.
 - **Nothing is sent to the authors of MailALM or to anyone else**, apart from the sender pictures' lookups above.
   There is no telemetry, no analytics, no advertising, no automatic update and no crash reporting.
 - Your data is not sold, used for advertising, or used to train AI models. It is not shared or transferred to third

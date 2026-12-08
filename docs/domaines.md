@@ -147,9 +147,9 @@ Aucun nouveau domaine.
 
 ## Images des expéditeurs (décisions du 2026-12-07 et du 2026-12-08)
 
-Cherchées dans cet ordre, la première trouvée affichée : vos contacts (les vôtres, puis les « Autres contacts » de
-Gmail), l'annuaire de l'organisation (Google Workspace), le logo BIMI du domaine, l'image Gravatar, l'icône du
-site de l'expéditeur ; sinon les initiales. Chaque source a son interrupteur dans Réglages, Sécurité.
+Cherchées dans l'ordre d'eM Client (décision du 2026-12-08), la première trouvée affichée : vos contacts,
+l'annuaire de l'organisation (Google Workspace), l'image Gravatar, le logo BIMI du domaine, l'icône du site de
+l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Chaque source a son interrupteur dans Réglages, Sécurité.
 
 | Domaine | Port | Protocole | Quand |
 |---|---|---|---|
@@ -157,14 +157,16 @@ site de l'expéditeur ; sinon les initiales. Chaque source a son interrupteur da
 | **domaine choisi par le domaine expéditeur** (adresse `l=` de son enregistrement BIMI) | 443 (TLS) | HTTPS, une requête `GET` | Le logo SVG du domaine ci-dessus, s'il en publie un : 32 Ko au plus |
 | `graph.microsoft.com` (déjà listé) | 443 (TLS) | HTTPS, `GET /me/contacts/{id}/photo/$value` | Compte Outlook : l'expéditeur affiché est un de vos contacts ; une fois par contact, puis après 7 jours |
 | `*.googleusercontent.com` (en général `lh3.googleusercontent.com`) | 443 (TLS) | HTTPS, une requête `GET` **sans jeton** | Compte Gmail : l'expéditeur affiché est un de vos contacts, un de vos « Autres contacts » ou une personne de l'annuaire, qui a sa propre photo (adresse donnée par l'API People, champ `photos`, déjà sur `people.googleapis.com`) ; une fois par contact, puis après 7 jours |
-| `gravatar.com` (et, par redirection seulement, un nom sous `gravatar.com`) | 443 (TLS) | HTTPS, une requête `GET /avatar/<SHA-256 de l'adresse>?s=96&d=404` | Un expéditeur s'affiche, **le message a réussi DMARC**, hors Indésirables, et ni vos contacts, ni l'annuaire, ni BIMI n'ont d'image : 1 Mo au plus. Une fois par adresse, puis après 7 jours (1 jour après un échec) |
-| **domaine organisationnel de l'expéditeur** (et, par redirection seulement, un nom sous ce domaine) | 443 (TLS) | HTTPS, `GET /apple-touch-icon.png`, puis `GET /favicon.ico` | Mêmes conditions, aucune source précédente n'a d'image, et le domaine n'est **pas un service de courriel public** (gmail.com, outlook.com, hotmail.*, yahoo.*, icloud.com, videotron.ca, bell.net…) : 1 Mo au plus. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
+| `gravatar.com` (et, par redirection seulement, un nom sous `gravatar.com`) | 443 (TLS) | HTTPS, une requête `GET /avatar/<SHA-256 de l'adresse>?s=96&d=404` | Un expéditeur s'affiche, **le message a réussi DMARC**, hors Indésirables, et ni vos contacts ni l'annuaire n'ont d'image : 1 Mo au plus. Une fois par adresse, puis après 7 jours (1 jour après un échec) |
+| **domaine organisationnel de l'expéditeur**, puis `www.` + ce domaine (et, par redirection seulement, un nom sous ce domaine) | 443 (TLS) | HTTPS, `GET /apple-touch-icon.png`, `GET /favicon.ico`, puis `GET /` (la page d'accueil, 512 Ko au plus, seulement lue pour y trouver `<link rel="icon">`, jamais affichée ni exécutée) et au plus 3 icônes qu'elle déclare **sur le même site** (jamais un autre domaine, ni un CDN : décision du 2026-12-08) | Mêmes conditions, aucune source précédente n'a d'image, et le domaine n'est **pas un service de courriel public** (gmail.com, outlook.com, hotmail.*, yahoo.*, icloud.com, videotron.ca, bell.net…) : 1 Mo au plus. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
 
 - **Activé par défaut**, chaque source aussi ; désactivable en bloc ou source par source dans Réglages, Sécurité.
   Tout désactivé : rien n'est cherché, affiché ni écrit.
 - **DMARC d'abord** : BIMI, Gravatar et l'icône du site ne sont cherchés que pour un message **qui a réussi
-  DMARC** pour le domaine de son adresse `From`, selon l'en-tête `Authentication-Results` que le fournisseur du
-  compte a ajouté : lu à l'ouverture du message, ou déjà dans la liste des messages (Gmail demande cet en-tête
+  DMARC** pour le domaine de son adresse `From` ou son domaine organisationnel (alignement souple : Gmail écrit
+  `header.from=shop.example` pour `news.shop.example`), ou qui, sans résultat DMARC, a un SPF ou un DKIM
+  réussi pour ce même domaine (la condition de réussite de DMARC). Jamais d'après un commentaire ARC. Selon
+  l'en-tête `Authentication-Results` que le fournisseur du compte a ajouté : lu à l'ouverture du message, ou déjà dans la liste des messages (Gmail demande cet en-tête
   avec les autres ; IMAP le lit dans l'en-tête de la liste ; Outlook ne le donne que pour un message déjà
   téléchargé en entier, Graph ne l'offrant pas dans ses listes sans un coût trop lourd). Le logo BIMI demande en
   plus que le domaine ait réussi DMARC (liste gardée 180 jours dans

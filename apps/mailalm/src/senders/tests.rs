@@ -279,24 +279,26 @@ fn the_internet_is_asked_only_for_a_message_that_passed() {
     // In Junk: nothing, even passed.
     s.want("zoe@example.com", None, Dmarc::Passed, true);
     assert!(s.jobs.is_empty(), "nothing in Junk");
-    // A message read passes: the domain is remembered (on disk too); its logo is asked first.
+    // A message read passes: the domain is remembered (on disk too); its Gravatar is asked first.
     s.message_read(&key(2), Some("mx; dmarc=pass header.from=example.com"), "zoe@example.com");
     assert!(dir.join("senders").join("dmarc.json").is_file());
     s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 1);
-    assert_eq!(s.jobs[0].key(), &Key::Domain("example.com".to_owned()));
+    assert_eq!(s.jobs[0].key(), &Key::Gravatar("zoe@example.com".to_owned()));
     assert_eq!(s.picture("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false), None, "not found yet");
     s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 1, "under way: not asked twice");
-    // The domain has no logo: the next source, Gravatar.
-    s.slots.insert(Key::Domain("example.com".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    // No Gravatar picture: the next source, the domain's logo.
+    s.slots.insert(Key::Gravatar("zoe@example.com".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
     s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 2);
-    assert_eq!(s.jobs[1].key(), &Key::Gravatar("zoe@example.com".to_owned()));
-    // A pass the list saw counts as one read: the domain is remembered, its logo asked.
+    assert_eq!(s.jobs[1].key(), &Key::Domain("example.com".to_owned()));
+    // A pass the list saw counts as one read: the domain is remembered (its logo comes after the
+    // Gravatar picture asked now).
     s.want("Bob@Other.example", None, Dmarc::Passed, false);
     assert_eq!(s.jobs.len(), 3);
-    assert_eq!(s.jobs[2].key(), &Key::Domain("other.example".to_owned()));
+    assert_eq!(s.jobs[2].key(), &Key::Gravatar("bob@other.example".to_owned()));
+    assert!(s.passes.passed("other.example", crate::time::now()));
     // Off: nothing more is recorded or asked.
     s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
     assert!(s.jobs.is_empty());
@@ -324,14 +326,17 @@ fn the_sources_come_in_order_each_with_its_switch() {
     let logo = Key::Domain("example.com".to_owned());
     let gravatar = Key::Gravatar("zoe@example.com".to_owned());
     let site = Key::Site("example.com".to_owned());
-    assert_eq!(keys(&s, "zoe@example.com", true), [own.clone(), other.clone(), dir.clone(), logo.clone(), gravatar.clone(), site.clone()]);
-    assert_eq!(keys(&s, "zoe@example.com", false), [own.clone(), other.clone(), dir.clone()], "the internet not allowed");
+    // eM Client's order: own contacts and the directory, Gravatar, BIMI, the website, and the
+    // "Other contacts" last.
+    assert_eq!(keys(&s, "zoe@example.com", true), [own.clone(), dir.clone(), gravatar.clone(), logo.clone(), site.clone(), other.clone()]);
+    assert_eq!(keys(&s, "zoe@example.com", false), [own.clone(), dir.clone(), other.clone()], "the internet not allowed");
+    assert_eq!(s.sources("zoe@example.com", true, now)[4].1, "2", "a website icon looked up the new way");
     assert_eq!(s.sources("zoe@example.com", true, now)[0].1, "t-own", "a contact's tag");
     // Each switch leaves its source out.
     s.set_choice(SenderPictures { contacts: false, gravatar: false, ..SenderPictures::default() });
     assert_eq!(keys(&s, "zoe@example.com", true), [dir, logo, site]);
     s.set_choice(SenderPictures { directory: false, bimi: false, website: false, ..SenderPictures::default() });
-    assert_eq!(keys(&s, "zoe@example.com", true), [own, other, gravatar]);
+    assert_eq!(keys(&s, "zoe@example.com", true), [own, gravatar, other]);
     // A public mail service's sender: no website icon; a domain that never passed: no logo.
     s.set_choice(SenderPictures::default());
     assert_eq!(keys(&s, "ann@gmail.com", true), [Key::Gravatar("ann@gmail.com".to_owned())]);
@@ -450,4 +455,37 @@ fn a_website_icon_is_drawn_over_white_in_its_disc() {
     assert!(icon_pixels(&plain(16, 16, [0, 0, 0, 255], image::ImageFormat::Bmp)).is_none(), "no BMP");
     assert!(icon_pixels(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none(), "no SVG");
     assert!(icon_pixels(b"<html></html>").is_none());
+}
+
+#[test]
+fn a_home_page_declares_its_icons_on_its_own_site_only() {
+    use super::site::{Declared, declared_icons, on_site};
+    let at = |host: &str, path: &str| Declared { host: host.to_owned(), path: path.to_owned() };
+    // As a maker's page: a path on the name asked.
+    let maker = br#"<html><head><LINK REL="stylesheet" href="/a.css"><link rel="icon" type="image/x-icon" href="/favicon" /></head>"#;
+    assert_eq!(declared_icons(maker, "maker.example", "www.maker.example"), [at("www.maker.example", "/favicon")]);
+    // As a store's or a Wix site's: every icon on another domain (a CDN) is left out.
+    let cdn = br#"<link href="https://cdn.shopstatic.example/webapp/favicon_48x48.png" rel="icon"/><link rel='apple-touch-icon' href='https://static.wixstatic.com/media/x.jpg'>"#;
+    assert!(declared_icons(cdn, "shop.example", "www.shop.example").is_empty());
+    // Best first: Apple's touch icon, then the largest; masks and SVG never; no duplicate.
+    let many = br#"<link rel="shortcut icon" href="/s.ico"><link rel="icon" sizes="16x16 32x32" href="/32.png">
+        <link rel="mask-icon" href="/m.png"><link rel="icon" type="image/svg+xml" href="/v"><link rel="icon" href="/x.svg?v=1">
+        <link rel=icon sizes=192x192 href=/192.png><link rel="apple-touch-icon-precomposed" href="//cdn.example.com/a.png">
+        <link rel="apple-touch-icon" href="https://www.example.com/touch.png?v=2&amp;x=1"><link rel="icon" href="/32.png">"#;
+    assert_eq!(
+        declared_icons(many, "example.com", "example.com"),
+        [at("cdn.example.com", "/a.png"), at("www.example.com", "/touch.png?v=2&x=1"), at("example.com", "/192.png")]
+    );
+    // What is not on the site, or not a web address.
+    for href in ["http://example.com/i.png", "data:image/png;base64,AAAA", "javascript:x", "https://notexample.com/i.png", "https://example.com.evil.net/i.png",
+        "https://user@example.com/i.png", "https://example.com:8443/i.png", "https://[::1]/i.png", "/a b.png", ""]
+    {
+        assert_eq!(on_site(href, "example.com", "example.com"), None, "{href}");
+    }
+    assert_eq!(on_site("favicon.png", "example.com", "www.example.com"), Some(at("www.example.com", "/favicon.png")), "relative to /");
+    assert_eq!(on_site("https://WWW.Example.com.?x=1", "example.com", "example.com"), Some(at("www.example.com", "/?x=1")));
+    // A character outside ASCII is percent-encoded, as a browser sends it.
+    assert_eq!(on_site("/icône.png", "example.com", "example.com"), Some(at("example.com", "/ic%C3%B4ne.png")));
+    // `<linkx>` is another element; a page cut in a tag is read up to there.
+    assert!(declared_icons(br#"<linkx rel="icon" href="/a.png"><link rel="icon" href="/b"#, "example.com", "example.com").len() <= 1);
 }
