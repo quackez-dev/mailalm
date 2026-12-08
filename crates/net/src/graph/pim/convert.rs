@@ -6,7 +6,7 @@
 //! checked, numbers held to sane ranges.
 
 use mailalm_model::pim::{
-    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_TEXT, MeetingProvider,
+    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, ContactOrigin, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_TEXT, MeetingProvider,
     OnlineMeeting, Recurrence, Remote, Response, Task, TaskList, ZoneRules, clean_address, clean_line, clean_text, date_text, date_time_text,
     find_meeting_link, iana_of_windows, is_utc_name, local_time, nearest_midnight, parse_date_time, parse_hex_color, windows_of_iana,
 };
@@ -463,6 +463,7 @@ pub(super) fn contact_of(v: &Value) -> Option<Contact> {
         organization: clean_line(s(v, "companyName"), 300),
         job_title: clean_line(s(v, "jobTitle"), 300),
         photo_url: String::new(),
+        origin: ContactOrigin::Own,
     };
     (!c.display().is_empty()).then_some(c)
 }

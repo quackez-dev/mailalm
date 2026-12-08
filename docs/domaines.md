@@ -71,7 +71,7 @@ Aucun nouveau domaine.
 |---|---|---|---|
 | `www.googleapis.com` | 443 (TLS) | HTTPS (API Google Agenda v3, chemin `/calendar/v3`) | Compte Gmail : agendas, événements, invitations (réponses), création de liens Google Meet |
 | `tasks.googleapis.com` | 443 (TLS) | HTTPS (API Google Tasks v1) | Compte Gmail : listes de tâches et tâches |
-| `people.googleapis.com` | 443 (TLS) | HTTPS (API People v1), lecture seule | Compte Gmail : contacts, pour compléter les adresses |
+| `people.googleapis.com` | 443 (TLS) | HTTPS (API People v1), lecture seule | Compte Gmail : contacts, « Autres contacts » (`otherContacts`) et annuaire de l'organisation (`people:listDirectoryPeople`, Google Workspace), pour compléter les adresses et pour les images des expéditeurs |
 | `graph.microsoft.com` | 443 (TLS) | HTTPS (Microsoft Graph v1.0) | Compte Outlook : en plus du courriel, agendas et événements, réponses aux invitations, réunions Teams, tâches Microsoft To Do, contacts |
 
 - Aucun nouveau domaine pour les comptes Outlook : Graph sert aussi l'agenda (`/me/calendars`, `/me/events`), To
@@ -79,8 +79,12 @@ Aucun nouveau domaine.
 - Permissions supplémentaires demandées :
   - Microsoft : `Calendars.ReadWrite`, `Tasks.ReadWrite`, `Contacts.ReadWrite` (déléguées) ;
   - Google : `calendar`, `tasks`, `contacts.readonly` (les contacts Google ne servent qu'à l'autocomplétion :
-    MailALM ne les modifie pas).
-  Un compte connecté avant la phase 6 doit se reconnecter pour les accorder.
+    MailALM ne les modifie pas) ;
+  - Google, depuis le 2026-12-08 : `contacts.other.readonly` et `directory.readonly`, en lecture seule (les
+    « Autres contacts » et l'annuaire servent à l'autocomplétion et aux images des expéditeurs).
+  Un compte connecté avant la phase 6 doit se reconnecter pour les accorder. Un compte Gmail connecté avant le
+  2026-12-08 continue de fonctionner sans les deux dernières : Réglages, Sécurité affiche alors un bandeau
+  « Reconnecter Gmail ».
 - Les liens Meet et Teams sont créés par Google et Microsoft eux-mêmes, sur leurs serveurs. MailALM garde le lien
   reçu pour l'afficher ; il ne l'ouvre jamais seul.
 - Comme pour l'API Gmail, les API Google donnent des jetons de pagination, jamais des liens à suivre. Les liens de
@@ -141,23 +145,31 @@ Aucun nouveau domaine.
 - **Messages HTML** : convertis en mise en page interne par MailALM (pas de moteur web) ; ni script, ni
   formulaire, ni CSS distant, ni cadre. Les images jointes au message (`cid:`) s'affichent sans réseau.
 
-## Images des expéditeurs (décision du 2026-12-07)
+## Images des expéditeurs (décisions du 2026-12-07 et du 2026-12-08)
+
+Cherchées dans cet ordre, la première trouvée affichée : vos contacts (les vôtres, puis les « Autres contacts » de
+Gmail), l'annuaire de l'organisation (Google Workspace), le logo BIMI du domaine, l'image Gravatar, l'icône du
+site de l'expéditeur ; sinon les initiales. Chaque source a son interrupteur dans Réglages, Sécurité.
 
 | Domaine | Port | Protocole | Quand |
 |---|---|---|---|
-| résolveur DNS de Windows (celui que Windows est réglé pour utiliser) | celui de Windows | DNS, enregistrements TXT seulement (`DnsQuery_W`, sans fichier `hosts`, NetBIOS ni multidiffusion) | Un expéditeur s'affiche (liste, volet de lecture, popup) et **son domaine a réussi DMARC** dans un message lu : `_dmarc.<domaine>`, sinon `_dmarc.<domaine organisationnel>` ; puis, si la politique est `quarantine` ou `reject` à 100 %, `default._bimi.<domaine>`, sinon `default._bimi.<domaine organisationnel>`. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
+| résolveur DNS de Windows (celui que Windows est réglé pour utiliser) | celui de Windows | DNS, enregistrements TXT seulement (`DnsQuery_W`, sans fichier `hosts`, NetBIOS ni multidiffusion) | Un expéditeur s'affiche (liste, volet de lecture, popup), **le message a réussi DMARC** et son domaine aussi dans un message vu : `_dmarc.<domaine>`, sinon `_dmarc.<domaine organisationnel>` ; puis, si la politique est `quarantine` ou `reject` à 100 %, `default._bimi.<domaine>`, sinon `default._bimi.<domaine organisationnel>`. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
 | **domaine choisi par le domaine expéditeur** (adresse `l=` de son enregistrement BIMI) | 443 (TLS) | HTTPS, une requête `GET` | Le logo SVG du domaine ci-dessus, s'il en publie un : 32 Ko au plus |
 | `graph.microsoft.com` (déjà listé) | 443 (TLS) | HTTPS, `GET /me/contacts/{id}/photo/$value` | Compte Outlook : l'expéditeur affiché est un de vos contacts ; une fois par contact, puis après 7 jours |
-| `*.googleusercontent.com` (en général `lh3.googleusercontent.com`) | 443 (TLS) | HTTPS, une requête `GET` **sans jeton** | Compte Gmail : l'expéditeur affiché est un de vos contacts qui a sa propre photo (adresse donnée par l'API People, champ `photos`, déjà sur `people.googleapis.com`) ; une fois par contact, puis après 7 jours |
+| `*.googleusercontent.com` (en général `lh3.googleusercontent.com`) | 443 (TLS) | HTTPS, une requête `GET` **sans jeton** | Compte Gmail : l'expéditeur affiché est un de vos contacts, un de vos « Autres contacts » ou une personne de l'annuaire, qui a sa propre photo (adresse donnée par l'API People, champ `photos`, déjà sur `people.googleapis.com`) ; une fois par contact, puis après 7 jours |
+| `gravatar.com` (et, par redirection seulement, un nom sous `gravatar.com`) | 443 (TLS) | HTTPS, une requête `GET /avatar/<SHA-256 de l'adresse>?s=96&d=404` | Un expéditeur s'affiche, **le message a réussi DMARC**, hors Indésirables, et ni vos contacts, ni l'annuaire, ni BIMI n'ont d'image : 1 Mo au plus. Une fois par adresse, puis après 7 jours (1 jour après un échec) |
+| **domaine organisationnel de l'expéditeur** (et, par redirection seulement, un nom sous ce domaine) | 443 (TLS) | HTTPS, `GET /apple-touch-icon.png`, puis `GET /favicon.ico` | Mêmes conditions, aucune source précédente n'a d'image, et le domaine n'est **pas un service de courriel public** (gmail.com, outlook.com, hotmail.*, yahoo.*, icloud.com, videotron.ca, bell.net…) : 1 Mo au plus. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
 
-- **Activé par défaut**, désactivable dans Réglages, Sécurité : rien n'est alors cherché, affiché ni écrit.
-- **DMARC d'abord** : seul un domaine dont un message a réussi DMARC, selon l'en-tête `Authentication-Results`
-  que le fournisseur du compte a ajouté, est cherché (liste gardée 180 jours dans
-  `%LOCALAPPDATA%\MailALM\cache\senders\dmarc.json`). Le logo ne s'affiche jamais pour un message dont le propre
-  DMARC n'a pas réussi, ni dans Indésirables ; un message qui échoue à DMARC n'affiche aucune image, pas même la
-  photo d'un contact. Un message pas encore ouvert (liste, popup) montre le logo d'un domaine qui a réussi : une
-  usurpation devrait alors avoir passé un fournisseur qui n'applique pas la politique `quarantine` ou `reject`
-  exigée.
+- **Activé par défaut**, chaque source aussi ; désactivable en bloc ou source par source dans Réglages, Sécurité.
+  Tout désactivé : rien n'est cherché, affiché ni écrit.
+- **DMARC d'abord** : BIMI, Gravatar et l'icône du site ne sont cherchés que pour un message **qui a réussi
+  DMARC** pour le domaine de son adresse `From`, selon l'en-tête `Authentication-Results` que le fournisseur du
+  compte a ajouté : lu à l'ouverture du message, ou déjà dans la liste des messages (Gmail demande cet en-tête
+  avec les autres ; IMAP le lit dans l'en-tête de la liste ; Outlook ne le donne que pour un message déjà
+  téléchargé en entier, Graph ne l'offrant pas dans ses listes sans un coût trop lourd). Le logo BIMI demande en
+  plus que le domaine ait réussi DMARC (liste gardée 180 jours dans
+  `%LOCALAPPDATA%\MailALM\cache\senders\dmarc.json`). Rien n'est cherché ni affiché dans Indésirables, ni pour un
+  message qui échoue à DMARC (bandeau rouge) : pas même la photo d'un contact.
 - **Le logo** : `https://` seulement, en TLS vérifié ; une adresse IP, `localhost` ou un nom du réseau local est
   refusé avant tout envoi ; une redirection n'est pas suivie ; seule une réponse `200` est gardée. La requête ne
   porte que `Host`, `User-Agent: MailALM/<version>` et `Accept: image/svg+xml` : ni cookie, ni `Referer`, ni
@@ -168,11 +180,23 @@ Aucun nouveau domaine.
 - **Ce que le domaine apprend** : son serveur DNS voit la question (posée par le résolveur de Windows, pas par le
   PC directement en général) ; le serveur du logo voit l'adresse IP du PC et l'heure, une fois par semaine au
   plus, jamais quel message ni quel destinataire (l'adresse du logo est la même pour tous).
-- **Photos des contacts** : vos propres contacts seulement, par votre compte (Graph avec votre jeton), ou à
-  l'adresse que Google donne pour la photo du contact (sans jeton : l'adresse suffit). 4 Mo au plus, PNG, JPEG ou
-  GIF reconnus par leur contenu, décodés avec limites, réduits à 96 pixels.
-- **Cache** : les images, réduites, dans `cache\senders\logos\` et `cache\<compte>\photos\` (effacées avec le
-  compte).
+- **Photos des contacts** : vos propres contacts, vos « Autres contacts » Gmail (les personnes à qui vous avez
+  écrit) et les personnes de l'annuaire de votre organisation (Google Workspace), par votre compte (Graph avec
+  votre jeton), ou à l'adresse que Google donne pour la photo (sans jeton : l'adresse suffit). 4 Mo au plus, PNG,
+  JPEG ou GIF reconnus par leur contenu, décodés avec limites, réduits à 96 pixels. Pas d'annuaire pour Outlook :
+  la connexion Microsoft de MailALM ne sert que les comptes personnels (`consumers`).
+- **Gravatar** : la requête porte l'empreinte SHA-256 de l'adresse de l'expéditeur, jamais l'adresse ; Gravatar
+  apprend quand même qui vous écrit (l'empreinte d'une adresse connue se recalcule). `d=404` : une personne sans
+  image donne une erreur 404, jamais une image générée.
+- **Icône du site** : demandée au site de l'expéditeur seulement (son domaine organisationnel, sans la page
+  d'accueil ni aucune autre page) ; ce site voit l'adresse IP du PC demander son icône. PNG, JPEG, GIF ou ICO
+  reconnus par leur contenu, décodés avec limites ; ni SVG ni HTML. Dessinée sur fond blanc, dans un disque.
+- **Gravatar et icône** : `https://` seulement, en TLS vérifié, sans cookie, `Referer` ni identifiant ; une adresse
+  IP, `localhost` ou un nom du réseau local est refusé ; trois redirections au plus, chacune sur le même site
+  (`gravatar.com`, ou le domaine de l'expéditeur et ses sous-domaines), jamais vers un autre ; 1 Mo au plus.
+- **Cache** : les images, réduites, dans `cache\senders\logos\`, `cache\senders\gravatar\`,
+  `cache\senders\sites\` et `cache\<compte>\photos\` (effacées avec le compte). « Oublier toutes les images »
+  (Réglages, Sécurité) les efface toutes ; la liste des domaines qui ont réussi DMARC reste.
 
 ## Phase 8 : règles, report, recherche, désabonnement
 

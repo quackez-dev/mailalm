@@ -400,3 +400,32 @@ fn a_sync_lets_the_user_read_between_its_parts() {
     handle(&mut w, PimCommand::Sync);
     assert!(!w.calls.iter().any(|c| c == "serve"), "{:?}", w.calls);
 }
+
+/// The contacts kept: the user's own first, then the other contacts and the directory's people,
+/// each with its origin, none twice; a part that could not be read keeps what the cache had.
+#[test]
+fn other_contacts_and_the_directory_come_after_the_own_ones() {
+    let c = |id: &str, origin: ContactOrigin| Contact { remote: Remote::new(id, ""), name: id.into(), emails: vec![format!("{id}@x.example")], origin, ..Contact::default() };
+    let own = vec![c("people/c1", ContactOrigin::Own)];
+    let other = vec![c("otherContacts/c2", ContactOrigin::Own), c("people/c1", ContactOrigin::Own)];
+    let directory = vec![c("people/9", ContactOrigin::Own)];
+    let kept = merged_contacts(own.clone(), Some(other), Some(directory), &[]);
+    let ids: Vec<(&str, ContactOrigin)> = kept.iter().map(|k| (k.remote.id.as_str(), k.origin)).collect();
+    assert_eq!(ids, [("people/c1", ContactOrigin::Own), ("otherContacts/c2", ContactOrigin::Other), ("people/9", ContactOrigin::Directory)]);
+    // The directory could not be read: the cache's stay; the other contacts were read empty.
+    let again = merged_contacts(own, Some(Vec::new()), None, &kept);
+    let ids: Vec<&str> = again.iter().map(|k| k.remote.id.as_str()).collect();
+    assert_eq!(ids, ["people/c1", "people/9"]);
+}
+
+/// A sync keeps the own contacts the provider gave, a provider without other contacts or
+/// directory (Outlook, IMAP) adds none.
+#[test]
+fn a_sync_without_other_contacts_keeps_the_own_ones() {
+    let mut w = Fake::new("contacts-own-only");
+    w.online = true;
+    handle(&mut w, PimCommand::Sync);
+    let kept = w.store.contacts();
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].name.as_str(), kept[0].origin), ("Zoe", ContactOrigin::Own));
+}

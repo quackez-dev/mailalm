@@ -1,13 +1,14 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/http.rs. MIT OR Apache-2.0.
-// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on; a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8).
+// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on; a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only (MailALM's own).
 
 //! A small blocking HTTP/1.1 client (RFC 9112) for the web services MailALM talks to: Microsoft's
 //! and Google's sign-in services (OAuth), Microsoft Graph and the Gmail API.
 //!
 //! Every connection is TLS through the same strict setup as IMAP ([`stream::tls`]); plain
 //! `http://` exists only in tests, to a server on this computer. `Content-Length` and `chunked`
-//! bodies; no redirect is ever followed (a 3xx is an answer like any other). Answers are hostile
-//! input: the head and the body are capped, every number is checked.
+//! bodies; no redirect is followed (a 3xx is an answer like any other), but for the sender
+//! pictures' Gravatar and website icons, which follow one within the same site only. Answers are
+//! hostile input: the head and the body are capped, every number is checked.
 
 use std::io::{self, ErrorKind, Read, Write};
 
@@ -539,6 +540,113 @@ pub const MAX_BIMI_LOGO: usize = 32 << 10;
 /// hostile: the caller reads it with its own capped SVG reader, never with a web engine.
 pub fn fetch_bimi_logo(url: &str) -> Result<Vec<u8>> {
     fetch_public(url, MAX_BIMI_LOGO, "image/svg+xml")
+}
+
+/// The largest Gravatar picture or website icon fetched for the sender pictures: 1 MB.
+pub const MAX_SENDER_PICTURE: usize = 1 << 20;
+/// The most redirects followed to a Gravatar picture or a website icon (each within its site).
+const MAX_HOPS: usize = 3;
+
+/// The SHA-256 of a text, in lower-case hex.
+fn sha256_hex(text: &str) -> String {
+    ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The Gravatar address of an email address's picture: the SHA-256 of the address trimmed and
+/// in lower case (what Gravatar is told: never the address itself), 96 pixels, and `d=404` (a
+/// 404 when the person has no picture, rather than a generated one). `None` for what isn't an
+/// address.
+pub fn gravatar_url(address: &str) -> Option<String> {
+    let a = address.trim().to_lowercase();
+    let (local, domain) = a.rsplit_once('@')?;
+    if local.is_empty() || domain.is_empty() || a.len() > 320 || a.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(format!("https://gravatar.com/avatar/{}?s=96&d=404", sha256_hex(&a)))
+}
+
+/// A sender's Gravatar picture, for the sender pictures (only for a message whose DMARC passed:
+/// the caller sees to it): a `GET` of [`gravatar_url`], which tells Gravatar the address's
+/// SHA-256 and nothing else (no cookie, no `Referer`, no credentials, a connection of its own),
+/// at most [`MAX_SENDER_PICTURE`] bytes; a redirect is followed only within `gravatar.com`.
+/// `Ok(None)`: the person has none (404). What comes back is hostile: the caller checks its type
+/// from its content and decodes it with limits.
+pub fn fetch_gravatar(address: &str) -> Result<Option<Vec<u8>>> {
+    let url = gravatar_url(address).ok_or_else(|| NetError::Invalid("not an address Gravatar is asked about".into()))?;
+    fetch_within(&url, "gravatar.com", MAX_SENDER_PICTURE, "image/png,image/jpeg")
+}
+
+/// An icon of a sender's own website, for the sender pictures (only for a message whose DMARC
+/// passed, never for a public mail service's domain: the caller sees to it): a `GET` of
+/// `https://<domain><path>` (`/apple-touch-icon.png`, `/favicon.ico`), with the usual headers
+/// only (no cookie, no `Referer`, no credentials, a connection of its own), at most
+/// [`MAX_SENDER_PICTURE`] bytes. A redirect is followed only to `https://` on `domain` or a name
+/// under it (`www.`), never elsewhere. `Ok(None)`: the site has none (a 4xx). Nothing is asked of
+/// a domain that isn't a name, nor of this computer or its network. What comes back is hostile:
+/// the caller checks its type from its content (no SVG, no HTML read) and decodes it with limits.
+pub fn fetch_site_icon(domain: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !crate::dns::name_ok(&domain) || local_host(&domain) || !path.starts_with('/') || path.len() > 256 || path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(NetError::Invalid("not a website MailALM asks for its icon".into()));
+    }
+    fetch_within(&format!("https://{domain}{path}"), &domain, MAX_SENDER_PICTURE, "image/png,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/gif")
+}
+
+/// Whether an address may be fetched for `site`: `https://` (plain http only in tests), on the
+/// default port, at `site` or a name under it, not this computer or its network.
+fn within_site(u: &Url, site: &str) -> bool {
+    let on_site = u.host == site || u.host.strip_suffix(site).is_some_and(|rest| rest.ends_with('.'));
+    if cfg!(test) {
+        return on_site;
+    }
+    u.https && u.port == 443 && on_site && !local_host(&u.host)
+}
+
+/// Where a redirect's `Location` points, from the address answered: an absolute address, one
+/// without its scheme (`//host/…`, the same scheme), or a path on the same server (`/…`). `None`
+/// for anything else (a relative path, which no icon or picture server sends).
+fn redirect_target(from: &Url, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() || location.len() > MAX_PICTURE_URL || location.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let scheme = if from.https { "https" } else { "http" };
+    if strip_prefix_ci(location, "https://").is_some() || strip_prefix_ci(location, "http://").is_some() {
+        Some(location.to_owned())
+    } else if let Some(rest) = location.strip_prefix("//") {
+        Some(format!("{scheme}://{rest}"))
+    } else if location.starts_with('/') {
+        let host = if from.host.contains(':') { format!("[{}]", from.host) } else { from.host.clone() };
+        let port = if from.port == default_port(from.https) { String::new() } else { format!(":{}", from.port) };
+        Some(format!("{scheme}://{host}{port}{location}"))
+    } else {
+        None
+    }
+}
+
+/// A `GET` of `url` (on `site`), following at most [`MAX_HOPS`] redirects, each within `site`
+/// ([`within_site`]); one elsewhere is [`NetError::Invalid`]. A `200` gives its body, at most
+/// `max` bytes; a 4xx but 408 and 429 gives `Ok(None)` (nothing there); anything else is an
+/// error, tried again later.
+fn fetch_within(url: &str, site: &str, max: usize, accept: &str) -> Result<Option<Vec<u8>>> {
+    let mut url = url.to_owned();
+    for _ in 0..=MAX_HOPS {
+        let u = Url::parse(&url)?;
+        if !within_site(&u, site) {
+            return Err(NetError::Invalid("a redirect to another site, which MailALM doesn't follow".into()));
+        }
+        let resp = send(&Request::get(&url, max).header("Accept", accept))?;
+        match resp.status {
+            200 => return Ok(Some(resp.body)),
+            301 | 302 | 303 | 307 | 308 => {
+                url = resp.header("Location").and_then(|l| redirect_target(&u, l)).ok_or_else(|| NetError::Server(format!("HTTP {} without a usable address", resp.status)))?;
+            }
+            408 | 429 => return Err(NetError::Server(format!("the server answered HTTP {}", resp.status))),
+            400..=499 => return Ok(None),
+            s => return Err(NetError::Server(format!("the server answered HTTP {s}"))),
+        }
+    }
+    Err(NetError::Server("too many redirects".into()))
 }
 
 /// A `GET` of a public `https://` address a message or a domain chose, with only the usual

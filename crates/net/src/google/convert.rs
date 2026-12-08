@@ -3,7 +3,7 @@
 //! HTML description made text), addresses and links checked, numbers held to sane ranges.
 
 use mailalm_model::pim::{
-    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_REMINDERS, MAX_TEXT,
+    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, ContactOrigin, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_REMINDERS, MAX_TEXT,
     MeetingProvider, OnlineMeeting, Remote, Response, Task, TaskList, Until, ZoneRules, clean_address, clean_line, clean_text, date_text, date_time_text,
     find_meeting_link, iana_of_windows, is_utc_name, nearest_midnight, parse_date, parse_date_time, parse_hex_color, utc_time,
 };
@@ -357,9 +357,27 @@ pub(super) fn task_json(t: &Task) -> Value {
 /// A connection from the People API; `None` without a resource name of its shape, or with
 /// neither a name nor an address.
 pub(super) fn contact_of(v: &Value) -> Option<Contact> {
+    person_of(v, "people/", ContactOrigin::Own)
+}
+
+/// One of the user's "Other contacts" (`otherContacts/…`: people they wrote to, which Google
+/// keeps apart); `None` without a resource name of its shape, or without an address.
+pub(super) fn other_contact_of(v: &Value) -> Option<Contact> {
+    person_of(v, "otherContacts/", ContactOrigin::Other).filter(|c| !c.emails.is_empty())
+}
+
+/// A profile of the organization's directory (Google Workspace, `people/…`); `None` without a
+/// resource name of its shape, or without an address.
+pub(super) fn directory_person_of(v: &Value) -> Option<Contact> {
+    person_of(v, "people/", ContactOrigin::Directory).filter(|c| !c.emails.is_empty())
+}
+
+/// A person of the People API whose resource name is `prefix` and an id, as a contact of that
+/// origin; `None` without such a name, or with neither a name nor an address.
+fn person_of(v: &Value, prefix: &str, origin: ContactOrigin) -> Option<Contact> {
     let resource = s(v, "resourceName");
     let ok = resource
-        .strip_prefix("people/")
+        .strip_prefix(prefix)
         .is_some_and(|r| (1..=200).contains(&r.len()) && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
     if !ok {
         return None;
@@ -393,6 +411,7 @@ pub(super) fn contact_of(v: &Value) -> Option<Contact> {
         organization: org.map(|o| clean_line(s(o, "name"), 300)).unwrap_or_default(),
         job_title: org.map(|o| clean_line(s(o, "title"), 300)).unwrap_or_default(),
         photo_url: photo_of(v),
+        origin,
     };
     (!c.display().is_empty()).then_some(c)
 }

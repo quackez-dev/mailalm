@@ -387,6 +387,23 @@ fn dmarc_alerts() {
     assert_eq!(odd.dmarc_domain.as_deref(), Some("x.examplescript"));
 }
 
+/// What DMARC says of a sender: a pass only for the From address's domain (or for none said), a
+/// failure exactly when the reading pane shows its alert.
+#[test]
+fn what_dmarc_says_of_a_sender() {
+    let pass = authentication(Some("mx.google.com; dkim=pass header.i=@example.com; dmarc=pass (p=REJECT) header.from=example.com"));
+    assert_eq!(sender_dmarc(&pass, "Zoe <zoe@Example.com>"), SenderCheck::Passed);
+    assert_eq!(sender_dmarc(&pass, "zoe@example.com."), SenderCheck::Passed, "a final dot");
+    assert_eq!(sender_dmarc(&pass, "zoe@other.example"), SenderCheck::Unknown, "another domain's pass");
+    assert_eq!(sender_dmarc(&authentication(Some("mx; dmarc=pass")), "zoe@example.com"), SenderCheck::Passed, "no domain said: the From's");
+    assert_eq!(sender_dmarc(&authentication(Some("mx; dmarc=pass")), "no address"), SenderCheck::Unknown);
+    let fail = authentication(Some("mx.google.com; dmarc=fail (p=REJECT) header.from=example.com"));
+    assert_eq!(sender_dmarc(&fail, "zoe@example.com"), SenderCheck::Failed);
+    assert_eq!(sender_dmarc(&fail, "zoe@other.example"), SenderCheck::Unknown, "another domain's failure: no alert");
+    assert_eq!(sender_dmarc(&authentication(Some("mx; dmarc=none header.from=example.com")), "zoe@example.com"), SenderCheck::Unknown);
+    assert_eq!(sender_dmarc(&authentication(None), "zoe@example.com"), SenderCheck::Unknown);
+}
+
 #[test]
 fn comments_and_quotes_do_not_fool_the_reader() {
     // A semicolon and a fake result inside a comment, nested comments, a quoted value.

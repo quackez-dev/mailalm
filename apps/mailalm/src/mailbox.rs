@@ -199,7 +199,10 @@ impl Mailboxes {
             Event::Attachment { folder, uid, index, result, .. } => Outcome::Attachment { key: MessageKey { account, folder, uid }, index, result },
             Event::Notice { text, .. } => Outcome::Notice(text),
             // Calendars, tasks, contacts and invitations are the agenda's (`agenda::Pim::take`).
-            Event::Calendars { .. } | Event::Tasks { .. } | Event::Contacts { .. } | Event::ContactPhoto { .. } | Event::Invitation { .. } => Outcome::None,
+            // What a Google account was granted is the settings' (`ui.rs`, `poll`).
+            Event::Calendars { .. } | Event::Tasks { .. } | Event::Contacts { .. } | Event::ContactPhoto { .. } | Event::GoogleGrants { .. } | Event::Invitation { .. } => {
+                Outcome::None
+            }
             Event::Rules { rules, .. } => {
                 state.rules = Some(rules);
                 Outcome::None

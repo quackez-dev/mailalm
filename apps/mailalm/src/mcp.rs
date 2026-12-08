@@ -612,7 +612,8 @@ impl Backend for AppBackend<'_> {
         let mut out = Vec::new();
         for id in ids {
             let Some(d) = self.pim.get(&id) else { continue };
-            for c in &d.contacts {
+            // The user's own contacts: Gmail's other contacts and directory are not listed.
+            for c in d.contacts.iter().filter(|c| c.origin.is_own()) {
                 let hay = format!("{} {} {} {}", c.display(), c.given_name, c.family_name, c.emails.join(" ")).to_lowercase();
                 if words.iter().all(|w| hay.contains(w.as_str())) {
                     out.push(ct::ContactInfo { account: id.0, name: c.display(), emails: c.emails.clone(), organization: c.organization.clone() });

@@ -12,6 +12,9 @@ workspace = true
 
 [dependencies]
 mailalm-model = { workspace = true }
+# The sender checks of `Authentication-Results`, as the reading pane reads them: the list keeps
+# what DMARC says of each message's sender (the sender pictures).
+mailalm-safety = { workspace = true }
 mail-parser = { workspace = true }
 mail-builder = { workspace = true }
 html2text = { workspace = true }

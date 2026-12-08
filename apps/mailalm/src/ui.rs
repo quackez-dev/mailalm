@@ -219,7 +219,8 @@ pub struct MailApp {
     in_window: bool,
     /// The messages a window's action took away, for the main window's open one.
     window_removed: Vec<MessageKey>,
-    /// The senders' pictures: contacts' photos and BIMI logos (`senders.rs`).
+    /// The senders' pictures: contacts' photos, BIMI logos, Gravatar pictures and website icons
+    /// (`senders.rs`).
     senders: crate::senders::Senders,
 }
 
@@ -246,7 +247,7 @@ impl MailApp {
             None => View::Unified,
         };
         let mcp_on = settings.mcp_enabled;
-        let senders = crate::senders::Senders::new(Settings::cache_dir(), settings.sender_pictures.on);
+        let senders = crate::senders::Senders::new(Settings::cache_dir(), settings.sender_pictures);
         let mut app = Self {
             settings,
             ws,
@@ -394,10 +395,15 @@ impl MailApp {
     fn poll(&mut self) {
         let events: Vec<mailalm_engine::Event> = self.engine.poll().into_iter().chain(self.local.poll()).collect();
         for e in events {
-            // A contact's photo is the sender pictures' (`senders.rs`).
+            // A contact's photo is the sender pictures' (`senders.rs`); what a Gmail sign-in
+            // grants of their permissions, Settings' (its banner asking for the missing ones).
             let e = match e {
                 mailalm_engine::Event::ContactPhoto { account, id, result } => {
                     self.senders.photo_arrived(account, id, result);
+                    continue;
+                }
+                mailalm_engine::Event::GoogleGrants { account, other_contacts, directory } => {
+                    self.settings_ui.google_grants.insert(account, (other_contacts, directory));
                     continue;
                 }
                 other => other,
@@ -1774,8 +1780,8 @@ impl MailApp {
         // The rows shown, for their right-click menu (drawn once the list has its borrows back).
         let mut shown: Vec<Response> = Vec::new();
         // The senders shown, whose pictures are wanted (looked up once the list has its borrows
-        // back): address, message, in a Junk folder.
-        let mut wanted: Vec<(String, MessageKey, bool)> = Vec::new();
+        // back): address, message, what its summary says of DMARC, in a Junk folder.
+        let mut wanted: Vec<(String, MessageKey, mailalm_model::SenderDmarc, bool)> = Vec::new();
         let mut new_filter: Option<listing::Filter> = None;
         let mut new_sort: Option<listing::Sort> = None;
         let (filter, sort) = (self.filter, self.sort);
@@ -1883,10 +1889,11 @@ impl MailApp {
                                     }
                                     button.hovered()
                                 });
-                                // The sender's picture: never a domain's logo in Junk.
+                                // The sender's picture: by what the list knows of its DMARC
+                                // result; none in Junk.
                                 let junk = self.boxes.account(account).and_then(|st| st.folder(folder)).is_some_and(|f| f.role == FolderRole::Junk);
-                                let picture = self.senders.picture(&s.from.address, Some(&key), junk);
-                                wanted.push((s.from.address.clone(), key.clone(), junk));
+                                let picture = self.senders.picture(&s.from.address, Some(&key), s.dmarc, junk);
+                                wanted.push((s.from.address.clone(), key.clone(), s.dmarc, junk));
                                 message_row(&painter, rect, s, RowLook { selected, hovered, flag_hovered: flag.hovered(), trash, stripe, no_reply, picture });
                                 if response.clicked() {
                                     clicked = Some((key.clone(), how));
@@ -1903,8 +1910,8 @@ impl MailApp {
                     }
                 });
             });
-        for (address, key, junk) in wanted {
-            self.senders.want(&address, Some(&key), junk);
+        for (address, key, dmarc, junk) in wanted {
+            self.senders.want(&address, Some(&key), dmarc, junk);
         }
         if let Some(f) = new_filter {
             self.filter = f;

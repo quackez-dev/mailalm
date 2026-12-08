@@ -1,9 +1,14 @@
 //! A Gmail account's calendars (Google Calendar, with Meet links), tasks (Google Tasks) and
-//! contacts (People API, read only), on the mail's sign-in (`pim_sync` does the rest). A
-//! calendar is synced by its sync token: series with their rules, and what changed since.
+//! contacts (People API, read only: the user's contacts, their "Other contacts" and their
+//! organization's directory, the last two kept apart from the contacts), on the mail's sign-in
+//! (`pim_sync` does the rest). A calendar is synced by its sync token: series with their rules,
+//! and what changed since.
 //!
 //! Google's consent screen lets the user untick the calendar, tasks or contacts: a part not
 //! granted is not asked for (its page says so), and a refusal of one of them never stops the mail.
+//! An account signed in before the other contacts and the directory were asked for goes on
+//! without them; the interface hears what was granted ([`Event::GoogleGrants`]) and offers to
+//! sign in again.
 
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -24,6 +29,8 @@ use crate::{Command, Event, Zones, itip};
 const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar";
 const TASKS_SCOPE: &str = "https://www.googleapis.com/auth/tasks";
 const CONTACTS_SCOPE: &str = "https://www.googleapis.com/auth/contacts.readonly";
+pub(crate) const OTHER_CONTACTS_SCOPE: &str = "https://www.googleapis.com/auth/contacts.other.readonly";
+pub(crate) const DIRECTORY_SCOPE: &str = "https://www.googleapis.com/auth/directory.readonly";
 
 impl Gmail {
     /// Runs one Calendar, Tasks or People call. Refused once (the access token ran out early):
@@ -92,6 +99,8 @@ impl PimWorker for Gmail {
             Part::Calendar => CALENDAR_SCOPE,
             Part::Tasks => TASKS_SCOPE,
             Part::Contacts => CONTACTS_SCOPE,
+            Part::OtherContacts => OTHER_CONTACTS_SCOPE,
+            Part::Directory => DIRECTORY_SCOPE,
         };
         self.tokens.as_ref().is_none_or(|t| t.granted(scope))
     }
@@ -176,6 +185,14 @@ impl PimWorker for Gmail {
 
     fn contacts(&mut self) -> Result<Vec<Contact>, NetError> {
         self.gcall(|g| g.contacts())
+    }
+
+    fn other_contacts(&mut self) -> Result<Vec<Contact>, NetError> {
+        self.gcall(|g| g.other_contacts())
+    }
+
+    fn directory(&mut self) -> Result<Vec<Contact>, NetError> {
+        self.gcall(|g| g.directory())
     }
 
     /// The photo address the People API gave for this contact, read from the cache, fetched

@@ -1,9 +1,10 @@
 //! What the sender pictures keep on disk, in the cache folder:
 //!
 //! - each picture found (or that there is none, or that the lookup failed), with its date:
-//!   `senders/logos/d-<domain>.pic` for a domain's logo, `<account>/photos/<hash>.pic` for a
-//!   contact's photo (removed with the account's cache). A picture is looked for again after
-//!   [`KEEP`]; a failure after [`RETRY`];
+//!   `senders/logos/d-<domain>.pic` for a domain's logo, `senders/gravatar/<hash>.pic` for an
+//!   address's Gravatar picture, `senders/sites/d-<domain>.pic` for a website's icon,
+//!   `<account>/photos/<hash>.pic` for a contact's photo (removed with the account's cache). A
+//!   picture is looked for again after [`KEEP`]; a failure after [`RETRY`];
 //! - the domains whose mail passed DMARC, with the last date (`senders/dmarc.json`): only they
 //!   are ever looked up. Forgotten after [`KEEP_PASS`] without a message passing again.
 
@@ -132,6 +133,58 @@ pub(crate) fn logo_path(cache: &Path, domain: &str) -> PathBuf {
 /// The file of a contact's photo, by the contact's id (hashed: an id may hold any character).
 pub(crate) fn photo_path(cache: &Path, account: u32, contact_id: &str) -> PathBuf {
     cache.join(account.to_string()).join("photos").join(format!("{:016x}.pic", fnv(contact_id)))
+}
+
+/// The file of an address's Gravatar picture (hashed: the address isn't written in a file name).
+pub(crate) fn gravatar_path(cache: &Path, address: &str) -> PathBuf {
+    cache.join("senders").join("gravatar").join(format!("{:016x}.pic", fnv(address)))
+}
+
+/// The file of a website's icon, by its domain.
+pub(crate) fn site_path(cache: &Path, domain: &str) -> PathBuf {
+    cache.join("senders").join("sites").join(format!("d-{domain}.pic"))
+}
+
+/// The folders that hold pictures: the domains' logos, the Gravatar pictures, the websites'
+/// icons, and each account's contacts' photos (an account's cache is a folder named by its
+/// number).
+pub(crate) fn picture_dirs(cache: &Path) -> Vec<PathBuf> {
+    let senders = cache.join("senders");
+    let mut out = vec![senders.join("logos"), senders.join("gravatar"), senders.join("sites")];
+    if let Ok(entries) = std::fs::read_dir(cache) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let numbered = name.to_str().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if numbered && e.file_type().is_ok_and(|t| t.is_dir()) {
+                out.push(e.path().join("photos"));
+            }
+        }
+    }
+    out
+}
+
+/// The pictures kept on disk: how many, and their size in bytes (the entries that say there is
+/// none count in neither).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Kept {
+    pub(crate) pictures: u64,
+    pub(crate) bytes: u64,
+}
+
+/// The pictures kept in the cache folder's picture folders.
+pub(crate) fn kept(cache: &Path) -> Kept {
+    let mut k = Kept::default();
+    for dir in picture_dirs(cache) {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_file() && meta.len() >= PIXELS as u64 {
+                k.pictures += 1;
+                k.bytes += meta.len();
+            }
+        }
+    }
+    k
 }
 
 /// FNV-1a, 64 bits.

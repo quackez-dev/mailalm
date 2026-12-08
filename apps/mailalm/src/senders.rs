@@ -1,24 +1,39 @@
 //! Sender pictures (PLAN.md, section 10.2): where the list, the reading pane and the new-mail
-//! popup draw a sender's initials, the sender's picture instead, when there is one:
+//! popup draw a sender's initials, the sender's picture instead, when there is one. Looked for in
+//! this order, each source with its own switch (Settings, Security); the first picture found is
+//! shown:
 //!
-//! 1. the photo of the contact with that address in the user's own contacts (Outlook: Graph's
+//! 1. the photo of a contact with that address: the user's own contacts first (Outlook: Graph's
 //!    photo of the contact; Gmail: the contact's own photo the People API names, never Google's
-//!    generated letter), asked of the account's worker ([`mailalm_engine::PimCommand::ContactPhoto`]);
-//! 2. else the logo the sender's domain publishes with BIMI (`senders/bimi.rs`): only for a
-//!    domain whose mail passed DMARC in a message MailALM read (the receiving provider's
-//!    `Authentication-Results`), never for a message whose own DMARC did not pass, nor in the
-//!    Junk folder; and only when the domain's DMARC policy is enforced (`quarantine` or
-//!    `reject`), as BIMI requires. The logo is an SVG read and drawn by MailALM's own capped
-//!    reader (`crate::svg`), over white.
+//!    generated letter), then Gmail's "Other contacts" (people the user wrote to), asked of the
+//!    account's worker ([`mailalm_engine::PimCommand::ContactPhoto`]);
+//! 2. the photo of a colleague in the organization's directory (Google Workspace), asked the
+//!    same way. These two stay in the user's accounts: nothing goes to the sender or anyone else.
+//! 3. the logo the sender's domain publishes with BIMI (`senders/bimi.rs`), only when its DMARC
+//!    policy is enforced (`quarantine` or `reject`), as BIMI requires; an SVG read and drawn by
+//!    MailALM's own capped reader (`crate::svg`), over white;
+//! 4. the sender's Gravatar picture: Gravatar is told the SHA-256 of the address (it learns who
+//!    writes to the user), 404 when there is none;
+//! 5. an icon of the sender's own website (its organizational domain): `/apple-touch-icon.png`,
+//!    then `/favicon.ico`, PNG, JPEG, GIF or ICO (never SVG, never a page read), drawn over
+//!    white; never for a public mail service (gmail.com, outlook.com, videotron.ca…), whose
+//!    senders keep their initials.
 //!
-//! A message whose DMARC failed (the reading pane's red alert) shows no picture at all, not even
-//! a contact's photo: a forged sender doesn't get the real one's face. Off in Settings, Security:
-//! nothing is looked up, nothing is shown, nothing is written.
+//! Sources 3 to 5 ask the internet: only for a message whose own DMARC check passed for the
+//! From address's domain, as the reading pane reads its `Authentication-Results` (or as the
+//! message list worked it out when the summary was made: `Summary::dmarc`), never in a Junk
+//! folder. Every fetch is HTTPS, with no cookie and no `Referer`, at most 1 MB (a BIMI logo:
+//! 32 KB), a redirect followed only within the same site (none for a BIMI logo); decoded with
+//! size limits.
+//!
+//! A message in Junk, or whose DMARC failed (the reading pane's red alert), shows no picture at
+//! all, not even a contact's photo: a forged sender doesn't get the real one's face. Off in
+//! Settings, Security: nothing is looked up, nothing is shown, nothing is written.
 //!
 //! Every picture is cut to a disc of [`SIDE`] pixels, kept on disk with its date
-//! (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed. The
-//! lookups run on threads of their own, [`MAX_RUNNING`] at a time; the window is woken when one
-//! ends.
+//! (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed.
+//! "Forget all pictures" deletes them. The lookups run on threads of their own, [`MAX_RUNNING`]
+//! at a time; the window is woken when one ends.
 
 mod bimi;
 mod cache;
@@ -29,15 +44,22 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
+use mailalm_model::pim::ContactOrigin;
 use mailalm_model::{Account, AccountId, Provider};
 use mailalm_net::NetError;
-use mailalm_safety::{Authentication, Verdict};
+use mailalm_safety::Authentication;
 
 use crate::agenda::Pim;
 use crate::mailbox::MessageKey;
+use crate::settings::SenderPictures;
 use cache::{Entry, Kind};
+
+pub(crate) use cache::Kept;
+/// What a message's DMARC result says of its sender (the model's, as the message list keeps it).
+pub(crate) use mailalm_model::SenderDmarc as Dmarc;
 
 /// A picture's side, in pixels (the largest avatar is 44 points).
 pub(crate) const SIDE: u32 = 96;
@@ -45,27 +67,69 @@ pub(crate) const SIDE: u32 = 96;
 const MAX_RUNNING: usize = 3;
 /// The largest contact photo taken.
 const MAX_PHOTO_BYTES: usize = 4 << 20;
-/// The largest contact photo decoded, in pixels on a side.
+/// The largest picture decoded, in pixels on a side.
 const MAX_PHOTO_SIDE: u32 = 4_096;
 /// The most messages whose DMARC result is remembered in a session.
 const MAX_SEEN: usize = 20_000;
+/// The most contacts kept for one address (the first with a photo is shown).
+const MAX_CANDIDATES: usize = 4;
+/// A website icon smaller than [`SIDE`] is drawn at most twice its size, within a square of
+/// this side: the one the disc holds whole.
+const INNER: u32 = 68;
+/// The smallest website icon taken, in pixels on a side.
+const MIN_ICON: u32 = 8;
+/// What is asked of a sender's website, in this order.
+const SITE_ICONS: [&str; 2] = ["/apple-touch-icon.png", "/favicon.ico"];
+/// How often the pictures kept on disk are counted again while Settings shows them.
+const KEPT_EVERY: Duration = Duration::from_secs(5);
+
+/// Public mail services, by organizational domain: their senders are people, not the website's
+/// owner, so no website icon is asked for them.
+const PUBLIC_MAIL: &[&str] = &[
+    "gmail.com", "googlemail.com", "outlook.com", "msn.com", "passport.com", "icloud.com", "me.com", "mac.com", "aol.com", "aim.com", "proton.me",
+    "protonmail.com", "protonmail.ch", "pm.me", "videotron.ca", "bell.net", "sympatico.ca", "bellnet.ca", "rogers.com", "shaw.ca", "telus.net",
+    "cogeco.ca", "eastlink.ca", "mail.com", "email.com", "zoho.com", "zohomail.com", "fastmail.com", "fastmail.fm", "hey.com", "tutanota.com",
+    "tutanota.de", "tuta.io", "tuta.com", "mail.ru", "inbox.ru", "list.ru", "bk.ru", "web.de", "t-online.de", "freenet.de", "laposte.net",
+    "orange.fr", "wanadoo.fr", "free.fr", "sfr.fr", "neuf.fr", "bbox.fr", "libero.it", "virgilio.it", "tiscali.it", "comcast.net", "verizon.net",
+    "att.net", "sbcglobal.net", "bellsouth.net", "cox.net", "charter.net", "earthlink.net", "qq.com", "163.com", "126.com", "sina.com", "naver.com",
+    "daum.net", "rocketmail.com", "ymail.com", "rediffmail.com", "seznam.cz", "wp.pl", "o2.pl", "interia.pl", "skynet.be", "telenet.be",
+    "bluewin.ch", "btinternet.com", "sky.com", "talktalk.net", "ntlworld.com", "optusnet.com.au", "bigpond.com", "xtra.co.nz",
+];
+
+/// Public mail services under many country domains (`hotmail.fr`, `yahoo.co.uk`,
+/// `gmx.de`): the first label of the organizational domain.
+const PUBLIC_MAIL_NAMES: &[&str] = &["hotmail", "live", "outlook", "windowslive", "yahoo", "gmx", "yandex", "googlemail"];
+
+/// Whether an organizational domain is a public mail service's: its senders keep their initials
+/// rather than the service's website icon.
+pub(crate) fn public_mail(org: &str) -> bool {
+    let org = org.trim().trim_end_matches('.').to_ascii_lowercase();
+    PUBLIC_MAIL.contains(&org.as_str()) || org.split('.').next().is_some_and(|first| PUBLIC_MAIL_NAMES.contains(&first))
+}
 
 /// What a picture is of.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Key {
-    /// A contact: its account and id.
+    /// A contact (the user's own, an other contact, a person of the directory): its account and
+    /// id.
     Contact(AccountId, String),
     /// A domain's BIMI logo.
     Domain(String),
+    /// An address's Gravatar picture (the address, lower case).
+    Gravatar(String),
+    /// A website's icon (its organizational domain).
+    Site(String),
 }
 
-/// A contact with an address: where its photo is asked for, and its tag (Outlook: the
-/// contact's version; Gmail: its photo's address), which changes when the photo may have.
+/// A contact with an address: where its photo is asked for, its tag (Outlook: the contact's
+/// version; Gmail: its photo's address), which changes when the photo may have, and where it
+/// comes from.
 #[derive(Clone, Debug)]
 struct Known {
     account: AccountId,
     id: String,
     tag: String,
+    origin: ContactOrigin,
 }
 
 /// A picture's state in this session.
@@ -80,34 +144,30 @@ struct Slot {
     again_at: i64,
 }
 
-/// What a message's DMARC result says of its sender.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Dmarc {
-    /// Passed, for the From address's domain.
-    Passed,
-    /// Failed, for that domain (the reading pane's red alert).
-    Failed,
-    /// Anything else: no result, another domain's, a neutral one.
-    Unknown,
-}
-
-/// The From address's domain, and what the message's DMARC result says of it.
+/// The From address's domain, and what the message's DMARC result says of it: the reading
+/// pane's own reading ([`mailalm_safety::sender_dmarc`]); a pass for an address whose domain
+/// can't be asked about counts as unknown.
 pub(crate) fn dmarc_of(auth: &Authentication, from: &str) -> (Option<String>, Dmarc) {
     let domain = bimi::domain_of(from);
-    if mailalm_safety::dmarc_alert(auth, from).is_some() {
-        return (domain, Dmarc::Failed);
-    }
-    let passed = auth.dmarc.verdict == Verdict::Pass && domain.as_deref().is_some_and(|d| auth.dmarc_domain.as_deref().is_none_or(|x| x == d));
-    (domain, if passed { Dmarc::Passed } else { Dmarc::Unknown })
+    let dmarc = match mailalm_safety::sender_dmarc(auth, from) {
+        mailalm_safety::SenderCheck::Failed => Dmarc::Failed,
+        mailalm_safety::SenderCheck::Passed if domain.is_some() => Dmarc::Passed,
+        mailalm_safety::SenderCheck::Passed | mailalm_safety::SenderCheck::Unknown => Dmarc::Unknown,
+    };
+    (domain, dmarc)
 }
 
-/// What may be shown for a message: (a contact's photo, a domain's logo). Unknown: a message
-/// not read in this session (the list, the popup).
-pub(crate) fn allowed(dmarc: Option<Dmarc>, junk: bool) -> (bool, bool) {
+/// What may be shown for a message: (a photo from the user's accounts, a picture from the
+/// internet). Nothing in Junk, nor for a sender that failed DMARC; the internet only for one that
+/// passed.
+pub(crate) fn allowed(dmarc: Dmarc, junk: bool) -> (bool, bool) {
+    if junk {
+        return (false, false);
+    }
     match dmarc {
-        Some(Dmarc::Failed) => (false, false),
-        Some(Dmarc::Unknown) => (true, false),
-        Some(Dmarc::Passed) | None => (true, !junk),
+        Dmarc::Failed => (false, false),
+        Dmarc::Unknown => (true, false),
+        Dmarc::Passed => (true, true),
     }
 }
 
@@ -117,8 +177,17 @@ enum Job {
     Cached { key: Key, path: PathBuf, tag: String },
     /// A contact's photo as the worker sent it (`None`: it has none; `Err`: it failed).
     Photo { key: Key, path: PathBuf, within: PathBuf, tag: String, result: Result<Option<Vec<u8>>, String> },
-    /// A domain's logo, from the disk when it is there and fresh; else looked up.
-    Logo { key: Key, domain: String, path: PathBuf, within: PathBuf },
+    /// A picture from the internet (a domain's logo, a Gravatar picture, a website's icon), from
+    /// the disk when it is there, fresh and for the same tag; else looked up.
+    Web { key: Key, path: PathBuf, within: PathBuf, tag: String },
+}
+
+impl Job {
+    fn key(&self) -> &Key {
+        match self {
+            Job::Cached { key, .. } | Job::Photo { key, .. } | Job::Web { key, .. } => key,
+        }
+    }
 }
 
 /// What a lookup found.
@@ -131,17 +200,23 @@ enum Got {
     Ask,
 }
 
+/// A lookup's end: the session's count of "Forget all pictures" when it started, what it was of,
+/// what it found.
+type Done = (u64, Key, Got);
+
 /// The sender pictures of the session.
 pub(crate) struct Senders {
-    on: bool,
+    /// The switches of Settings, Security.
+    choice: SenderPictures,
     /// The cache folder.
     dir: PathBuf,
     /// The domains whose mail passed DMARC.
     passes: cache::Passes,
     /// The DMARC result of each message read in this session.
     seen: HashMap<MessageKey, Dmarc>,
-    /// The contacts by address (lower case), and the Pim generation they were read at.
-    contacts: HashMap<String, Known>,
+    /// The contacts by address (lower case), the user's own first, then the other contacts and
+    /// the directory's people; and the Pim generation they were read at.
+    contacts: HashMap<String, Vec<Known>>,
     generation: Option<u64>,
     slots: HashMap<Key, Slot>,
     jobs: VecDeque<Job>,
@@ -150,17 +225,21 @@ pub(crate) struct Senders {
     asked: HashMap<Key, (PathBuf, String)>,
     /// What to ask of the workers at the next tick.
     asks: Vec<(AccountId, String)>,
-    tx: Sender<(Key, Got)>,
-    rx: Receiver<(Key, Got)>,
+    /// How many times every picture was forgotten: a lookup started before brings nothing.
+    epoch: u64,
+    tx: Sender<Done>,
+    rx: Receiver<Done>,
     next_texture: u64,
+    /// The pictures kept on disk, and when they were counted.
+    kept: Option<(Kept, Instant)>,
 }
 
 impl Senders {
-    pub(crate) fn new(dir: PathBuf, on: bool) -> Senders {
+    pub(crate) fn new(dir: PathBuf, choice: SenderPictures) -> Senders {
         let passes = cache::Passes::load(&passes_path(&dir), crate::time::now());
         let (tx, rx) = mpsc::channel();
         Senders {
-            on,
+            choice,
             dir,
             passes,
             seen: HashMap::new(),
@@ -171,16 +250,19 @@ impl Senders {
             running: 0,
             asked: HashMap::new(),
             asks: Vec::new(),
+            epoch: 0,
             tx,
             rx,
             next_texture: 0,
+            kept: None,
         }
     }
 
-    /// Turned on or off (Settings, Security). Off: nothing is shown or looked up.
-    pub(crate) fn set_on(&mut self, on: bool) {
-        self.on = on;
-        if !on {
+    /// The switches changed (Settings, Security). All off: nothing is shown or looked up. A
+    /// source turned off is no longer shown; a lookup of it already queued may still end.
+    pub(crate) fn set_choice(&mut self, choice: SenderPictures) {
+        self.choice = choice;
+        if !choice.on {
             self.jobs.clear();
             for s in self.slots.values_mut() {
                 s.busy = false;
@@ -193,7 +275,7 @@ impl Senders {
     /// A message was read: its DMARC result is kept for its pictures, and a domain that passed
     /// is remembered (on disk) as one whose logo may be looked up.
     pub(crate) fn message_read(&mut self, key: &MessageKey, authentication_results: Option<&str>, from: &str) {
-        if !self.on {
+        if !self.choice.on {
             return;
         }
         let auth = mailalm_safety::authentication(authentication_results);
@@ -204,7 +286,14 @@ impl Senders {
         self.seen.insert(key.clone(), dmarc);
         if dmarc == Dmarc::Passed
             && let Some(domain) = domain
-            && self.passes.record(&domain, crate::time::now())
+        {
+            self.record_pass(&domain, crate::time::now());
+        }
+    }
+
+    /// Mail from `domain` passed DMARC: remembered, on disk when that is news.
+    fn record_pass(&mut self, domain: &str, now: i64) {
+        if self.passes.record(domain, now)
             && let Err(e) = self.passes.save(&passes_path(&self.dir))
         {
             log::warn!("the domains that passed DMARC could not be saved: {e}");
@@ -212,69 +301,108 @@ impl Senders {
     }
 
     /// The picture to draw for a sender, when there is one ready: `key` is the message's (its
-    /// DMARC result, when it was read), `junk` whether it is in a Junk folder.
-    pub(crate) fn picture(&self, address: &str, key: Option<&MessageKey>, junk: bool) -> Option<TextureId> {
-        let (contact_ok, logo_ok) = self.allowed_for(key, junk)?;
-        if !contact_ok {
+    /// DMARC result, when it was read in this session), `listed` what its summary says of DMARC
+    /// (used when it wasn't read), `junk` whether it is in a Junk folder.
+    pub(crate) fn picture(&self, address: &str, key: Option<&MessageKey>, listed: Dmarc, junk: bool) -> Option<TextureId> {
+        let (people, internet) = self.allowed_for(key, listed, junk)?;
+        if !people {
             return None;
         }
         let address = address.trim().to_ascii_lowercase();
-        if let Some(k) = self.contacts.get(&address) {
-            match self.slots.get(&Key::Contact(k.account, k.id.clone())) {
+        for (source, _) in self.sources(&address, internet, crate::time::now()) {
+            match self.slots.get(&source) {
                 Some(s) if s.texture.is_some() => return s.texture.as_ref().map(TextureHandle::id),
-                // Found to have none: the logo, if any.
+                // Found to have none: the next source.
                 Some(s) if s.done => {}
-                // Not looked up yet: the initials meanwhile, rather than a logo for a moment.
+                // Not looked up yet: the initials meanwhile, rather than the next source's
+                // picture for a moment.
                 _ => return None,
             }
         }
-        if !logo_ok {
-            return None;
-        }
-        let domain = bimi::domain_of(&address)?;
-        if !self.passes.passed(&domain, crate::time::now()) {
-            return None;
-        }
-        self.slots.get(&Key::Domain(domain)).and_then(|s| s.texture.as_ref()).map(TextureHandle::id)
+        None
     }
 
-    /// The picture of a sender shown is wanted: looked up when it hasn't been (or is due again).
-    pub(crate) fn want(&mut self, address: &str, key: Option<&MessageKey>, junk: bool) {
-        let Some((contact_ok, logo_ok)) = self.allowed_for(key, junk) else { return };
-        if !contact_ok {
+    /// The picture of a sender shown is wanted: its sources looked up in order, each when it
+    /// hasn't been (or is due again), until one has a picture or is under way.
+    pub(crate) fn want(&mut self, address: &str, key: Option<&MessageKey>, listed: Dmarc, junk: bool) {
+        let Some((people, internet)) = self.allowed_for(key, listed, junk) else { return };
+        if !people {
             return;
         }
         let now = crate::time::now();
         let address = address.trim().to_ascii_lowercase();
-        if let Some(k) = self.contacts.get(&address).cloned() {
-            let key = Key::Contact(k.account, k.id.clone());
-            let has_none = self.slots.get(&key).is_some_and(|s| s.done && s.texture.is_none());
-            if self.due(&key, now) {
-                let path = cache::photo_path(&self.dir, k.account.0, &k.id);
-                self.start(key.clone(), Job::Cached { key, path, tag: k.tag });
+        // A pass the message list saw counts as one the reading pane saw.
+        let read = key.is_some_and(|k| self.seen.contains_key(k));
+        if internet
+            && !read
+            && let Some(domain) = bimi::domain_of(&address)
+        {
+            self.record_pass(&domain, now);
+        }
+        for (source, tag) in self.sources(&address, internet, now) {
+            let has_none = self.slots.get(&source).is_some_and(|s| s.done && s.texture.is_none());
+            if self.due(&source, now) {
+                let job = self.job_for(source.clone(), tag);
+                self.start(source, job);
             }
             if !has_none {
                 return;
             }
         }
-        if !logo_ok {
-            return;
+    }
+
+    /// Where a sender's picture may come from, in order, each with its tag: the contacts with
+    /// that address whose source is on; then, when `internet`, the domain's BIMI logo (a domain
+    /// that passed DMARC), the Gravatar picture and the website's icon (not a public mail
+    /// service's), those that are on.
+    fn sources(&self, address: &str, internet: bool, now: i64) -> Vec<(Key, String)> {
+        let mut out = Vec::new();
+        for k in self.contacts.get(address).map(Vec::as_slice).unwrap_or_default() {
+            let on = match k.origin {
+                ContactOrigin::Own | ContactOrigin::Other => self.choice.contacts,
+                ContactOrigin::Directory => self.choice.directory,
+            };
+            if on {
+                out.push((Key::Contact(k.account, k.id.clone()), k.tag.clone()));
+            }
         }
-        let Some(domain) = bimi::domain_of(&address) else { return };
-        if !self.passes.passed(&domain, now) {
-            return;
+        if !internet {
+            return out;
         }
-        let key = Key::Domain(domain.clone());
-        if self.due(&key, now) {
-            let path = cache::logo_path(&self.dir, &domain);
-            let within = self.dir.clone();
-            self.start(key.clone(), Job::Logo { key, domain, path, within });
+        let Some(domain) = bimi::domain_of(address) else { return out };
+        if self.choice.bimi && self.passes.passed(&domain, now) {
+            out.push((Key::Domain(domain.clone()), String::new()));
+        }
+        if self.choice.gravatar {
+            out.push((Key::Gravatar(address.to_owned()), address.to_owned()));
+        }
+        let org = bimi::org_domain(&domain);
+        if self.choice.website && !public_mail(&org) {
+            out.push((Key::Site(org), String::new()));
+        }
+        out
+    }
+
+    /// The lookup of a source, with its tag.
+    fn job_for(&self, key: Key, tag: String) -> Job {
+        let path = match &key {
+            Key::Contact(account, id) => cache::photo_path(&self.dir, account.0, id),
+            Key::Domain(domain) => cache::logo_path(&self.dir, domain),
+            Key::Gravatar(address) => cache::gravatar_path(&self.dir, address),
+            Key::Site(domain) => cache::site_path(&self.dir, domain),
+        };
+        if matches!(key, Key::Contact(..)) {
+            Job::Cached { key, path, tag }
+        } else {
+            Job::Web { key, path, within: self.dir.clone(), tag }
         }
     }
 
-    /// What may be shown for a message; `None` when sender pictures are off.
-    fn allowed_for(&self, key: Option<&MessageKey>, junk: bool) -> Option<(bool, bool)> {
-        self.on.then(|| allowed(key.and_then(|k| self.seen.get(k)).copied(), junk))
+    /// What may be shown for a message (its DMARC result read in this session, else the one its
+    /// summary has); `None` when sender pictures are off.
+    fn allowed_for(&self, key: Option<&MessageKey>, listed: Dmarc, junk: bool) -> Option<(bool, bool)> {
+        let dmarc = key.and_then(|k| self.seen.get(k)).copied().unwrap_or(listed);
+        self.choice.on.then(|| allowed(dmarc, junk))
     }
 
     /// Whether a picture is to be looked up: never yet, or due again, and not under way.
@@ -296,9 +424,10 @@ impl Senders {
             self.generation = Some(pim.generation);
             self.contacts = contacts_by_address(pim, accounts);
         }
-        while let Ok((key, got)) = self.rx.try_recv() {
+        while let Ok((epoch, key, got)) = self.rx.try_recv() {
             self.running = self.running.saturating_sub(1);
-            if !self.on {
+            // Off, or started before every picture was forgotten: dropped.
+            if !self.choice.on || epoch != self.epoch {
                 continue;
             }
             match got {
@@ -315,7 +444,7 @@ impl Senders {
                 }
                 Got::Ask => {
                     if let Key::Contact(account, id) = &key
-                        && let Some(k) = self.contacts.values().find(|k| k.account == *account && k.id == *id)
+                        && let Some(k) = self.contacts.values().flatten().find(|k| k.account == *account && k.id == *id)
                     {
                         let path = cache::photo_path(&self.dir, account.0, id);
                         self.asked.insert(key.clone(), (path, k.tag.clone()));
@@ -326,19 +455,18 @@ impl Senders {
                 }
             }
         }
-        while self.on && self.running < MAX_RUNNING {
+        while self.choice.on && self.running < MAX_RUNNING {
             let Some(job) = self.jobs.pop_front() else { break };
-            let key = match &job {
-                Job::Cached { key, .. } | Job::Photo { key, .. } | Job::Logo { key, .. } => key.clone(),
-            };
+            let key = job.key().clone();
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             let mine = key.clone();
+            let epoch = self.epoch;
             let spawned = std::thread::Builder::new().name("mailalm-sender-picture".to_owned()).spawn(move || {
                 let now = crate::time::now();
                 // A lookup that panics ends as one that found nothing: its slot is freed.
-                let done = std::panic::catch_unwind(move || run(job, now)).unwrap_or((mine, Got::Nothing(now + cache::KEEP)));
-                let _ = tx.send(done);
+                let (key, got) = std::panic::catch_unwind(move || run(job, now)).unwrap_or((mine, Got::Nothing(now + cache::KEEP)));
+                let _ = tx.send((epoch, key, got));
                 ctx.request_repaint();
             });
             match spawned {
@@ -352,7 +480,7 @@ impl Senders {
                 }
             }
         }
-        if !self.on {
+        if !self.choice.on {
             return Vec::new();
         }
         std::mem::take(&mut self.asks)
@@ -374,7 +502,7 @@ impl Senders {
     pub(crate) fn photo_arrived(&mut self, account: AccountId, id: String, result: Result<Option<Vec<u8>>, String>) {
         let key = Key::Contact(account, id);
         let Some((path, tag)) = self.asked.remove(&key) else { return };
-        if !self.on {
+        if !self.choice.on {
             return;
         }
         let within = self.dir.join(account.0.to_string());
@@ -387,10 +515,48 @@ impl Senders {
         self.slots.retain(|k, _| !matches!(k, Key::Contact(a, _) if *a == id));
         self.asked.retain(|k, _| !matches!(k, Key::Contact(a, _) if *a == id));
         self.asks.retain(|(a, _)| *a != id);
-        self.jobs.retain(|j| !matches!(j, Job::Cached { key: Key::Contact(a, _), .. } | Job::Photo { key: Key::Contact(a, _), .. } if *a == id));
-        self.contacts.retain(|_, k| k.account != id);
+        self.jobs.retain(|j| !matches!(j.key(), Key::Contact(a, _) if *a == id));
+        for list in self.contacts.values_mut() {
+            list.retain(|k| k.account != id);
+        }
+        self.contacts.retain(|_, list| !list.is_empty());
         self.generation = None;
         self.seen.retain(|k, _| k.account != id);
+    }
+
+    /// "Forget all pictures": every picture kept on disk deleted (the domains' logos, the
+    /// Gravatar pictures, the websites' icons, each account's contacts' photos) and the session's
+    /// forgotten; what a lookup under way brings is dropped. Each is looked for again when it is
+    /// next shown. The domains that passed DMARC stay (they are not pictures).
+    pub(crate) fn forget_all(&mut self) -> std::io::Result<()> {
+        self.epoch += 1;
+        self.slots.clear();
+        self.jobs.clear();
+        self.asked.clear();
+        self.asks.clear();
+        self.kept = None;
+        let mut first: Option<std::io::Error> = None;
+        for dir in cache::picture_dirs(&self.dir) {
+            if let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+                && first.is_none()
+            {
+                first = Some(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
+    /// The pictures kept on disk and their size, counted again at most every [`KEPT_EVERY`].
+    pub(crate) fn kept(&mut self) -> Kept {
+        match self.kept {
+            Some((k, at)) if at.elapsed() < KEPT_EVERY => k,
+            _ => {
+                let k = cache::kept(&self.dir);
+                self.kept = Some((k, Instant::now()));
+                k
+            }
+        }
     }
 }
 
@@ -400,24 +566,31 @@ fn passes_path(dir: &std::path::Path) -> PathBuf {
 }
 
 /// The contacts with a photo to ask for, by address: Outlook's (each may have one), Gmail's with
-/// the address of their own photo. The first contact of an address wins.
-fn contacts_by_address(pim: &Pim, accounts: &[Account]) -> HashMap<String, Known> {
-    let mut out: HashMap<String, Known> = HashMap::new();
-    for (account, data) in &pim.data {
-        let provider = accounts.iter().find(|a| a.id == *account).map(|a| &a.provider);
-        for c in &data.contacts {
-            if c.remote.is_local() {
-                continue;
-            }
-            let tag = match provider {
-                Some(Provider::Outlook) => c.remote.version.clone(),
-                Some(Provider::Gmail) if !c.photo_url.is_empty() => c.photo_url.clone(),
-                _ => continue,
-            };
-            for e in c.emails.iter().take(16) {
-                let address = e.trim().to_ascii_lowercase();
-                if address.contains('@') {
-                    out.entry(address).or_insert_with(|| Known { account: *account, id: c.remote.id.clone(), tag: tag.clone() });
+/// the address of their own photo. For each address, the user's own contacts first, then the
+/// other contacts, then the directory's people, at most [`MAX_CANDIDATES`].
+fn contacts_by_address(pim: &Pim, accounts: &[Account]) -> HashMap<String, Vec<Known>> {
+    let mut out: HashMap<String, Vec<Known>> = HashMap::new();
+    for origin in [ContactOrigin::Own, ContactOrigin::Other, ContactOrigin::Directory] {
+        for (account, data) in &pim.data {
+            let provider = accounts.iter().find(|a| a.id == *account).map(|a| &a.provider);
+            for c in data.contacts.iter().filter(|c| c.origin == origin) {
+                if c.remote.is_local() {
+                    continue;
+                }
+                let tag = match provider {
+                    Some(Provider::Outlook) => c.remote.version.clone(),
+                    Some(Provider::Gmail) if !c.photo_url.is_empty() => c.photo_url.clone(),
+                    _ => continue,
+                };
+                for e in c.emails.iter().take(16) {
+                    let address = e.trim().to_ascii_lowercase();
+                    if !address.contains('@') {
+                        continue;
+                    }
+                    let list = out.entry(address).or_default();
+                    if list.len() < MAX_CANDIDATES && !list.iter().any(|k| k.account == *account && k.id == c.remote.id) {
+                        list.push(Known { account: *account, id: c.remote.id.clone(), tag: tag.clone(), origin });
+                    }
                 }
             }
         }
@@ -437,23 +610,25 @@ fn run(job: Job, now: i64) -> (Key, Got) {
         }
         Job::Photo { key, path, within, tag, result } => {
             let (kind, pixels) = match result {
-                Ok(Some(bytes)) => match photo_pixels(&bytes) {
-                    Some(p) => (Kind::Picture, p),
-                    None => (Kind::None, Vec::new()),
-                },
+                Ok(Some(bytes)) => picture_or_none(photo_pixels(&bytes)),
                 Ok(None) => (Kind::None, Vec::new()),
                 Err(_) => (Kind::Failed, Vec::new()),
             };
             let old = cache::read(&path);
             (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now)))
         }
-        Job::Logo { key, domain, path, within } => {
-            let old = cache::read(&path);
+        Job::Web { key, path, within, tag } => {
+            let old = cache::read(&path).filter(|e| e.tag == tag);
             if let Some(e) = old.clone().filter(|e| cache::fresh(e.kind, e.at, now)) {
                 return (key, from_entry(e));
             }
-            let (kind, pixels) = look_up_logo(&domain);
-            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag: String::new(), pixels }, now)))
+            let (kind, pixels) = match &key {
+                Key::Domain(domain) => look_up_logo(domain),
+                Key::Gravatar(address) => look_up_gravatar(address),
+                Key::Site(domain) => look_up_site(domain),
+                Key::Contact(..) => (Kind::None, Vec::new()),
+            };
+            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now)))
         }
     }
 }
@@ -484,6 +659,14 @@ fn keep(path: &std::path::Path, within: &std::path::Path, e: Entry) -> Got {
     from_entry(e)
 }
 
+/// A picture's pixels as an entry's kind: a picture, or none (what came is not one MailALM takes).
+fn picture_or_none(pixels: Option<Vec<u8>>) -> (Kind, Vec<u8>) {
+    match pixels {
+        Some(p) => (Kind::Picture, p),
+        None => (Kind::None, Vec::new()),
+    }
+}
+
 /// A domain's logo: its records read, its SVG fetched, read and drawn. A DNS or network failure
 /// is tried again sooner; a logo MailALM won't take counts as none.
 fn look_up_logo(domain: &str) -> (Kind, Vec<u8>) {
@@ -492,14 +675,39 @@ fn look_up_logo(domain: &str) -> (Kind, Vec<u8>) {
         Err(_) => (Kind::Failed, Vec::new()),
         Ok(None) => (Kind::None, Vec::new()),
         Ok(Some(url)) => match mailalm_net::fetch_bimi_logo(&url) {
-            Ok(svg) => match logo_pixels(&svg) {
-                Some(p) => (Kind::Picture, p),
-                None => (Kind::None, Vec::new()),
-            },
+            Ok(svg) => picture_or_none(logo_pixels(&svg)),
             Err(NetError::Invalid(_) | NetError::TooLarge(_)) => (Kind::None, Vec::new()),
             Err(_) => (Kind::Failed, Vec::new()),
         },
     }
+}
+
+/// An address's Gravatar picture (Gravatar is told its SHA-256): none when it has none, or sends
+/// what MailALM won't take; a network or server failure is tried again sooner.
+fn look_up_gravatar(address: &str) -> (Kind, Vec<u8>) {
+    match mailalm_net::fetch_gravatar(address) {
+        Ok(Some(bytes)) => picture_or_none(photo_pixels(&bytes)),
+        Ok(None) | Err(NetError::Invalid(_) | NetError::TooLarge(_)) => (Kind::None, Vec::new()),
+        Err(_) => (Kind::Failed, Vec::new()),
+    }
+}
+
+/// A website's icon: [`SITE_ICONS`] asked in turn, the first that is a picture MailALM takes
+/// kept. None when neither is; failed (tried again sooner) when one couldn't be asked.
+fn look_up_site(domain: &str) -> (Kind, Vec<u8>) {
+    let mut failed = false;
+    for path in SITE_ICONS {
+        match mailalm_net::fetch_site_icon(domain, path) {
+            Ok(Some(bytes)) => {
+                if let Some(p) = icon_pixels(&bytes) {
+                    return (Kind::Picture, p);
+                }
+            }
+            Ok(None) | Err(NetError::Invalid(_) | NetError::TooLarge(_)) => {}
+            Err(_) => failed = true,
+        }
+    }
+    if failed { (Kind::Failed, Vec::new()) } else { (Kind::None, Vec::new()) }
 }
 
 /// A BIMI logo's pixels: the SVG read and drawn on [`SIDE`] pixels, over white, cut to a disc.
@@ -517,30 +725,60 @@ pub(crate) fn logo_pixels(svg: &[u8]) -> Option<Vec<u8>> {
     Some(disc(out))
 }
 
-/// A contact's photo's pixels: a PNG, JPEG or GIF by its content, decoded with limits, its
-/// middle square scaled to [`SIDE`] pixels, cut to a disc.
-pub(crate) fn photo_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
+/// A picture of one of `formats`, by its content, decoded with limits: at most
+/// [`MAX_PHOTO_BYTES`], [`MAX_PHOTO_SIDE`] pixels a side. `None` for anything else.
+fn decoded(bytes: &[u8], formats: &[image::ImageFormat]) -> Option<image::DynamicImage> {
     if bytes.len() > MAX_PHOTO_BYTES {
         return None;
     }
-    let format = match image::guess_format(bytes).ok()? {
-        f @ (image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::Gif) => f,
-        _ => return None,
-    };
+    let format = image::guess_format(bytes).ok().filter(|f| formats.contains(f))?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_PHOTO_SIDE);
     limits.max_image_height = Some(MAX_PHOTO_SIDE);
     limits.max_alloc = Some(u64::from(MAX_PHOTO_SIDE) * u64::from(MAX_PHOTO_SIDE) * 4 + (16 << 20));
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
-    let decoded = reader.decode().ok()?;
+    let picture = reader.decode().ok()?;
+    (picture.width() > 0 && picture.height() > 0).then_some(picture)
+}
+
+/// A contact's photo's (or a Gravatar picture's) pixels: a PNG, JPEG or GIF by its content,
+/// decoded with limits, its middle square scaled to [`SIDE`] pixels, cut to a disc.
+pub(crate) fn photo_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
+    let decoded = decoded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::Gif])?;
     let (w, h) = (decoded.width(), decoded.height());
-    if w == 0 || h == 0 {
-        return None;
-    }
     let s = w.min(h);
     let square = decoded.crop_imm((w - s) / 2, (h - s) / 2, s, s);
     let pixels = square.resize_exact(SIDE, SIDE, image::imageops::FilterType::Triangle).to_rgba8().into_raw();
+    (pixels.len() == (SIDE * SIDE * 4) as usize).then(|| disc(pixels))
+}
+
+/// A website icon's pixels: a PNG, JPEG, GIF or ICO (its largest picture) by its content,
+/// decoded with limits, over white, cut to a disc. One of [`SIDE`] pixels or more (an
+/// `apple-touch-icon`, made to fill a rounded square) fills the disc, its middle square scaled
+/// down; a smaller one (a `favicon.ico`, often 16 or 32 pixels) is drawn at most twice its size,
+/// in the middle, within [`INNER`] pixels (the square the disc holds whole), rather than blown up
+/// into a blur. Smaller than [`MIN_ICON`] pixels: none.
+pub(crate) fn icon_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
+    let formats = [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::Gif, image::ImageFormat::Ico];
+    let icon = decoded(bytes, &formats)?;
+    let (w, h) = (icon.width(), icon.height());
+    if w.min(h) < MIN_ICON {
+        return None;
+    }
+    let mut canvas = image::RgbaImage::from_pixel(SIDE, SIDE, image::Rgba([255, 255, 255, 255]));
+    if w.min(h) >= SIDE {
+        let s = w.min(h);
+        let square = icon.crop_imm((w - s) / 2, (h - s) / 2, s, s).resize_exact(SIDE, SIDE, image::imageops::FilterType::Triangle).to_rgba8();
+        image::imageops::overlay(&mut canvas, &square, 0, 0);
+    } else {
+        let long = w.max(h);
+        let target = (long * 2).min(INNER);
+        let (nw, nh) = ((w * target / long).max(1), (h * target / long).max(1));
+        let small = icon.resize_exact(nw, nh, image::imageops::FilterType::Triangle).to_rgba8();
+        image::imageops::overlay(&mut canvas, &small, i64::from((SIDE - nw) / 2), i64::from((SIDE - nh) / 2));
+    }
+    let pixels = canvas.into_raw();
     (pixels.len() == (SIDE * SIDE * 4) as usize).then(|| disc(pixels))
 }
 

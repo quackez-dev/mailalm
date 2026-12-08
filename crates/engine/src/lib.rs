@@ -289,6 +289,11 @@ pub enum Event {
     /// (unchecked: the interface decodes them with limits), `None` when it has none, or why it
     /// could not be fetched.
     ContactPhoto { account: AccountId, id: String, result: Result<Option<Vec<u8>>, String> },
+    /// Whether a Google account's sign-in gave MailALM its "Other contacts" and its
+    /// organization's directory to read (the senders' pictures, the addresses offered): told at
+    /// each sign-in and each new access token. An account signed in before they were asked for
+    /// has neither until it signs in again.
+    GoogleGrants { account: AccountId, other_contacts: bool, directory: bool },
     /// The calendar part of a message, read as an invitation ([`PimCommand::Invitation`]); or why
     /// it could not be read.
     Invitation { account: AccountId, folder: String, uid: u32, index: usize, result: Result<Box<Invitation>, String> },
@@ -375,6 +380,7 @@ impl Event {
             | Event::Tasks { account, .. }
             | Event::Contacts { account, .. }
             | Event::ContactPhoto { account, .. }
+            | Event::GoogleGrants { account, .. }
             | Event::Invitation { account, .. }
             | Event::Notice { account, .. }
             | Event::Rules { account, .. }

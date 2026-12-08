@@ -158,6 +158,10 @@ pub(super) fn summary_of(m: &Value) -> Summary {
             .and_then(Value::as_array)
             .map(|a| a.iter().take(50).filter_map(Value::as_str).map(|c| clean_text(c, 255)).filter(|c| !c.is_empty()).collect())
             .unwrap_or_default(),
+        // Graph's listings don't give the `Authentication-Results` header (only every header at
+        // once, `internetMessageHeaders`, too heavy for a listing): the whole message gives it
+        // (`complete_summary`).
+        dmarc: mailalm_model::SenderDmarc::Unknown,
     }
 }
 

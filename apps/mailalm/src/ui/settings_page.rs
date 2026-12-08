@@ -10,6 +10,8 @@
 //! all drawn with (cards, switches, chips, tabs, buttons) are in `controls.rs`. The account dialog
 //! itself (AddAccount mockup) is `accounts.rs`.
 
+use std::collections::HashMap;
+
 use egui::{Align2, Color32, Frame, Margin, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use mailalm_engine::Link;
 use mailalm_model::{AccountId, Provider, account_color};
@@ -132,6 +134,11 @@ pub(in crate::ui) struct SettingsUi {
     /// The address or domain being typed to block, and why it can't be.
     pub(in crate::ui) block_text: String,
     pub(in crate::ui) block_error: Option<String>,
+    /// What each Gmail account's sign-in grants of the sender pictures' permissions (Other
+    /// contacts, the directory), as its worker last said (`Event::GoogleGrants`).
+    pub(in crate::ui) google_grants: HashMap<AccountId, (bool, bool)>,
+    /// "Later" on the banner asking for those permissions: hidden until MailALM starts again.
+    pub(in crate::ui) grants_later: bool,
 }
 
 /// "Back to Mail", at the top of the column: outlined, with its arrow.
@@ -381,26 +388,13 @@ impl MailApp {
 
     // ---- security ----
 
+    /// Settings, Security: a Gmail account's missing permissions, the pictures from the internet,
+    /// the sender pictures, the sign-ins and the attachments.
     fn security_section(&mut self, ui: &mut Ui) {
+        self.grants_banner(ui);
         self.pictures_card(ui);
         ui.add_space(16.0);
-        let mut changed = false;
-        let p = &mut self.settings.sender_pictures;
-        card(ui, |ui| {
-            card_title(ui, tr("Sender pictures"));
-            changed = controls::switch_row(
-                ui,
-                &mut p.on,
-                tr("Show senders' pictures instead of their initials"),
-                tr("Your contacts' photos, fetched from your own account; else the logo a sender's domain publishes (BIMI), only after a message from that domain passed DMARC. MailALM then asks the domain's DNS and fetches the logo's address it publishes."),
-            );
-        });
-        if changed {
-            self.senders.set_on(self.settings.sender_pictures.on);
-            if let Err(e) = self.settings.save() {
-                self.warn(e);
-            }
-        }
+        self.sender_pictures_card(ui);
         ui.add_space(16.0);
         card(ui, |ui| {
             card_title(ui, tr("Passwords and sign-ins"));
@@ -413,6 +407,200 @@ impl MailApp {
             muted(ui, tr("An attachment stays locked until you review it; a link from a message opens in your browser only after you confirm its address."));
         });
     }
+}
+
+impl MailApp {
+    /// A banner (SenderPictures mockup) while a Gmail account's sign-in lacks a permission the
+    /// sender pictures read with (Other contacts, the organization's directory), as its worker
+    /// last said: "Reconnect Gmail" signs in again, as the accounts' "sign in again" does;
+    /// "Later" hides it until MailALM starts again. The first such account, then the next.
+    fn grants_banner(&mut self, ui: &mut Ui) {
+        if self.settings_ui.grants_later {
+            return;
+        }
+        let grants = &self.settings_ui.google_grants;
+        let lacking = self
+            .settings
+            .accounts
+            .iter()
+            .find(|a| a.provider == Provider::Gmail && grants.get(&a.id).is_some_and(|(other, directory)| !other || !directory))
+            .map(|a| (a.id, a.address.clone(), t::account(a.color)));
+        let Some((id, address, color)) = lacking else { return };
+        let mut reconnect = false;
+        let mut later = false;
+        controls::accent_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 5.0, color);
+                let width = (ui.available_width() - 220.0).max(160.0);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(tr("Gmail needs two more permissions")).font(fonts::bold(14.0)).color(t::text()));
+                    muted(ui, tr("To show the photos of your Other contacts and of your organization's directory. Read only: MailALM changes nothing there. Google asks you once."));
+                    note(ui, &address);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    later = controls::button(ui, tr("Later"), &Look::plain(t::muted())).clicked();
+                    reconnect = controls::primary(ui, tr("Reconnect Gmail")).clicked();
+                });
+            });
+        });
+        ui.add_space(16.0);
+        if later {
+            self.settings_ui.grants_later = true;
+        }
+        if reconnect && let Some(a) = self.account(id) {
+            self.form = Some(AccountForm::edit(a));
+        }
+    }
+
+    /// The sender pictures (`senders.rs`), as the SenderPictures mockup draws them: the switch
+    /// for them all; each source in the order it is tried, with its own switch, whether it asks
+    /// the internet and what that tells whom; what always holds; and "Forget all pictures", with
+    /// how many are kept and their size.
+    fn sender_pictures_card(&mut self, ui: &mut Ui) {
+        let kept = self.senders.kept();
+        let mut p = self.settings.sender_pictures;
+        let mut forget = false;
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 60.0).max(40.0);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    card_title(ui, tr("Sender pictures"));
+                    muted(ui, tr("Show senders' pictures instead of their initials, in the list, the reading pane and the new-mail popup."));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let _ = controls::switch_sized(ui, &mut p.on,tr("Show sender pictures"), vec2(44.0, 24.0));
+                });
+            });
+            ui.add_enabled_ui(p.on, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                note(ui, tr("Looked for in this order: the first picture found is shown"));
+                let stays = (tr("Stays in your accounts"), t::ok(), t::ok_bg());
+                let asks = (tr("Asks the internet"), t::warn(), t::warn_bg());
+                source_row(
+                    ui,
+                    1,
+                    &mut p.contacts,
+                    tr("Your contacts"),
+                    tr("Photos from your contacts. Gmail: Contacts and Other contacts (people you wrote to). Outlook: your contacts."),
+                    stays,
+                    None,
+                );
+                controls::row_line(ui);
+                source_row(
+                    ui,
+                    2,
+                    &mut p.directory,
+                    tr("Your organization's directory"),
+                    tr("Profile photos of your colleagues in your Google Workspace directory. Work accounts only."),
+                    stays,
+                    None,
+                );
+                controls::row_line(ui);
+                source_row(
+                    ui,
+                    3,
+                    &mut p.bimi,
+                    tr("Company logo (BIMI)"),
+                    tr("The logo the sender's domain publishes, only when its mail passed DMARC. Read from the message list: no need to open a message first."),
+                    asks,
+                    None,
+                );
+                controls::row_line(ui);
+                source_row(
+                    ui,
+                    4,
+                    &mut p.gravatar,
+                    tr("Gravatar"),
+                    tr("The photo a person put on Gravatar."),
+                    asks,
+                    Some(tr("Gravatar receives a fingerprint (SHA-256) of each sender's address: it learns who writes to you.")),
+                );
+                controls::row_line(ui);
+                source_row(
+                    ui,
+                    5,
+                    &mut p.website,
+                    tr("Website icon"),
+                    tr("The icon of the sender's own website, asked of that site only. Never for public mail services (gmail.com, outlook.com, hotmail.com, yahoo.com, icloud.com, videotron.ca, bell.net…): those keep initials."),
+                    asks,
+                    Some(tr("The sender's website sees your IP address ask for its icon.")),
+                );
+            });
+            controls::inset(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Shield, t::text());
+                    ui.label(RichText::new(tr("Always, whatever is on")).font(fonts::semibold(13.0)).color(t::text()));
+                });
+                for line in [
+                    tr("Nothing is looked up for a message in Junk, or one whose sender failed DMARC (the red alert): it shows initials, never a borrowed face."),
+                    tr("HTTPS only, no cookies, no redirect to another site; at most 1 MB a picture."),
+                    tr("PNG, JPEG, GIF and ICO decoded with size limits; SVG logos drawn by MailALM's own reader; nothing else is taken."),
+                    tr("Each picture is kept 7 days on this PC (a failed lookup: tried again after a day)."),
+                ] {
+                    ui.label(RichText::new(format!("• {line}")).size(12.0).color(t::muted()));
+                }
+            });
+            ui.horizontal(|ui| {
+                forget = controls::secondary(ui, tr("Forget all pictures")).clicked();
+                let size = crate::attachments::size_text(usize::try_from(kept.bytes).unwrap_or(usize::MAX));
+                note(ui, &trf!("{count} pictures kept · {size}", count = kept.pictures, size = size));
+            });
+        });
+        if p != self.settings.sender_pictures {
+            self.settings.sender_pictures = p;
+            self.senders.set_choice(p);
+            if let Err(e) = self.settings.save() {
+                self.warn(e);
+            }
+        }
+        if forget {
+            match self.senders.forget_all() {
+                Ok(()) => self.say(tr("Every sender picture was forgotten: each is looked for again when it is next shown.")),
+                Err(e) => self.warn(trf!("Some sender pictures could not be deleted: {error}", error = e)),
+            }
+        }
+    }
+}
+
+/// One source of the sender pictures: its number in the order they are tried, its name and
+/// whether it asks the internet (a chip in `tag`'s colours), what it gives, what it tells whom
+/// (in the warning's colour), its switch on the right.
+fn source_row(ui: &mut Ui, n: u32, on: &mut bool, name: &str, what: &str, tag: (&str, Color32, Color32), warning: Option<&str>) {
+    ui.horizontal_top(|ui| {
+        let (circle, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+        ui.painter().circle_filled(circle.center(), 11.0, t::raised());
+        ui.painter().text(circle.center(), Align2::CENTER_CENTER, n.to_string(), fonts::semibold(12.0), t::muted());
+        let width = (ui.available_width() - 52.0).max(40.0);
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(name).font(fonts::semibold(13.0)).color(t::text()));
+                controls::chip(ui, None, tag.0, tag.1, tag.2);
+            });
+            ui.label(RichText::new(what).size(12.0).color(t::faint()));
+            if let Some(w) = warning {
+                ui.horizontal_top(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    icons::paint(ui.painter(), r, Icon::Alert, t::warn());
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(w).size(12.0).color(t::warn()));
+                    });
+                });
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let _ = controls::switch(ui, on, name);
+        });
+    });
 }
 
 // ---- notifications ----

@@ -63,17 +63,29 @@ pub struct Settings {
     pub sender_pictures: SenderPictures,
 }
 
-/// The senders' pictures (`senders.rs`): their photos from the user's contacts, else the logo
-/// their domain publishes (BIMI). On by default.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// The senders' pictures (`senders.rs`): where they may be looked for, each source with its own
+/// switch, in the order they are tried. All on by default (a file written before the sources
+/// reads with them on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SenderPictures {
+    /// Pictures instead of initials at all: off, nothing is looked up or shown.
     pub on: bool,
+    /// The photos of the user's contacts (Gmail: its Contacts and Other contacts).
+    pub contacts: bool,
+    /// The photos of the organization's directory (Google Workspace).
+    pub directory: bool,
+    /// The logo a domain publishes with BIMI.
+    pub bimi: bool,
+    /// The picture a person put on Gravatar (Gravatar is told a fingerprint of the address).
+    pub gravatar: bool,
+    /// The icon of the sender's own website (that site sees the user's IP address).
+    pub website: bool,
 }
 
 impl Default for SenderPictures {
     fn default() -> Self {
-        Self { on: true }
+        Self { on: true, contacts: true, directory: true, bimi: true, gravatar: true, website: true }
     }
 }
 
@@ -249,6 +261,19 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"accounts":[],"next_id":1}"#).expect("old file");
         assert!(old.saved_searches.is_empty() && !old.mcp_enabled && old.mcp_hidden.is_empty());
         assert_eq!((old.theme, old.language), (ThemeChoice::Dark, Language::English));
+    }
+
+    /// The sender pictures' sources are on by default; a file written before them, even with the
+    /// pictures off, reads with them on.
+    #[test]
+    fn the_sender_picture_sources_are_on_by_default() {
+        let all = SenderPictures::default();
+        assert!(all.on && all.contacts && all.directory && all.bimi && all.gravatar && all.website);
+        let old: Settings = serde_json::from_str(r#"{"accounts":[],"next_id":1,"sender_pictures":{"on":false}}"#).expect("old file");
+        assert_eq!(old.sender_pictures, SenderPictures { on: false, ..SenderPictures::default() });
+        let some = SenderPictures { gravatar: false, website: false, ..SenderPictures::default() };
+        let back: SenderPictures = serde_json::from_slice(&serde_json::to_vec(&some).expect("written")).expect("read");
+        assert_eq!(back, some);
     }
 
     #[test]

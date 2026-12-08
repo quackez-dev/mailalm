@@ -343,22 +343,38 @@ clic.
   - détection des domaines sosies (homoglyphes, IDN) ;
   - seuls `http`, `https` et `mailto` sont acceptés.
 - Bandeau d'alerte pour un expéditeur qui échoue à DMARC.
-- **Images des expéditeurs** (décision du 2026-12-07) : à la place des initiales (liste, volet de lecture,
-  popup), la photo du contact dans les contacts de l'utilisateur, sinon le logo BIMI du domaine de l'expéditeur.
-  - Photo d'un contact : Graph `GET /me/contacts/{id}/photo/$value` (compte Outlook) ; la photo propre d'un
-    contact Google (champ `photos` de l'API People, jamais la lettre générée), sur `*.googleusercontent.com`.
-    4 Mo au plus, PNG, JPEG ou GIF reconnus par leur contenu, décodés avec limites, réduits à 96 pixels.
-  - Logo BIMI : cherché **seulement pour un domaine dont un message a réussi DMARC** selon l'en-tête
-    `Authentication-Results` du fournisseur, et seulement si sa politique DMARC est appliquée (`quarantine` ou
-    `reject`, `pct=100`), comme BIMI l'exige. Jamais pour un message dont le propre DMARC n'a pas réussi, ni dans
-    Indésirables. `a=` (certificat de marque) n'est pas lu : le logo n'est jamais présenté comme une marque
-    vérifiée.
-  - Un message qui échoue à DMARC (bandeau rouge) n'affiche aucune image, pas même la photo d'un contact.
+- **Images des expéditeurs** (décisions du 2026-12-07 et du 2026-12-08) : à la place des initiales (liste,
+  volet de lecture, popup), la première image trouvée, dans cet ordre, chaque source avec son interrupteur
+  (Réglages, Sécurité, activées par défaut) :
+  1. la photo d'un contact : les contacts de l'utilisateur, puis ses « Autres contacts » Gmail (portée
+     `contacts.other.readonly`). Graph `GET /me/contacts/{id}/photo/$value` (compte Outlook) ; la photo propre
+     d'un contact Google (champ `photos` de l'API People, jamais la lettre générée), sur `*.googleusercontent.com` ;
+  2. la photo d'une personne de l'annuaire de l'organisation (Google Workspace, portée `directory.readonly`,
+     `people:listDirectoryPeople`). Pas pour Outlook : la connexion Microsoft ne sert que les comptes personnels ;
+  3. le logo BIMI du domaine : cherché **seulement pour un domaine dont un message a réussi DMARC**, et seulement
+     si sa politique DMARC est appliquée (`quarantine` ou `reject`, `pct=100`), comme BIMI l'exige. `a=`
+     (certificat de marque) n'est pas lu : le logo n'est jamais présenté comme une marque vérifiée ;
+  4. l'image Gravatar : `https://gravatar.com/avatar/<SHA-256 de l'adresse>?s=96&d=404` ;
+  5. l'icône du site de l'expéditeur (domaine organisationnel) : `/apple-touch-icon.png`, puis `/favicon.ico`.
+     Jamais pour un service de courriel public (gmail.com, outlook.com, hotmail, yahoo, icloud.com, videotron.ca,
+     bell.net…).
+
+  Les photos des contacts : 4 Mo au plus, PNG, JPEG ou GIF reconnus par leur contenu, décodés avec limites,
+  réduits à 96 pixels. Les « Autres contacts » et l'annuaire ne s'affichent pas dans la vue Contacts ; ils servent
+  aux images et à l'autocomplétion. Un compte Gmail qui n'a pas accordé les deux portées continue de fonctionner :
+  Réglages, Sécurité affiche un bandeau « Reconnecter Gmail ».
+  - Les sources 3 à 5 interrogent Internet : **seulement pour un message qui a réussi DMARC** pour le domaine de
+    son `From`, selon l'en-tête `Authentication-Results` du fournisseur, lu à l'ouverture du message ou déjà dans
+    la liste des messages (`Summary::dmarc` ; pour Outlook, seulement un message déjà téléchargé en entier).
+    Gravatar et l'icône : `https://`, 1 Mo au plus, redirections suivies seulement sur le même site, PNG, JPEG,
+    GIF ou ICO décodés avec limites, jamais de SVG.
+  - Un message dans Indésirables, ou qui échoue à DMARC (bandeau rouge), n'affiche aucune image, pas même la
+    photo d'un contact.
   - Requêtes DNS TXT (`_dmarc.<domaine>`, `default._bimi.<domaine>`, puis ceux du domaine organisationnel) par le
     résolveur de Windows (`DnsQuery_W`) ; logo SVG `https://` de 32 Ko au plus, sans cookie ni `Referer`, lu par le
     lecteur SVG de MailALM (sous-ensemble plafonné : ni script, ni texte, ni image, ni référence externe).
-  - Cache sur le PC : 7 jours, 1 jour après un échec. Désactivable dans Réglages, Sécurité (activé par défaut) :
-    rien n'est alors cherché, affiché ni écrit.
+  - Cache sur le PC : 7 jours, 1 jour après un échec ; « Oublier toutes les images » l'efface. Désactivable dans
+    Réglages, Sécurité (activé par défaut) : rien n'est alors cherché, affiché ni écrit.
 - **Désabonnement en un clic** (S4) : par `List-Unsubscribe-Post` (RFC 8058) ou par courriel, après
   confirmation. Un lien de désabonnement web n'est jamais suivi automatiquement : il s'ouvre dans le navigateur,
   après confirmation, comme tout lien.
@@ -372,7 +388,8 @@ clic.
 - Seuls les serveurs des comptes configurés et les API des fournisseurs sont contactés. La liste des domaines
   contactés est documentée (`docs/domaines.md`) et validée par l'utilisateur, comme pour les autres outils.
   Exceptions décidées par l'utilisateur, chacune avec ses garde-fous (10.2) : les images distantes qu'il charge,
-  le désabonnement en un clic, et les images des expéditeurs (DNS et logo BIMI d'un domaine qui a réussi DMARC).
+  le désabonnement en un clic, et les images des expéditeurs (DNS et logo BIMI d'un domaine qui a réussi DMARC,
+  Gravatar et l'icône du site de l'expéditeur, pour un message qui a réussi DMARC).
 
 ## 11. Serveur MCP (décision Q12)
 

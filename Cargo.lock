@@ -2370,6 +2370,7 @@ dependencies = [
  "mail-builder",
  "mail-parser",
  "mailalm-model",
+ "mailalm-safety",
 ]
 
 [[package]]

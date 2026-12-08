@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mail_builder::mime::MimePart;
 use mail_parser::{AddressList, Message, MessagePart, MessageParser, PartKind};
-use mailalm_model::{Flags, Person, Summary};
+use mailalm_model::{Flags, Person, SenderDmarc, Summary};
 
 mod unsubscribe;
 
@@ -123,11 +123,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
         in_reply_to: in_reply_to(&m),
         references: references(&m),
         unsubscribe: unsubscribe_of(&m),
-        authentication_results: m
-            .headers()
-            .all("Authentication-Results")
-            .next()
-            .map(|h| String::from_utf8_lossy(h.raw_value()).chars().take(MAX_AUTH_HEADER).collect()),
+        authentication_results: first_authentication_results(&m),
         ..Parsed::default()
     };
 
@@ -214,8 +210,26 @@ pub fn summary_from_header(uid: u32, header: &[u8], flags: Flags, size: u32, int
         s.has_attachments = m.content_type().is_some_and(|c| {
             c.ctype().eq_ignore_ascii_case("multipart") && c.subtype().is_some_and(|sub| sub.eq_ignore_ascii_case("mixed"))
         });
+        s.dmarc = sender_dmarc(first_authentication_results(&m).as_deref(), &s.from.address);
     }
     s
+}
+
+/// The value of a message's first (topmost) `Authentication-Results` header, at most
+/// [`MAX_AUTH_HEADER`] characters: the receiving provider's sender checks.
+fn first_authentication_results(m: &Message<'_>) -> Option<String> {
+    m.headers().all("Authentication-Results").next().map(|h| String::from_utf8_lossy(h.raw_value()).chars().take(MAX_AUTH_HEADER).collect())
+}
+
+/// What a message's DMARC result says of its sender, as the reading pane reads it
+/// (`mailalm_safety`): its first `Authentication-Results` and its From address.
+pub fn sender_dmarc(authentication_results: Option<&str>, from_address: &str) -> SenderDmarc {
+    let auth = mailalm_safety::authentication(authentication_results);
+    match mailalm_safety::sender_dmarc(&auth, from_address) {
+        mailalm_safety::SenderCheck::Passed => SenderDmarc::Passed,
+        mailalm_safety::SenderCheck::Failed => SenderDmarc::Failed,
+        mailalm_safety::SenderCheck::Unknown => SenderDmarc::Unknown,
+    }
 }
 
 /// Completes a summary once the whole message is in the cache: its preview and whether it really
@@ -231,6 +245,8 @@ pub fn complete_summary(s: &mut Summary, parsed: &Parsed) {
     if s.references.is_empty() {
         s.references = mailalm_model::mail::capped_references(parsed.references.clone());
     }
+    // What DMARC says of the sender: Graph's listings don't give it, the whole message does.
+    s.dmarc = sender_dmarc(parsed.authentication_results.as_deref(), &parsed.from.address);
 }
 
 /// The first identifier of `In-Reply-To`, cleaned, without angle brackets.

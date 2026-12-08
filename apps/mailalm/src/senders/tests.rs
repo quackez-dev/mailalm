@@ -185,6 +185,22 @@ fn cache_files_are_named_safely() {
     let a = cache::photo_path(dir, 3, "AAMk..\\../x");
     assert_eq!(a.parent(), Some(dir.join("3").join("photos").as_path()));
     assert_ne!(a, cache::photo_path(dir, 3, "AAMk..\\../y"));
+    let g = cache::gravatar_path(dir, "zoe@example.com");
+    assert_eq!(g.parent(), Some(dir.join("senders").join("gravatar").as_path()));
+    assert_ne!(g, cache::gravatar_path(dir, "bob@example.com"));
+    assert_eq!(cache::site_path(dir, "con.com"), dir.join("senders").join("sites").join("d-con.com.pic"));
+}
+
+#[test]
+fn the_picture_folders_are_the_senders_and_each_accounts_photos() {
+    let dir = scratch("folders");
+    std::fs::create_dir_all(dir.join("3")).expect("an account's cache");
+    std::fs::create_dir_all(dir.join("notes")).expect("another folder");
+    std::fs::write(dir.join("4"), b"a file").expect("a file");
+    let found = cache::picture_dirs(&dir);
+    let senders = dir.join("senders");
+    assert_eq!(found, [senders.join("logos"), senders.join("gravatar"), senders.join("sites"), dir.join("3").join("photos")]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -227,13 +243,12 @@ fn only_a_dmarc_pass_for_the_from_domain_counts() {
 }
 
 #[test]
-fn a_failed_message_shows_nothing_an_unverified_one_no_logo() {
-    assert_eq!(allowed(Some(Dmarc::Failed), false), (false, false));
-    assert_eq!(allowed(Some(Dmarc::Unknown), false), (true, false));
-    assert_eq!(allowed(Some(Dmarc::Passed), false), (true, true));
-    assert_eq!(allowed(None, false), (true, true), "not read yet: the domain's record decides");
-    assert_eq!(allowed(None, true), (true, false), "never a logo in Junk");
-    assert_eq!(allowed(Some(Dmarc::Passed), true), (true, false));
+fn a_failed_message_or_junk_shows_nothing_an_unverified_one_nothing_from_the_internet() {
+    assert_eq!(allowed(Dmarc::Failed, false), (false, false));
+    assert_eq!(allowed(Dmarc::Unknown, false), (true, false));
+    assert_eq!(allowed(Dmarc::Passed, false), (true, true));
+    assert_eq!(allowed(Dmarc::Passed, true), (false, false), "nothing in Junk");
+    assert_eq!(allowed(Dmarc::Unknown, true), (false, false));
 }
 
 /// An empty folder of its own for a test.
@@ -249,34 +264,116 @@ fn key(uid: u32) -> MessageKey {
 }
 
 #[test]
-fn a_logo_is_looked_up_only_for_a_domain_that_passed() {
+fn the_internet_is_asked_only_for_a_message_that_passed() {
     let dir = scratch("gate");
-    let mut s = Senders::new(dir.clone(), true);
-    // Never passed: nothing is asked.
-    s.want("zoe@example.com", None, false);
+    let mut s = Senders::new(dir.clone(), SenderPictures::default());
+    // Not verified, or failed in the list: nothing is asked (and there is no contact).
+    s.want("zoe@example.com", None, Dmarc::Unknown, false);
+    s.want("zoe@example.com", None, Dmarc::Failed, false);
     assert!(s.jobs.is_empty());
-    // A message from it fails: still nothing, and that message shows nothing.
+    // A message read fails: what the list says of it no longer counts.
     s.message_read(&key(1), Some("mx; dmarc=fail header.from=example.com"), "zoe@example.com");
-    s.want("zoe@example.com", Some(&key(1)), false);
+    s.want("zoe@example.com", Some(&key(1)), Dmarc::Passed, false);
     assert!(s.jobs.is_empty());
-    // Another passes: the domain is remembered (on disk too), its logo looked up once.
+    // In Junk: nothing, even passed.
+    s.want("zoe@example.com", None, Dmarc::Passed, true);
+    assert!(s.jobs.is_empty(), "nothing in Junk");
+    // A message read passes: the domain is remembered (on disk too); its logo is asked first.
     s.message_read(&key(2), Some("mx; dmarc=pass header.from=example.com"), "zoe@example.com");
     assert!(dir.join("senders").join("dmarc.json").is_file());
-    s.want("zoe@example.com", Some(&key(1)), false);
-    assert!(s.jobs.is_empty(), "the failed message still shows nothing");
-    s.want("zoe@example.com", None, true);
-    assert!(s.jobs.is_empty(), "nothing in Junk");
-    s.want("zoe@example.com", Some(&key(2)), false);
-    s.want("bob@example.com", None, false);
+    s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 1);
-    assert!(matches!(&s.jobs[0], Job::Logo { domain, .. } if domain == "example.com"));
-    assert_eq!(s.picture("zoe@example.com", Some(&key(2)), false), None, "not found yet");
+    assert_eq!(s.jobs[0].key(), &Key::Domain("example.com".to_owned()));
+    assert_eq!(s.picture("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false), None, "not found yet");
+    s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
+    assert_eq!(s.jobs.len(), 1, "under way: not asked twice");
+    // The domain has no logo: the next source, Gravatar.
+    s.slots.insert(Key::Domain("example.com".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
+    assert_eq!(s.jobs.len(), 2);
+    assert_eq!(s.jobs[1].key(), &Key::Gravatar("zoe@example.com".to_owned()));
+    // A pass the list saw counts as one read: the domain is remembered, its logo asked.
+    s.want("Bob@Other.example", None, Dmarc::Passed, false);
+    assert_eq!(s.jobs.len(), 3);
+    assert_eq!(s.jobs[2].key(), &Key::Domain("other.example".to_owned()));
     // Off: nothing more is recorded or asked.
-    s.set_on(false);
+    s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
     assert!(s.jobs.is_empty());
-    s.message_read(&key(3), Some("mx; dmarc=pass header.from=other.example"), "a@other.example");
-    s.want("a@other.example", None, false);
+    s.message_read(&key(3), Some("mx; dmarc=pass header.from=third.example"), "a@third.example");
+    s.want("a@third.example", None, Dmarc::Passed, false);
     assert!(s.jobs.is_empty() && !s.seen.contains_key(&key(3)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sources_come_in_order_each_with_its_switch() {
+    let now = 1_800_000_000;
+    let folder = scratch("order");
+    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    let known = |account: u32, id: &str, origin| Known { account: AccountId(account), id: id.to_owned(), tag: format!("t-{id}"), origin };
+    s.contacts.insert(
+        "zoe@example.com".to_owned(),
+        vec![known(1, "own", ContactOrigin::Own), known(2, "other", ContactOrigin::Other), known(2, "dir", ContactOrigin::Directory)],
+    );
+    s.passes.record("example.com", now);
+    let keys = |s: &Senders, address: &str, internet: bool| s.sources(address, internet, now).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+    let own = Key::Contact(AccountId(1), "own".to_owned());
+    let other = Key::Contact(AccountId(2), "other".to_owned());
+    let dir = Key::Contact(AccountId(2), "dir".to_owned());
+    let logo = Key::Domain("example.com".to_owned());
+    let gravatar = Key::Gravatar("zoe@example.com".to_owned());
+    let site = Key::Site("example.com".to_owned());
+    assert_eq!(keys(&s, "zoe@example.com", true), [own.clone(), other.clone(), dir.clone(), logo.clone(), gravatar.clone(), site.clone()]);
+    assert_eq!(keys(&s, "zoe@example.com", false), [own.clone(), other.clone(), dir.clone()], "the internet not allowed");
+    assert_eq!(s.sources("zoe@example.com", true, now)[0].1, "t-own", "a contact's tag");
+    // Each switch leaves its source out.
+    s.set_choice(SenderPictures { contacts: false, gravatar: false, ..SenderPictures::default() });
+    assert_eq!(keys(&s, "zoe@example.com", true), [dir, logo, site]);
+    s.set_choice(SenderPictures { directory: false, bimi: false, website: false, ..SenderPictures::default() });
+    assert_eq!(keys(&s, "zoe@example.com", true), [own, other, gravatar]);
+    // A public mail service's sender: no website icon; a domain that never passed: no logo.
+    s.set_choice(SenderPictures::default());
+    assert_eq!(keys(&s, "ann@gmail.com", true), [Key::Gravatar("ann@gmail.com".to_owned())]);
+    // A subdomain: the logo of its own name, the icon of its organization's site.
+    assert_eq!(keys(&s, "a@news.example.com", true), [Key::Gravatar("a@news.example.com".to_owned()), Key::Site("example.com".to_owned())]);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn public_mail_services_keep_their_initials() {
+    for org in ["gmail.com", "Outlook.COM.", "hotmail.fr", "live.ca", "yahoo.co.uk", "gmx.de", "videotron.ca", "bell.net", "icloud.com", "proton.me"] {
+        assert!(public_mail(org), "{org}");
+    }
+    for org in ["example.com", "desjardins.com", "bell.ca", "hydroquebec.com", "bbc.co.uk"] {
+        assert!(!public_mail(org), "{org}");
+    }
+}
+
+#[test]
+fn forgetting_all_pictures_deletes_them_only() {
+    let dir = scratch("forget");
+    let mut s = Senders::new(dir.clone(), SenderPictures::default());
+    let picture = Entry { kind: Kind::Picture, at: 1_800_000_000, tag: String::new(), pixels: vec![9; (SIDE * SIDE * 4) as usize] };
+    let none = Entry { kind: Kind::None, at: 1_800_000_000, tag: String::new(), pixels: Vec::new() };
+    cache::write(&cache::logo_path(&dir, "example.com"), &dir, &picture).expect("written");
+    cache::write(&cache::gravatar_path(&dir, "zoe@example.com"), &dir, &picture).expect("written");
+    cache::write(&cache::site_path(&dir, "example.com"), &dir, &none).expect("written");
+    std::fs::create_dir_all(dir.join("3")).expect("an account's cache");
+    cache::write(&cache::photo_path(&dir, 3, "c1"), &dir.join("3"), &picture).expect("written");
+    s.message_read(&key(1), Some("mx; dmarc=pass header.from=example.com"), "zoe@example.com");
+    let k = s.kept();
+    assert_eq!(k.pictures, 3, "the entry saying there is none is not a picture");
+    assert!(k.bytes >= 3 * u64::from(SIDE * SIDE * 4));
+    s.slots.insert(Key::Domain("example.com".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    s.forget_all().expect("forgotten");
+    assert!(s.slots.is_empty() && s.jobs.is_empty());
+    assert_eq!(s.epoch, 1, "what a lookup under way brings is dropped");
+    assert_eq!(s.kept(), Kept::default());
+    assert!(!cache::site_path(&dir, "example.com").exists());
+    assert!(dir.join("senders").join("dmarc.json").is_file(), "the domains that passed stay");
+    assert!(dir.join("3").is_dir(), "the account's cache stays");
+    // Nothing kept: forgetting again is not an error.
+    s.forget_all().expect("forgotten again");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -320,4 +417,36 @@ fn a_contact_photo_is_a_checked_picture_squared() {
     image::DynamicImage::ImageRgba8(image::RgbaImage::new(4, 4)).write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp).expect("a BMP");
     assert!(photo_pixels(&bmp).is_none(), "PNG, JPEG or GIF only");
     assert!(photo_pixels(&vec![0; MAX_PHOTO_BYTES + 1]).is_none());
+}
+
+/// A picture of one colour, `w` by `h`, as a file of `format`.
+fn plain(w: u32, h: u32, colour: [u8; 4], format: image::ImageFormat) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba(colour))).write_to(&mut Cursor::new(&mut out), format).expect("a picture");
+    out
+}
+
+#[test]
+fn a_website_icon_is_drawn_over_white_in_its_disc() {
+    let at = |px: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * SIDE + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    // A small icon: twice its size in the middle, white around it.
+    let px = icon_pixels(&plain(16, 16, [255, 0, 0, 255], image::ImageFormat::Png)).expect("an icon");
+    assert_eq!(px.len(), (SIDE * SIDE * 4) as usize);
+    assert_eq!(at(&px, SIDE / 2, SIDE / 2), [255, 0, 0, 255]);
+    assert_eq!(at(&px, SIDE / 2, 20), [255, 255, 255, 255], "white around it");
+    assert_eq!(at(&px, 0, 0)[3], 0, "cut to a disc");
+    // A favicon.ico.
+    let px = icon_pixels(&plain(32, 32, [0, 128, 0, 255], image::ImageFormat::Ico)).expect("an ICO");
+    assert_eq!(at(&px, SIDE / 2, SIDE / 2), [0, 128, 0, 255]);
+    // A large one fills the disc, its middle square kept.
+    let px = icon_pixels(&plain(200, 100, [0, 0, 255, 255], image::ImageFormat::Png)).expect("a large icon");
+    assert_eq!(at(&px, SIDE / 2, 4), [0, 0, 255, 255]);
+    // Too small, not a picture MailALM takes, not a picture.
+    assert!(icon_pixels(&plain(4, 4, [0, 0, 0, 255], image::ImageFormat::Png)).is_none());
+    assert!(icon_pixels(&plain(16, 16, [0, 0, 0, 255], image::ImageFormat::Bmp)).is_none(), "no BMP");
+    assert!(icon_pixels(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none(), "no SVG");
+    assert!(icon_pixels(b"<html></html>").is_none());
 }

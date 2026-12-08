@@ -66,7 +66,9 @@ log = "0.4"
 # Attachment previews (phase 5), only after the user's approval: pictures decoded with size limits
 # (image, as MailCraft's ui-egui has it) and PDF pages drawn in pure Rust (hayro, without its
 # embedded fonts, as MailCraft has it). Native file dialogs: attach, save as (rfd, as MailCraft's app).
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# `ico`: the sender pictures' website icons (favicon.ico); image's own reader of the format, which
+# needs only `bmp` and `png` (no other crate).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 hayro = { version = "0.9", default-features = false }
 rfd = "0.18"
 # Export as PDF (phase 10): the font embedded is read with skrifa and the streams compressed with

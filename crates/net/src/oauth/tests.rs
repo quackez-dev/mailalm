@@ -70,7 +70,8 @@ fn microsoft_needs_a_client_id() {
     assert_eq!(scopes.len(), 8, "{scopes:?}");
 }
 
-/// Google: mail, filters, the calendars, the tasks, and the contacts read only.
+/// Google: mail, filters, the calendars, the tasks, and the contacts, the other contacts and the
+/// directory, read only.
 #[test]
 fn google_scope_names_each_api() {
     let scopes: Vec<&str> = GOOGLE_SCOPE.split_whitespace().collect();
@@ -82,6 +83,8 @@ fn google_scope_names_each_api() {
             "https://www.googleapis.com/auth/calendar",
             "https://www.googleapis.com/auth/tasks",
             "https://www.googleapis.com/auth/contacts.readonly",
+            "https://www.googleapis.com/auth/contacts.other.readonly",
+            "https://www.googleapis.com/auth/directory.readonly",
         ]
     );
 }

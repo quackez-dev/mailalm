@@ -91,6 +91,25 @@ fn a_header_block_makes_a_summary() {
     assert_eq!(m.date, 99);
 }
 
+/// What DMARC says of the sender, from the first `Authentication-Results` (the receiving
+/// provider's), worked out when the summary is made; from the whole message for a summary made
+/// without the header (Graph's).
+#[test]
+fn summaries_keep_what_dmarc_says_of_the_sender() {
+    let header = b"Authentication-Results: mx.google.com; dkim=pass header.i=@example.com; dmarc=pass (p=REJECT) header.from=example.com\r\n\
+Authentication-Results: forged.example; dmarc=fail header.from=example.com\r\n\
+From: Zoe <zoe@example.com>\r\nSubject: x\r\n\r\n";
+    assert_eq!(summary_from_header(1, header, Flags::default(), 1, None).dmarc, SenderDmarc::Passed, "the first header counts");
+    let failed = b"Authentication-Results: mx.google.com; dmarc=fail (p=REJECT) header.from=example.com\r\nFrom: zoe@example.com\r\n\r\n";
+    assert_eq!(summary_from_header(1, failed, Flags::default(), 1, None).dmarc, SenderDmarc::Failed);
+    let other = b"Authentication-Results: mx.google.com; dmarc=pass header.from=other.example\r\nFrom: zoe@example.com\r\n\r\n";
+    assert_eq!(summary_from_header(1, other, Flags::default(), 1, None).dmarc, SenderDmarc::Unknown, "another domain's pass");
+    assert_eq!(summary_from_header(1, b"From: zoe@example.com\r\n\r\n", Flags::default(), 1, None).dmarc, SenderDmarc::Unknown);
+    let mut bare = Summary::default();
+    complete_summary(&mut bare, &parse(failed).expect("a message"));
+    assert_eq!(bare.dmarc, SenderDmarc::Failed);
+}
+
 /// The thread's ids, for the follow-ups: from the header block, else from the whole message.
 #[test]
 fn summaries_keep_the_thread() {
