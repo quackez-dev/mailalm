@@ -1,7 +1,7 @@
 use super::*;
 
 fn para(kind: Kind, level: u8, quote: u8, runs: Vec<Run>) -> Paragraph {
-    Paragraph { kind, level, quote, signature: false, runs }
+    Paragraph { kind, level, quote, signature: false, runs, ..Paragraph::default() }
 }
 
 #[test]
@@ -288,4 +288,61 @@ fn web_pictures_are_listed_and_shown_once_given() {
     assert!(!second.remote.iter().any(|r| r.url == "https://cdn.example/a.png"), "given: no longer listed");
     // The plain import is the same document as before, without the list.
     assert_eq!(import_html(html, &[]), first.document);
+}
+
+#[test]
+fn an_item_of_several_blocks_stays_one_item() {
+    // As a reply's numbered points often come: an item holding paragraphs, a picture and line
+    // breaks, a nested list, then a list going on at 4 after a blank line.
+    let pic = InlineImage::with_content_id(png(2, 2), "pic@x").unwrap();
+    let d = import_html(
+        "<ol start=\"1\"><li><div>one</div><div><img src=\"cid:pic@x\">note<br>more</div></li>\
+         <li><div>two</div><ol><li><div>a</div></li><li><div>b</div></li></ol><div>two again</div></li></ol>\
+         <div><br></div><ol start=\"4\"><li><div>four</div></li><li>five</li></ol>",
+        &[pic],
+    );
+    let shape: Vec<(Kind, u8, bool, String)> =
+        d.paragraphs.iter().map(|p| (if p.kind.is_image() { Kind::Normal } else { p.kind.clone() }, p.level, p.continued, p.text())).collect();
+    let row = |kind: Kind, level: u8, continued: bool, text: &str| (kind, level, continued, text.to_owned());
+    assert_eq!(
+        shape,
+        [
+            row(Kind::Numbered, 0, false, "one"),
+            row(Kind::Normal, 0, true, &OBJECT.to_string()),
+            row(Kind::Normal, 0, true, "note"),
+            row(Kind::Normal, 0, true, "more"),
+            row(Kind::Numbered, 0, false, "two"),
+            row(Kind::Numbered, 1, false, "a"),
+            row(Kind::Numbered, 1, false, "b"),
+            row(Kind::Normal, 0, true, "two again"),
+            row(Kind::Normal, 0, false, ""),
+            row(Kind::Numbered, 0, false, "four"),
+            row(Kind::Numbered, 0, false, "five"),
+        ]
+    );
+    assert_eq!(
+        d.list_numbers(),
+        [Some(1), None, None, None, Some(2), Some(1), Some(2), None, None, Some(4), Some(5)],
+        "the numbers go on over an item's blocks, and from the list's start"
+    );
+    // Sent again (a reply quoting it): one item each, the blocks inside, the number kept.
+    let html = to_html(&d);
+    assert_eq!(html.matches("<li").count(), 6, "{html}");
+    assert!(html.contains("<li value=\"4\">"), "{html}");
+    assert!(!html.contains("list-style:none"), "every block is in its item: {html}");
+    let text = plain_text(&d);
+    assert!(text.contains("1. one\n   [image]\n   note\n   more\n2. two\n  1. a\n  2. b\n   two again\n\n4. four\n5. five"), "{text}");
+}
+
+#[test]
+fn an_item_value_and_a_bulleted_items_blocks() {
+    let d = import_html("<ol><li value=\"7\">seven</li><li>eight</li></ol><ul><li><p>dot</p><p>under</p></li></ul>", &[]);
+    assert_eq!(d.list_numbers(), [Some(7), Some(8), None, None]);
+    assert_eq!(d.paragraphs[2].kind, Kind::Bullet);
+    assert!(d.paragraphs[3].continued && d.paragraphs[3].kind == Kind::Normal);
+    // A start past the cap is cut to it.
+    let d = import_html("<ol start=\"99999999999\"><li>x</li></ol><ol start=\"-2\"><li>y</li></ol>", &[]);
+    assert_eq!(d.paragraphs[0].number, None, "not a number the model takes");
+    let d = import_html("<ol start=\"4000000\"><li>x</li></ol>", &[]);
+    assert_eq!(d.paragraphs[0].number, Some(MAX_NUMBER));
 }

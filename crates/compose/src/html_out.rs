@@ -43,8 +43,22 @@ pub fn to_html(doc: &Document) -> String {
             }
             stack.push(Open::open(*w, &mut out));
         }
+        if p.continued {
+            // A later block of the item open: in it (in an item without a marker when none is).
+            if let Some(Open::List { li_open, .. }) = stack.last_mut()
+                && !*li_open
+            {
+                out.push_str("<li style=\"list-style:none\">");
+                *li_open = true;
+            }
+            block(&mut out, p, doc);
+            continue;
+        }
         if p.kind.is_list() {
-            out.push_str("<li>");
+            match p.number {
+                Some(n) if p.kind == Kind::Numbered => out.push_str(&format!("<li value=\"{n}\">")),
+                _ => out.push_str("<li>"),
+            }
             if let Some(Open::List { li_open, .. }) = stack.last_mut() {
                 *li_open = true;
             }
@@ -130,6 +144,11 @@ fn wants(p: &Paragraph) -> Vec<Want> {
             want.push(Want::List { ordered, exact: false });
         }
         want.push(Want::List { ordered, exact: true });
+    } else if p.continued {
+        // In the lists of the item it belongs to, whatever their kind.
+        for _ in 0..=p.level {
+            want.push(Want::List { ordered: false, exact: false });
+        }
     }
     want
 }
@@ -268,6 +287,14 @@ pub fn plain_text(doc: &Document) -> String {
                 line.push_str(&"  ".repeat(usize::from(p.level)));
                 let n = numbers.get(i).copied().flatten().unwrap_or(1);
                 line.push_str(&format!("{n}. "));
+            }
+            Kind::Image(_) | Kind::Normal | Kind::Heading(_) if p.continued => {
+                // A later block of an item: under the item's text.
+                line.push_str(&"  ".repeat(usize::from(p.level)));
+                line.push_str("   ");
+                if p.kind.is_image() {
+                    line.push_str("[image]");
+                }
             }
             Kind::Image(_) => line.push_str("[image]"),
             Kind::Normal | Kind::Heading(_) => {}

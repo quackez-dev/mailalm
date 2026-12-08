@@ -190,7 +190,8 @@ fn layout(ui: &Ui, doc: &Document, width: f32, look: &Look) -> Layout {
             y += if matches!(p.kind, Kind::Heading(_)) { HEADING_GAP } else { PARA_GAP };
         }
         let mut left = f32::from(p.quote) * QUOTE_INDENT;
-        if p.kind.is_list() {
+        if p.kind.is_list() || p.continued {
+            // A later block of an item is under the item's text.
             left += f32::from(p.level + 1) * LIST_INDENT;
         }
         let avail = (width - left).max(40.0);

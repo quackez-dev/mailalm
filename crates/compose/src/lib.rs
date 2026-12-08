@@ -45,7 +45,7 @@ pub use html_in::{Imported, MAX_IMPORT_HTML, RemoteImage, import_html, import_me
 pub use html_out::{html_body, plain_text, to_html};
 pub use html_reader::HtmlReader;
 pub use html_view::MessageHtml;
-pub use model::{Color, Document, Format, Kind, Link, MAX_LEVEL, MAX_QUOTE, Mark, OBJECT, Paragraph, Pos, Run, Selection};
+pub use model::{Color, Document, Format, Kind, Link, MAX_LEVEL, MAX_NUMBER, MAX_QUOTE, Mark, OBJECT, Paragraph, Pos, Run, Selection};
 pub use picture::{ImageError, InlineImage, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_IMAGES, MAX_IMAGES_BYTES, is_valid_content_id, sniff};
 pub use text::TextMap;
 pub use widget::{IconPainter, LinkHit, RichEditor, ToolbarIcon, ToolbarLook, ToolbarRequest, ToolbarState, set_toolbar_look, toolbar, toolbar_with};

@@ -634,3 +634,34 @@ fn the_link_under_a_character() {
     assert_eq!(ed.link_at(at(0, 99)), None);
     assert_eq!(ed.link_at(at(3, 0)), None);
 }
+
+#[test]
+fn an_items_later_blocks_keep_its_numbers_going() {
+    let mut d = doc(&["a", "under a", "b", "x", "c"]);
+    for i in [0, 2, 4] {
+        d.paragraphs[i].kind = Kind::Numbered;
+    }
+    d.paragraphs[1].continued = true;
+    d.paragraphs[4].number = Some(7);
+    d.normalize();
+    assert_eq!(d.list_numbers(), [Some(1), None, Some(2), None, Some(7)]);
+    let mut ed = Editor::from_document(d);
+    // Enter in a later block: another later block; on an empty one, out of the list.
+    ed.move_to(at(1, 7), false);
+    ed.enter();
+    assert!(ed.document().paragraphs[2].continued);
+    ed.enter();
+    assert!(!ed.document().paragraphs[2].continued && ed.document().paragraphs[2].level == 0);
+    ed.check();
+    // An item split keeps its number; the new one counts on.
+    let mut ed = Editor::from_document(ed.document().clone());
+    let last = ed.document().paragraphs.len() - 1;
+    ed.move_to(at(last, 1), false);
+    ed.enter();
+    assert_eq!(ed.document().list_numbers().into_iter().rev().take(2).collect::<Vec<_>>(), [Some(8), Some(7)]);
+    // Made a list item, a later block is one no more.
+    ed.move_to(at(1, 0), false);
+    ed.toggle_list(ListKind::Bullets);
+    assert!(!ed.document().paragraphs[1].continued && ed.document().paragraphs[1].kind == Kind::Bullet);
+    ed.check();
+}

@@ -15,7 +15,7 @@ use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
 
-use crate::model::{Color, Document, Format, Kind, Link, MAX_QUOTE, OBJECT, Paragraph, Run, is_hidden};
+use crate::model::{Color, Document, Format, Kind, Link, MAX_NUMBER, MAX_QUOTE, OBJECT, Paragraph, Run, is_hidden};
 use crate::picture::InlineImage;
 
 /// The most HTML read: the rest is dropped.
@@ -49,7 +49,7 @@ struct Sink {
 }
 
 /// The attributes the builder reads.
-const KEPT_ATTRS: &[&str] = &["href", "src", "style", "color", "alt", "width", "height"];
+const KEPT_ATTRS: &[&str] = &["href", "src", "style", "color", "alt", "width", "height", "start", "value"];
 
 impl TokenSink for Sink {
     type Handle = ();
@@ -149,6 +149,12 @@ struct Frame {
     /// The format of text inside.
     format: Format,
     pre: bool,
+    /// A list item whose first paragraph (the item itself) has started: the next ones are its
+    /// continued blocks.
+    started: bool,
+    /// The number a list (`<ol start>`) gives its first item, or an item (`<li value>`) itself,
+    /// until an item takes it.
+    number: Option<u32>,
 }
 
 /// Builds the document from the tokens.
@@ -261,28 +267,49 @@ impl Builder<'_> {
         self.stack.last().is_some_and(|f| f.pre)
     }
 
-    /// A new paragraph with the block attributes of the open elements.
-    fn new_paragraph(&self) -> Paragraph {
+    /// A new paragraph with the block attributes of the open elements. In a list item, the
+    /// first paragraph is the item and the later ones are its continued blocks; `text`: false for
+    /// a picture, which never takes the item's place (nor its marker).
+    fn new_paragraph(&mut self, text: bool) -> Paragraph {
         let mut p = Paragraph::default();
         let mut lists = 0u8;
         let mut ordered = false;
-        let mut item: Option<(bool, u8)> = None;
+        let mut list: Option<usize> = None;
+        // The item open, its list and the item's kind and level.
+        let mut item: Option<(usize, Option<usize>, bool, u8)> = None;
         let mut heading: Option<u8> = None;
-        for f in &self.stack {
+        for (i, f) in self.stack.iter().enumerate() {
             match f.block {
                 Some(Block::Quote) => p.quote = p.quote.saturating_add(1).min(MAX_QUOTE),
                 Some(Block::List(o)) => {
                     lists = lists.saturating_add(1);
                     ordered = o;
+                    list = Some(i);
                 }
-                Some(Block::Item) => item = Some((ordered, lists.saturating_sub(1))),
+                Some(Block::Item) => item = Some((i, list, ordered, lists.saturating_sub(1))),
                 Some(Block::Heading(h)) => heading = Some(h),
                 _ => {}
             }
         }
-        if let Some((ordered, level)) = item {
-            p.kind = if ordered { Kind::Numbered } else { Kind::Bullet };
+        if let Some((i, list, ordered, level)) = item {
             p.level = level;
+            let first = text && self.stack.get(i).is_some_and(|f| !f.started);
+            if first {
+                // The item's own number (`<li value>`), else its list's start
+                // (`<ol start>`, for its first item only).
+                let own = self.stack.get_mut(i).and_then(|f| {
+                    f.started = true;
+                    f.number.take()
+                });
+                let start = list.and_then(|l| self.stack.get_mut(l)).and_then(|f| f.number.take());
+                p.kind = if ordered { Kind::Numbered } else { Kind::Bullet };
+                p.number = if ordered { own.or(start) } else { None };
+            } else {
+                p.continued = true;
+                if let Some(h) = heading {
+                    p.kind = Kind::Heading(h);
+                }
+            }
         } else if let Some(h) = heading {
             p.kind = Kind::Heading(h);
         }
@@ -293,7 +320,7 @@ impl Builder<'_> {
     fn finish(&mut self, force: bool) {
         let p = match self.current.take() {
             Some(p) => p,
-            None if force => self.new_paragraph(),
+            None if force => self.new_paragraph(true),
             None => return,
         };
         self.space = None;
@@ -310,7 +337,7 @@ impl Builder<'_> {
             return;
         }
         if self.current.is_none() {
-            self.current = Some(self.new_paragraph());
+            self.current = Some(self.new_paragraph(true));
         }
         let Some(p) = self.current.as_mut() else { return };
         match p.runs.last_mut() {
@@ -419,7 +446,16 @@ impl Builder<'_> {
             apply_style(style, &mut format);
         }
         let pre = name == "pre" || self.pre();
-        self.stack.push(Frame { name, block, format, pre });
+        // Where a numbered list starts (`<ol start>`) or the number an item shows
+        // (`<li value>`).
+        let number = match name.as_str() {
+            "ol" => attr("start"),
+            "li" => attr("value"),
+            _ => None,
+        }
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|n| n.min(MAX_NUMBER));
+        self.stack.push(Frame { name, block, format, pre, started: false, number });
     }
 
     /// Closes an open `name` if it is more recent than any of `until` (an implied end tag).
@@ -481,7 +517,11 @@ impl Builder<'_> {
         if let Some(image) = found {
             self.finish(false);
             let mut p = Paragraph::image(&image.content_id);
-            p.quote = self.new_paragraph().quote;
+            // In a list item, a picture is one of its continued blocks.
+            let around = self.new_paragraph(false);
+            p.quote = around.quote;
+            p.continued = around.continued;
+            p.level = around.level;
             if self.paragraphs.len() >= MAX_IMPORT_PARAGRAPHS {
                 self.full = true;
                 return;

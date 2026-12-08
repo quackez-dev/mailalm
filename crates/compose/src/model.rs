@@ -15,6 +15,8 @@ pub const OBJECT: char = '\u{FFFC}';
 pub const MAX_LEVEL: u8 = 7;
 /// The deepest quote nesting.
 pub const MAX_QUOTE: u8 = 8;
+/// The highest number a list item is given.
+pub const MAX_NUMBER: u32 = 1_000_000;
 
 /// The colours text can take: a small palette, so that the HTML written holds only known values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,8 +233,16 @@ impl Kind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Paragraph {
     pub kind: Kind,
-    /// The list nesting of an item, from 0; 0 for any other paragraph.
+    /// The list nesting of an item (or of the item a [`Paragraph::continued`] paragraph belongs
+    /// to), from 0; 0 for any other paragraph.
     pub level: u8,
+    /// A later block of the list item before it (a received `<li>` holding several paragraphs or
+    /// a picture): indented as that item's text, without a marker of its own, and the list's
+    /// numbers go on after it. Never a list item itself.
+    pub continued: bool,
+    /// The number a numbered item shows when its list does not count from 1 (a received
+    /// `<ol start="4">`); the items after it count on from there.
+    pub number: Option<u32>,
     /// How many quotes it is in (a reply's quoted text is 1).
     pub quote: u8,
     /// It belongs to the signature.
@@ -281,9 +291,19 @@ impl Paragraph {
     /// Merges adjacent runs of the same format and removes empty ones; a picture holds exactly
     /// the object character, and only list items have a level.
     pub(crate) fn normalize(&mut self) {
+        if self.kind.is_list() {
+            self.continued = false;
+        }
+        if self.kind != Kind::Numbered {
+            self.number = None;
+        }
+        self.number = self.number.map(|n| n.min(MAX_NUMBER));
         if self.kind.is_image() {
             self.runs = vec![Run::plain(OBJECT.to_string())];
-            self.level = 0;
+            if !self.continued {
+                self.level = 0;
+            }
+            self.level = self.level.min(MAX_LEVEL);
             return;
         }
         let mut out: Vec<Run> = Vec::with_capacity(self.runs.len());
@@ -300,7 +320,7 @@ impl Paragraph {
         if let Kind::Heading(h) = self.kind {
             self.kind = Kind::Heading(h.clamp(1, 3));
         }
-        self.level = if self.kind.is_list() { self.level.min(MAX_LEVEL) } else { 0 };
+        self.level = if self.kind.is_list() || self.continued { self.level.min(MAX_LEVEL) } else { 0 };
         self.quote = self.quote.min(MAX_QUOTE);
     }
 
@@ -533,8 +553,9 @@ impl Document {
     }
 
     /// The number each numbered item shows (`None` for every other paragraph): counted per list
-    /// level, restarted after anything that is not a list item, and when the kind of item changes
-    /// at a level.
+    /// level, restarted after anything that is neither a list item nor a later block of one
+    /// ([`Paragraph::continued`]), and when the kind of item changes at a level; an item with its
+    /// own [`Paragraph::number`] shows it, and the count goes on from there.
     pub fn list_numbers(&self) -> Vec<Option<usize>> {
         let levels = usize::from(MAX_LEVEL) + 1;
         let mut counters = vec![0usize; levels];
@@ -542,12 +563,23 @@ impl Document {
         let mut quote = 0u8;
         let mut out = Vec::with_capacity(self.paragraphs.len());
         for p in &self.paragraphs {
-            if !p.kind.is_list() || p.quote != quote {
+            if (!p.kind.is_list() && !p.continued) || p.quote != quote {
                 counters.iter_mut().for_each(|c| *c = 0);
                 kinds.iter_mut().for_each(|k| *k = None);
                 quote = p.quote;
             }
             if !p.kind.is_list() {
+                if p.continued {
+                    // A later block of an item: the lists nested in that item are over.
+                    for deeper in usize::from(p.level) + 1..levels {
+                        if let Some(c) = counters.get_mut(deeper) {
+                            *c = 0;
+                        }
+                        if let Some(k) = kinds.get_mut(deeper) {
+                            *k = None;
+                        }
+                    }
+                }
                 out.push(None);
                 continue;
             }
@@ -567,7 +599,10 @@ impl Document {
                     if !same {
                         *c = 0;
                     }
-                    *c += 1;
+                    *c = match p.number {
+                        Some(n) => usize::try_from(n).unwrap_or(1),
+                        None => *c + 1,
+                    };
                     *c
                 }
                 None => 1,

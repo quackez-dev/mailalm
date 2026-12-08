@@ -577,6 +577,8 @@ impl Editor {
                 }
                 p.kind = kind.clone();
             }
+            p.continued = false;
+            p.number = None;
         });
     }
 
@@ -588,6 +590,7 @@ impl Editor {
         self.map_paragraphs(|p| {
             p.kind = if off { Kind::Normal } else { Kind::Heading(level) };
             p.level = 0;
+            p.continued = false;
         });
     }
 
@@ -596,6 +599,7 @@ impl Editor {
         self.map_paragraphs(|p| {
             p.kind = Kind::Normal;
             p.level = 0;
+            p.continued = false;
         });
     }
 
@@ -689,6 +693,8 @@ impl Editor {
                 // Nothing of the first paragraph is left: the result is the last one's kind.
                 head.kind = last.kind.clone();
                 head.level = last.level;
+                head.continued = last.continued;
+                head.number = last.number;
             }
             head.runs.extend(tail.runs);
             vec![head]
@@ -802,7 +808,8 @@ impl Editor {
             return;
         }
         let tail_runs = p.split_off(at.offset);
-        let mut next = Paragraph { kind: p.kind.clone(), level: p.level, quote: p.quote, signature: p.signature, runs: tail_runs };
+        // The next item counts on from this one (its number is not copied).
+        let mut next = Paragraph { kind: p.kind.clone(), level: p.level, continued: p.continued, number: None, quote: p.quote, signature: p.signature, runs: tail_runs };
         if enter && matches!(p.kind, Kind::Heading(_)) && next.is_empty() {
             next.kind = Kind::Normal;
         }
@@ -830,6 +837,12 @@ impl Editor {
                     } else {
                         p.kind = Kind::Normal;
                     }
+                    return;
+                }
+                if p.continued {
+                    // An empty later block of an item: out of the list.
+                    p.continued = false;
+                    p.level = 0;
                     return;
                 }
                 if p.quote > 0 && !matches!(p.kind, Kind::Heading(_)) {
@@ -1162,6 +1175,8 @@ impl Editor {
                             // An empty paragraph takes the pasted one's kind.
                             last.kind = p.kind.clone();
                             last.level = p.level;
+                            last.continued = p.continued;
+                            last.number = p.number;
                             last.quote = p.quote;
                         }
                         last.runs.extend(p.runs);
@@ -1177,7 +1192,15 @@ impl Editor {
                     Pos::new(at.para + last_index, len)
                 }
                 _ => {
-                    let rest = Paragraph { kind: current.kind.clone(), level: current.level, quote: current.quote, signature: current.signature, runs: tail_runs };
+                    let rest = Paragraph {
+                        kind: current.kind.clone(),
+                        level: current.level,
+                        continued: current.continued,
+                        number: None,
+                        quote: current.quote,
+                        signature: current.signature,
+                        runs: tail_runs,
+                    };
                     out.push(rest);
                     Pos::new(at.para + last_index + 1, 0)
                 }
@@ -1278,7 +1301,9 @@ impl Editor {
             } else {
                 assert!(!p.text().contains(crate::model::OBJECT), "object character in text {i}");
             }
-            assert!(p.kind.is_list() || p.level == 0);
+            assert!(p.kind.is_list() || p.continued || p.level == 0);
+            assert!(!(p.kind.is_list() && p.continued), "a list item continued in {i}");
+            assert!(p.number.is_none() || p.kind == Kind::Numbered, "a number off a numbered item in {i}");
         }
         for pos in [self.sel.anchor, self.sel.head] {
             assert_eq!(self.doc.clamp(pos), pos, "selection out of the document: {pos:?}");
