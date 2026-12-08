@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Align2, Color32, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, Sense, Ui, UiBuilder, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2};
 use mailalm_engine::Command;
-use mailalm_model::{AccountId, Change, FolderRole, Summary};
+use mailalm_model::{AccountId, Change, FolderRole, SenderDmarc, Summary};
 
 use super::{MailApp, View, avatar_color, paint_avatar};
 use crate::fonts;
@@ -168,15 +168,19 @@ impl MailApp {
                 None => (String::new(), t::accent()),
             })
             .collect();
-        // Each card's sender picture (`senders.rs`): the popup shows only an Inbox's mail.
-        let wanted: Vec<(String, Option<MessageKey>)> = self.popup.items[..shown].iter().map(|a| (a.address.clone(), a.key.clone())).collect();
-        for (address, key) in &wanted {
+        // Each card's sender picture (`senders.rs`), by what its summary says of DMARC: the
+        // popup shows only an Inbox's mail.
+        let wanted: Vec<(String, Option<MessageKey>, SenderDmarc)> = self.popup.items[..shown]
+            .iter()
+            .map(|a| (a.address.clone(), a.key.clone(), a.key.as_ref().and_then(|k| self.summary_of(k)).map(|s| s.dmarc).unwrap_or_default()))
+            .collect();
+        for (address, key, dmarc) in &wanted {
             if key.is_some() {
-                self.senders.want(address, key.as_ref(), false);
+                self.senders.want(address, key.as_ref(), *dmarc, false);
             }
         }
         let pictures: Vec<Option<egui::TextureId>> =
-            wanted.iter().map(|(address, key)| key.as_ref().and_then(|k| self.senders.picture(address, Some(k), false))).collect();
+            wanted.iter().map(|(address, key, dmarc)| key.as_ref().and_then(|k| self.senders.picture(address, Some(k), *dmarc, false))).collect();
         let items = &self.popup.items;
         let mut acts: Vec<(usize, Act)> = Vec::new();
         let mut all = false;

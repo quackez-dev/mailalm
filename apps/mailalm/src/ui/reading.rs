@@ -117,17 +117,18 @@ impl MailApp {
             self.boxes.account(r.key.account).and_then(|a| a.follow_ups.iter().find(|f| f.mark.is(s))).map(|f| (f.by, f.fired))
         });
         let can_snooze = self.reading.as_ref().is_some_and(|r| r.key.account != LOCAL);
-        // The sender's picture (`senders.rs`): by this message's own DMARC result; never a
-        // domain's logo in a Junk folder.
+        // The sender's picture (`senders.rs`): by this message's own DMARC result (else what
+        // its summary says); none in a Junk folder.
+        let listed = summary.as_ref().map(|s| s.dmarc).unwrap_or_default();
         let picture = self.reading.as_ref().and_then(|r| {
             let address = r.parsed.as_ref()?.from.address.clone();
             let junk = self.boxes.account(r.key.account).and_then(|st| st.folder(&r.key.folder)).is_some_and(|f| f.role == FolderRole::Junk);
             Some((address, r.key.clone(), junk))
         });
         if let Some((address, key, junk)) = &picture {
-            self.senders.want(address, Some(key), *junk);
+            self.senders.want(address, Some(key), listed, *junk);
         }
-        let picture = picture.and_then(|(address, key, junk)| self.senders.picture(&address, Some(&key), junk));
+        let picture = picture.and_then(|(address, key, junk)| self.senders.picture(&address, Some(&key), listed, junk));
         let mut snooze_until: Option<i64> = None;
         egui::CentralPanel::default().frame(Frame::new().fill(t::panel())).show(ui, |ui| {
             let Some(r) = &self.reading else {
