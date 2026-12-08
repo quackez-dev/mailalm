@@ -368,14 +368,12 @@ pub mod look {
     }
 
     /// A choice among a few, as a chip: outlined in the accent and filled with the selection
-    /// colour when chosen (Organizer account, Online meeting, Suggested times). `dot`: a round
-    /// mark of that colour before the text.
+    /// colour when chosen (Suggested times…). `lead`: an icon before the text, or none.
     pub fn choice(ui: &mut Ui, enabled: bool, on: bool, lead: Lead, text: &str, radius: u8) -> Response {
         let color = if on { t::accent_text() } else { t::text() };
         let text = label(text, 13.0, on, color);
         let b = match lead {
             Lead::None => Button::new(text),
-            Lead::Dot(c) => Button::new((dot_atom(c, 8.0), text)),
             Lead::Icon(i) => Button::new((self::icon(i, 15.0, color), text)),
         };
         let b = b.fill(if on { t::sel() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { t::accent() } else { t::line() })).corner_radius(radius);
@@ -386,7 +384,6 @@ pub mod look {
     #[derive(Clone, Copy)]
     pub enum Lead {
         None,
-        Dot(Color32),
         Icon(Icon),
     }
 
