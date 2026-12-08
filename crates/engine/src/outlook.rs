@@ -256,6 +256,8 @@ impl Outlook {
         while let Ok(c) = commands.try_recv() {
             match c {
                 Command::Open { folder, uid } => self.open(&folder, uid),
+                // A sender's photo: a read too.
+                Command::Pim(p @ crate::PimCommand::ContactPhoto { .. }) => pim_sync::handle(self, p),
                 Command::Attachment { folder, uid, index } => self.emit(local::review(&self.store, self.id, &folder, uid, index)),
                 Command::Search { id, query } => {
                     let hits = local::search(&self.store, &self.folders, &query, (self.name.as_str(), self.address.as_str()));

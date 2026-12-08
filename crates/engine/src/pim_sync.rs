@@ -329,7 +329,12 @@ pub(crate) fn take_local<W: PimWorker>(w: &mut W, command: PimCommand) -> Option
     let account = w.who();
     let refuse = |w: &W, text: &str| w.tell(Event::Error { account: w.who(), text: text.to_owned() });
     match command {
-        PimCommand::Sync | PimCommand::Range { .. } | PimCommand::ContactPhoto { .. } => return Some(command),
+        PimCommand::Sync | PimCommand::Range { .. } => return Some(command),
+        // A read, done now even in the middle of a sync: a sender's picture shown waits for it.
+        PimCommand::ContactPhoto { id } => {
+            contact_photo(w, id);
+            return None;
+        }
         PimCommand::Invitation { folder, uid, index } => {
             let zones = w.zone_rules();
             w.tell(local::invitation(&store, account, &folder, uid, index, &*zones));
@@ -455,10 +460,13 @@ pub(crate) fn take_local<W: PimWorker>(w: &mut W, command: PimCommand) -> Option
 
 /// A command, done now: the change made and sent, or the sync or range read.
 pub(crate) fn handle<W: PimWorker>(w: &mut W, command: PimCommand) {
+    if let PimCommand::ContactPhoto { id } = command {
+        // Nothing changed: nothing to send.
+        return contact_photo(w, id);
+    }
     match take_local(w, command) {
         Some(PimCommand::Sync) => sync_serving(w, None),
         Some(PimCommand::Range { from, to }) => range(w, from, to),
-        Some(PimCommand::ContactPhoto { id }) => contact_photo(w, id),
         Some(_) => {}
         None => flush(w),
     }

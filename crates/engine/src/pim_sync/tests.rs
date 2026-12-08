@@ -373,6 +373,10 @@ fn a_contact_photo_is_asked_only_for_a_cached_contact() {
     assert_eq!(photo(&w), Some(("C1".to_owned(), Ok(Some(b"JPG!".to_vec())))));
     assert_eq!(w.calls, ["photo C1", "photo C1"]);
     assert!(w.errors().is_empty(), "{:?}", w.errors());
+    // Asked in the middle of a mail sync: done there, not kept for the sync's end, and nothing
+    // is sent for it.
+    assert!(take_local(&mut w, PimCommand::ContactPhoto { id: "C1".into() }).is_none());
+    assert_eq!(w.calls, ["photo C1", "photo C1", "photo C1"]);
 }
 
 #[test]

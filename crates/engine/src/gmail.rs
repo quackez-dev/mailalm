@@ -301,6 +301,8 @@ impl Gmail {
         while let Ok(c) = commands.try_recv() {
             match c {
                 Command::Open { folder, uid } => self.open(&folder, uid),
+                // A sender's photo: a read too.
+                Command::Pim(p @ crate::PimCommand::ContactPhoto { .. }) => pim_sync::handle(self, p),
                 Command::Attachment { folder, uid, index } => self.emit(local::review(&self.store, self.id, &folder, uid, index)),
                 Command::Search { id, query } => {
                     let hits = local::search(&self.store, &self.folders, &query, (self.name.as_str(), self.address.as_str()));
@@ -493,13 +495,35 @@ impl Gmail {
         let mut order: Vec<Folder> = self.folders.clone();
         let viewed = self.viewed.clone();
         order.sort_by_key(|f| (f.role != FolderRole::Inbox, Some(&f.path) != viewed.as_ref()));
-        for f in order {
+        for f in &order {
             // A message opened meanwhile is shown before the next folder is synced.
             let _ = self.serve_waiting(commands);
             if self.stop || !self.online() && self.connect().is_none() {
                 break;
             }
-            self.sync_folder(&f, history, commands);
+            self.sync_folder(f, history, commands);
+        }
+        // Once every folder is up to date: the DMARC results a cache written before MailALM read
+        // them lacks, folder by folder (once).
+        for f in &order {
+            if self.stop || !self.online() {
+                break;
+            }
+            let path = f.path.clone();
+            let Some(mut state) = self.store.folder_state(&path) else { continue };
+            if state.dmarc_read {
+                continue;
+            }
+            let mut summaries = self.store.summaries(&path);
+            let mut ids = Ids::load(&self.store, &path, state.uidnext);
+            let done = self.read_dmarc(f, &mut summaries, &mut ids, commands);
+            self.save_folder(&path, &mut summaries, &mut ids);
+            if done {
+                // Read again: a sync served meanwhile may have moved it on.
+                state = self.store.folder_state(&path).unwrap_or(state);
+                state.dmarc_read = true;
+                let _ = self.store.save_folder_state(&state);
+            }
         }
         self.activity(None);
     }
@@ -548,7 +572,7 @@ impl Gmail {
         let path = folder.path.clone();
         let state = self.store.folder_state(&path).unwrap_or_else(|| FolderState { path: path.clone(), ..FolderState::default() });
         let mark = history.map(|h| h.to_string());
-        if mark.is_some() && state.delta == mark && state.dmarc_read {
+        if mark.is_some() && state.delta == mark {
             // Nothing changed in the mailbox since this folder's last complete sync.
             return;
         }
@@ -649,13 +673,14 @@ impl Gmail {
             if save {
                 self.activity(Some(format!("Syncing {}… {} messages", folder.name(), summaries.len())));
                 self.save_folder(&path, &mut summaries, &mut ids);
-                if self.serve_waiting(commands) {
-                    local::overlay_pending(&self.store, &path, &mut summaries);
-                }
-                if self.stop {
-                    complete = false;
-                    break;
-                }
+            }
+            // A message opened meanwhile is shown now, not after the next hundred reads.
+            if self.serve_waiting(commands) {
+                local::overlay_pending(&self.store, &path, &mut summaries);
+            }
+            if self.stop {
+                complete = false;
+                break;
             }
         }
         // Marks, from the lists: a message read or starred elsewhere is shown so.
@@ -670,10 +695,8 @@ impl Gmail {
                 s.flags.flagged = is_starred;
             }
         }
-        // The DMARC result of the summaries a cache written before MailALM read it holds, in
-        // what is left of this sync's reads (the rest at the next one).
-        let dmarc_read = complete && self.read_dmarc(folder, &mut summaries, &mut ids, MAX_FETCH.saturating_sub(fetched), commands);
         self.save_folder(&path, &mut summaries, &mut ids);
+        let dmarc_read = state.dmarc_read;
         // The history id is kept only once the folder is whole: else the next sync goes on.
         let delta = if complete { mark } else { None };
         let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta, dmarc_read });
@@ -688,26 +711,24 @@ impl Gmail {
     }
 
     /// Gives the summaries made before MailALM read the DMARC result theirs, newest first: from
-    /// the cache when the message is in it, else from Gmail (its header fields read again, at
-    /// most `budget` of them). Whether none is left without it.
-    fn read_dmarc(&mut self, folder: &Folder, summaries: &mut Vec<Summary>, ids: &mut Ids, budget: usize, commands: &Receiver<Command>) -> bool {
+    /// the cache when the message is in it, else from Gmail (its header fields read again), what
+    /// the user asks for served after every read. Whether none is left without it.
+    fn read_dmarc(&mut self, folder: &Folder, summaries: &mut Vec<Summary>, ids: &mut Ids, commands: &Receiver<Command>) -> bool {
         let path = folder.path.clone();
         local::dmarc_from_cache(&self.store, &path, summaries);
         let wanted = local::dmarc_unchecked(summaries);
         if wanted.is_empty() {
             return true;
         }
+        let total = wanted.len();
         let mut fetched = 0usize;
-        for uid in wanted {
+        for (n, uid) in wanted.into_iter().enumerate() {
             let Some(id) = ids.by_uid.get(&uid).cloned() else { continue };
             let known = self.details.get(id.as_str()).map(|d| d.dmarc).filter(|d| *d != SenderDmarc::Unchecked);
             let fresh = known.is_none();
             let dmarc = match known {
                 Some(d) => d,
                 None => {
-                    if fetched >= budget {
-                        return false;
-                    }
                     fetched += 1;
                     match self.call(|c| c.metadata(&id)) {
                         Ok(Some(m)) => {
@@ -723,15 +744,20 @@ impl Gmail {
             if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
                 s.dmarc = dmarc;
             }
-            if fresh && fetched % SAVE_EVERY == 0 {
-                self.activity(Some(format!("Syncing {}… the senders' checks", folder.name())));
+            if !fresh {
+                continue;
+            }
+            if fetched % SAVE_EVERY == 1 {
+                self.activity(Some(format!("Checking the senders of {}… {} left", folder.name(), total - n)));
+            }
+            if fetched % SAVE_EVERY == 0 {
                 self.save_folder(&path, summaries, ids);
-                if self.serve_waiting(commands) {
-                    local::overlay_pending(&self.store, &path, summaries);
-                }
-                if self.stop {
-                    return false;
-                }
+            }
+            if self.serve_waiting(commands) {
+                local::overlay_pending(&self.store, &path, summaries);
+            }
+            if self.stop {
+                return false;
             }
         }
         true
