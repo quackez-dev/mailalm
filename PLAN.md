@@ -371,7 +371,7 @@ clic.
     son `From` ou son domaine organisationnel, ou qui, sans résultat DMARC, a un SPF ou un DKIM réussi et aligné, selon l'en-tête `Authentication-Results` du fournisseur, lu à l'ouverture du message ou déjà dans
     la liste des messages (`Summary::dmarc` ; pour Outlook, seulement un message déjà téléchargé en entier).
     Gravatar et l'icône : `https://`, 1 Mo au plus, redirections suivies seulement sur le même site, PNG, JPEG,
-    GIF ou ICO décodés avec limites, jamais de SVG.
+    GIF ou ICO décodés avec limites ; une icône de site en SVG est lue par le lecteur SVG des logos BIMI.
   - Un message dans Indésirables, ou qui échoue à DMARC (bandeau rouge), n'affiche aucune image, pas même la
     photo d'un contact.
   - Requêtes DNS TXT (`_dmarc.<domaine>`, `default._bimi.<domaine>`, puis ceux du domaine organisationnel) par le

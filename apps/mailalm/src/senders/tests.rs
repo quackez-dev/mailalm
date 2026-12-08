@@ -330,7 +330,7 @@ fn the_sources_come_in_order_each_with_its_switch() {
     // "Other contacts" last.
     assert_eq!(keys(&s, "zoe@example.com", true), [own.clone(), dir.clone(), gravatar.clone(), logo.clone(), site.clone(), other.clone()]);
     assert_eq!(keys(&s, "zoe@example.com", false), [own.clone(), dir.clone(), other.clone()], "the internet not allowed");
-    assert_eq!(s.sources("zoe@example.com", true, now)[4].1, "2", "a website icon looked up the new way");
+    assert_eq!(s.sources("zoe@example.com", true, now)[4].1, "3", "a website icon looked up the new way");
     assert_eq!(s.sources("zoe@example.com", true, now)[0].1, "t-own", "a contact's tag");
     // Each switch leaves its source out.
     s.set_choice(SenderPictures { contacts: false, gravatar: false, ..SenderPictures::default() });
@@ -453,7 +453,17 @@ fn a_website_icon_is_drawn_over_white_in_its_disc() {
     // Too small, not a picture MailALM takes, not a picture.
     assert!(icon_pixels(&plain(4, 4, [0, 0, 0, 255], image::ImageFormat::Png)).is_none());
     assert!(icon_pixels(&plain(16, 16, [0, 0, 0, 255], image::ImageFormat::Bmp)).is_none(), "no BMP");
-    assert!(icon_pixels(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none(), "no SVG");
+    assert!(icon_pixels(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none(), "an SVG that draws nothing");
+    // An SVG served as an icon (as a maker's `/favicon`): drawn by the BIMI logos' reader, filling the disc.
+    let maker = br##"<?xml version="1.0" encoding="utf-8"?><!-- Generator: Adobe Illustrator -->
+<svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144" xml:space="preserve">
+<style type="text/css">.st0{fill-rule:evenodd;clip-rule:evenodd;fill:#27348B;}</style>
+<path class="st0" d="M0,0v144h144V0H0z M100,40h20v20h-20z"/></svg>"##;
+    let px = icon_pixels(maker).expect("an SVG icon");
+    assert_eq!(at(&px, 20, SIDE / 2), [0x27, 0x34, 0x8b, 255], "its colour from the style sheet");
+    assert_eq!(at(&px, SIDE * 110 / 144, SIDE * 50 / 144), [255, 255, 255, 255], "the hole of the even-odd rule, white");
+    assert_eq!(at(&px, 0, 0)[3], 0, "cut to a disc");
+    assert!(icon_pixels(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><script>alert(1)</script></svg>").is_none(), "a script draws nothing");
     assert!(icon_pixels(b"<html></html>").is_none());
 }
 
@@ -467,7 +477,7 @@ fn a_home_page_declares_its_icons_on_its_own_site_only() {
     // As a store's or a Wix site's: every icon on another domain (a CDN) is left out.
     let cdn = br#"<link href="https://cdn.shopstatic.example/webapp/favicon_48x48.png" rel="icon"/><link rel='apple-touch-icon' href='https://static.wixstatic.com/media/x.jpg'>"#;
     assert!(declared_icons(cdn, "shop.example", "www.shop.example").is_empty());
-    // Best first: Apple's touch icon, then the largest; masks and SVG never; no duplicate.
+    // Best first: Apple's touch icon, then the largest, SVG last; masks never; no duplicate.
     let many = br#"<link rel="shortcut icon" href="/s.ico"><link rel="icon" sizes="16x16 32x32" href="/32.png">
         <link rel="mask-icon" href="/m.png"><link rel="icon" type="image/svg+xml" href="/v"><link rel="icon" href="/x.svg?v=1">
         <link rel=icon sizes=192x192 href=/192.png><link rel="apple-touch-icon-precomposed" href="//cdn.example.com/a.png">
@@ -476,6 +486,9 @@ fn a_home_page_declares_its_icons_on_its_own_site_only() {
         declared_icons(many, "example.com", "example.com"),
         [at("cdn.example.com", "/a.png"), at("www.example.com", "/touch.png?v=2&x=1"), at("example.com", "/192.png")]
     );
+    // SVG ones after the others, whatever their size; a compressed one never.
+    let svg = br#"<link rel="icon" type="image/svg+xml" sizes="any" href="/v"><link rel="icon" href="/z.svgz"><link rel="icon" href="/f.ico">"#;
+    assert_eq!(declared_icons(svg, "example.com", "example.com"), [at("example.com", "/f.ico"), at("example.com", "/v")]);
     // What is not on the site, or not a web address.
     for href in ["http://example.com/i.png", "data:image/png;base64,AAAA", "javascript:x", "https://notexample.com/i.png", "https://example.com.evil.net/i.png",
         "https://user@example.com/i.png", "https://example.com:8443/i.png", "https://[::1]/i.png", "/a b.png", ""]

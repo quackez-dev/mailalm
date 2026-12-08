@@ -16,7 +16,8 @@
 //! 4. an icon of the sender's own website (its organizational domain, then its `www.` name):
 //!    `/apple-touch-icon.png`, `/favicon.ico`, then the icons its home page declares
 //!    (`<link rel="icon">`, read from the page's first 512 KB, never shown nor run), only on the
-//!    same site, never on another domain; PNG, JPEG, GIF or ICO (never SVG), drawn over white;
+//!    same site, never on another domain; PNG, JPEG, GIF or ICO, or an SVG read and drawn by the
+//!    same capped reader as a BIMI logo (the user's choice of 2026-12-08), drawn over white;
 //!    never for a public mail service (gmail.com, outlook.com, videotron.ca…), whose senders keep
 //!    their initials;
 //! 5. the photo of the sender in Gmail's "Other contacts" (people the user wrote to), asked as 1.
@@ -88,9 +89,9 @@ const INNER: u32 = 68;
 const MIN_ICON: u32 = 8;
 /// What is asked of a sender's website, in this order (then the icons its home page declares).
 const SITE_ICONS: [&str; 2] = ["/apple-touch-icon.png", "/favicon.ico"];
-/// The tag of a website's icon in the cache: a lookup made before `www.` and the home page's
-/// icons were tried (no tag) is made again.
-const SITE_LOOKUP: &str = "2";
+/// The tag of a website's icon in the cache: a lookup made before `www.`, the home page's
+/// icons and SVG icons were tried (no tag, or an older one) is made again.
+const SITE_LOOKUP: &str = "3";
 /// How often the pictures kept on disk are counted again while Settings shows them.
 const KEPT_EVERY: Duration = Duration::from_secs(5);
 
@@ -794,14 +795,16 @@ pub(crate) fn photo_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A website icon's pixels: a PNG, JPEG, GIF or ICO (its largest picture) by its content,
-/// decoded with limits, over white, cut to a disc. One of [`SIDE`] pixels or more (an
-/// `apple-touch-icon`, made to fill a rounded square) fills the disc, its middle square scaled
+/// decoded with limits, over white, cut to a disc; else an SVG (some sites serve one under any
+/// name or type: a maker's `/favicon` says `image/x-icon`), read and drawn as a BIMI logo
+/// ([`logo_pixels`]: MailALM's own capped reader, no script, nothing external), filling the disc.
+/// A raster one of [`SIDE`] pixels or more (an `apple-touch-icon`, made to fill a rounded square) fills the disc, its middle square scaled
 /// down; a smaller one (a `favicon.ico`, often 16 or 32 pixels) is drawn at most twice its size,
 /// in the middle, within [`INNER`] pixels (the square the disc holds whole), rather than blown up
 /// into a blur. Smaller than [`MIN_ICON`] pixels: none.
 pub(crate) fn icon_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
     let formats = [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::Gif, image::ImageFormat::Ico];
-    let icon = decoded(bytes, &formats)?;
+    let Some(icon) = decoded(bytes, &formats) else { return logo_pixels(bytes) };
     let (w, h) = (icon.width(), icon.height());
     if w.min(h) < MIN_ICON {
         return None;

@@ -597,7 +597,7 @@ pub fn fetch_site_icon(domain: &str, path: &str) -> Result<Option<Vec<u8>>> {
 }
 
 /// What a website's icon is asked as.
-const ICON_TYPES: &str = "image/png,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/gif";
+const ICON_TYPES: &str = "image/png,image/x-icon,image/vnd.microsoft.icon,image/jpeg,image/gif,image/svg+xml";
 
 /// The longest path asked of a website for its icon. A path the site's home page declares
 /// (`<link rel="icon" href="…">`) may carry a version query (`/favicon?v=2`) or, on some sites, an

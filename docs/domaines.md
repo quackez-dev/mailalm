@@ -190,9 +190,12 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
 - **Gravatar** : la requête porte l'empreinte SHA-256 de l'adresse de l'expéditeur, jamais l'adresse ; Gravatar
   apprend quand même qui vous écrit (l'empreinte d'une adresse connue se recalcule). `d=404` : une personne sans
   image donne une erreur 404, jamais une image générée.
-- **Icône du site** : demandée au site de l'expéditeur seulement (son domaine organisationnel, sans la page
-  d'accueil ni aucune autre page) ; ce site voit l'adresse IP du PC demander son icône. PNG, JPEG, GIF ou ICO
-  reconnus par leur contenu, décodés avec limites ; ni SVG ni HTML. Dessinée sur fond blanc, dans un disque.
+- **Icône du site** : demandée au site de l'expéditeur seulement (son domaine organisationnel, puis son nom
+  `www.`) : ses fichiers d'icône habituels, puis le début de sa page d'accueil (512 Ko au plus), lu seulement
+  pour y trouver les icônes qu'elle déclare sur le même site, jamais affiché ni exécuté. Ce site voit l'adresse
+  IP du PC demander son icône. PNG, JPEG, GIF ou ICO reconnus par leur contenu, décodés avec limites, ou SVG lu
+  par le lecteur SVG plafonné de MailALM, comme un logo BIMI (choix de l'utilisateur du 2026-12-08 : ni script,
+  ni texte, ni image, ni référence externe). Dessinée sur fond blanc, dans un disque.
 - **Gravatar et icône** : `https://` seulement, en TLS vérifié, sans cookie, `Referer` ni identifiant ; une adresse
   IP, `localhost` ou un nom du réseau local est refusé ; trois redirections au plus, chacune sur le même site
   (`gravatar.com`, ou le domaine de l'expéditeur et ses sous-domaines), jamais vers un autre ; 1 Mo au plus.

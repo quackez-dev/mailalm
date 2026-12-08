@@ -22,13 +22,14 @@ pub(crate) struct Declared {
 
 /// The icons `html` (the start of `host`'s home page, untrusted) declares on `site` (the
 /// sender's organizational domain), best first: Apple's touch icons (large), then the others by
-/// their declared size, largest first. Masks (`mask-icon`) and SVG files are left out (MailALM
-/// draws a website's icon only from PNG, JPEG, GIF or ICO). At most [`MAX_DECLARED`].
+/// their declared size, largest first, and SVG ones last (a picture made at its size draws
+/// better than what MailALM's capped SVG reader can). Masks (`mask-icon`, one colour) and
+/// compressed SVG (`.svgz`) are left out. At most [`MAX_DECLARED`].
 pub(crate) fn declared_icons(html: &[u8], site: &str, host: &str) -> Vec<Declared> {
     let text = String::from_utf8_lossy(html);
     let lower = text.to_ascii_lowercase();
-    // (rank: apple first, then the declared size), the icon.
-    let mut found: Vec<((u8, u32), Declared)> = Vec::new();
+    // (rank: apple first, SVG last, then the declared size), the icon.
+    let mut found: Vec<((u8, u8, u32), Declared)> = Vec::new();
     let mut from = 0;
     for _ in 0..MAX_LINKS {
         let Some(at) = lower.get(from..).and_then(|rest| rest.find("<link")) else { break };
@@ -49,20 +50,19 @@ pub(crate) fn declared_icons(html: &[u8], site: &str, host: &str) -> Vec<Declare
         if !icon || words.contains(&"mask-icon") {
             continue;
         }
-        if value("type").is_some_and(|t| t.to_ascii_lowercase().contains("svg")) {
-            continue;
-        }
+        let svg_type = value("type").is_some_and(|t| t.to_ascii_lowercase().contains("svg"));
         let Some(href) = value("href").map(decode_entities) else { continue };
         let Some(place) = on_site(&href, site, host) else { continue };
         let without_query = place.path.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
-        if without_query.ends_with(".svg") || without_query.ends_with(".svgz") {
+        if without_query.ends_with(".svgz") {
             continue;
         }
+        let svg = svg_type || without_query.ends_with(".svg");
         if found.iter().any(|(_, d)| *d == place) {
             continue;
         }
         let size = value("sizes").map(largest_size).unwrap_or(0);
-        found.push(((u8::from(!apple), u32::MAX - size), place));
+        found.push(((u8::from(!apple), u8::from(svg), u32::MAX - size), place));
     }
     found.sort_by_key(|(rank, _)| *rank);
     found.into_iter().take(MAX_DECLARED).map(|(_, d)| d).collect()
