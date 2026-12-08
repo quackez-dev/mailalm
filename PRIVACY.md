@@ -22,13 +22,23 @@ block or allow a sender.
   searching. Sign-in tokens and passwords are kept in the Windows Credential Manager, never in MailALM's files.
 - **MailALM connects only to your account's provider**: Google for Gmail, Microsoft for Outlook.com, your mail
   provider's servers for IMAP. The full list of addresses is in `docs/domaines.md`.
-- **Sender pictures** (on by default, off in Settings, Security): MailALM shows your contacts' photos, fetched from
-  your own account, and else the logo a sender's domain publishes (BIMI). For a logo, it asks that domain's DNS
-  records and fetches the logo's address the domain publishes, only for a domain whose mail passed DMARC. That
-  domain's servers learn your computer's IP address and the time, never which message or recipient.
-- **Nothing is sent to the authors of MailALM or to anyone else.** There is no telemetry, no analytics, no
-  advertising, no automatic update and no crash reporting.
-- Your data is not sold, shared, transferred to third parties, used for advertising, or used to train AI models.
+- **Sender pictures** (on by default; off, or source by source, in Settings, Security): instead of a sender's
+  initials, MailALM shows the first picture it finds, in this order:
+  - your contacts' photos, fetched from your own account (on Gmail, also your "Other contacts", the people you
+    wrote to, and your organization's directory, read only); these stay between MailALM and your provider;
+  - then, only for a message that passed DMARC and is not in Junk:
+    - the logo a sender's domain publishes (BIMI): MailALM asks that domain's DNS records and fetches the logo's
+      address the domain publishes; that domain's servers learn your computer's IP address and the time, never
+      which message or recipient;
+    - the sender's Gravatar picture: MailALM sends Gravatar the SHA-256 fingerprint of the sender's address, never
+      the address itself; Gravatar can still learn who writes to you;
+    - the icon of the sender's own website (never for public mail services such as gmail.com): that website sees
+      your computer's IP address ask for its icon.
+- **Nothing is sent to the authors of MailALM or to anyone else**, apart from the sender pictures' lookups above.
+  There is no telemetry, no analytics, no advertising, no automatic update and no crash reporting.
+- Your data is not sold, used for advertising, or used to train AI models. It is not shared or transferred to third
+  parties, except the sender pictures' lookups above (a sender's address fingerprint to Gravatar, your IP address
+  to a sender's domain), which you can turn off.
 
 ## Google user data
 

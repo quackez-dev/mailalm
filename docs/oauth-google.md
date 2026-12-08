@@ -87,6 +87,17 @@ C'est le minimum. Il manque volontairement l'accès complet (`https://mail.googl
 Google classe ces deux permissions comme « restreintes » et affichera un avertissement sur la vérification.
 **Ne soumets rien à la vérification.**
 
+Les images des expéditeurs (depuis le 2026-12-08) demandent aussi, en lecture seule, les « Autres contacts » et
+l'annuaire de l'organisation (People API) :
+
+| Permission | Pourquoi |
+|---|---|
+| `https://www.googleapis.com/auth/contacts.other.readonly` | Les personnes à qui vous avez écrit : autocomplétion et photos des expéditeurs |
+| `https://www.googleapis.com/auth/directory.readonly` | L'annuaire Google Workspace : autocomplétion et photos des collègues |
+
+Ajoute-les de la même façon. Un compte connecté avant les accorde en se reconnectant (Réglages, Sécurité,
+« Reconnecter Gmail »).
+
 ## 5. Publier en production
 
 **Audience** → **État de publication : Test** → **Publier l'application** (*Publish app*) → **Confirmer**.
