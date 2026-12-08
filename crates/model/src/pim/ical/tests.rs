@@ -181,6 +181,21 @@ fn series() -> Event {
     }
 }
 
+/// An event's visibility goes as its CLASS and comes back; the calendar's default says nothing.
+#[test]
+fn the_visibility_goes_as_its_class() {
+    let now = at(2026, 11, 24, 12, 0);
+    let private = Event { visibility: Visibility::Private, ..series() };
+    let text = request(std::slice::from_ref(&private), &Toronto, now).unwrap();
+    assert!(text.contains("CLASS:PRIVATE\r\n"), "{text}");
+    assert_eq!(parse(&text, &Toronto).events[0].visibility, Visibility::Private);
+    let text = request(std::slice::from_ref(&series()), &Toronto, now).unwrap();
+    assert!(!text.contains("CLASS:"), "{text}");
+    assert_eq!(parse(&text, &Toronto).events[0].visibility, Visibility::Default);
+    let text = text.replace("END:VEVENT", "CLASS:confidential\r\nEND:VEVENT");
+    assert_eq!(parse(&text, &Toronto).events[0].visibility, Visibility::Confidential);
+}
+
 /// An invitation written for an IMAP account: the series in its zone with a definition made
 /// from the rules, read back the same, with those rules or with the definition alone.
 #[test]

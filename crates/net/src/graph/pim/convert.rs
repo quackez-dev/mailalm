@@ -6,8 +6,8 @@
 //! checked, numbers held to sane ranges.
 
 use mailalm_model::pim::{
-    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_TEXT, MeetingProvider,
-    OnlineMeeting, Recurrence, Remote, Response, Task, TaskList, ZoneRules, clean_address, clean_line, clean_text, date_text, date_time_text,
+    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, Event, EventStatus, GuestRights, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_TEXT,
+    MeetingProvider, OnlineMeeting, Recurrence, Remote, Response, Task, TaskList, Visibility, ZoneRules, clean_address, clean_line, clean_text, date_text, date_time_text,
     find_meeting_link, iana_of_windows, is_utc_name, local_time, nearest_midnight, parse_date_time, parse_hex_color, windows_of_iana,
 };
 use mailalm_model::query::civil_from_days;
@@ -292,6 +292,14 @@ pub(super) fn event_of(v: &Value, calendar: &str) -> Option<Event> {
             "oof" => BusyStatus::OutOfOffice,
             _ => BusyStatus::Busy,
         },
+        // Graph's "personal" has no match elsewhere: the details are hidden, as with private.
+        visibility: match s(v, "sensitivity") {
+            "private" | "personal" => Visibility::Private,
+            "confidential" => Visibility::Confidential,
+            _ => Visibility::Default,
+        },
+        // Graph has no such settings.
+        guests_can: GuestRights::default(),
         reminders,
         default_reminders: false,
         online,
@@ -357,6 +365,12 @@ pub(super) fn event_json(e: &Event, zones: &dyn ZoneRules, with_recurrence: bool
         "start": time(e.start),
         "end": time(end),
         "showAs": show_as,
+        // Graph has no "the calendar's default" nor "public": both are its "normal".
+        "sensitivity": match e.visibility {
+            Visibility::Default | Visibility::Public => "normal",
+            Visibility::Private => "private",
+            Visibility::Confidential => "confidential",
+        },
         "isReminderOn": !e.reminders.is_empty(),
         "attendees": attendees,
     });

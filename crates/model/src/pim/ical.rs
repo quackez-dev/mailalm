@@ -15,7 +15,7 @@
 //! from the caller's rules), so it repeats at its wall-clock time for every guest.
 
 use super::{
-    Attendee, AttendeeKind, BusyStatus, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_REMINDERS, MAX_TEXT, OnlineMeeting, Recurrence, Response, Until, Weekday, ZoneRules, clean_address, clean_line, clean_text, find_meeting_link, iana_of_windows,
+    Attendee, AttendeeKind, BusyStatus, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_REMINDERS, MAX_TEXT, OnlineMeeting, Recurrence, Response, Until, Visibility, Weekday, ZoneRules, clean_address, clean_line, clean_text, find_meeting_link, iana_of_windows,
     is_utc_name, utc_time,
 };
 use crate::query::{civil_from_days, days_from_civil};
@@ -576,6 +576,14 @@ impl Reading {
                 }
             }
             "SEQUENCE" => self.e.sequence = l.value.trim().parse::<u32>().unwrap_or(0).min(1_000_000),
+            "CLASS" => {
+                self.e.visibility = match l.value.trim().to_ascii_uppercase().as_str() {
+                    "PUBLIC" => Visibility::Public,
+                    "PRIVATE" => Visibility::Private,
+                    "CONFIDENTIAL" => Visibility::Confidential,
+                    _ => Visibility::Default,
+                }
+            }
             "TRANSP" => self.transparent = l.value.trim().eq_ignore_ascii_case("TRANSPARENT"),
             "X-MICROSOFT-CDO-BUSYSTATUS" => {
                 self.show_as = match l.value.trim().to_ascii_uppercase().as_str() {
@@ -928,6 +936,13 @@ fn invitation_lines(e: &Event, status: EventStatus, zones: &dyn ZoneRules, now: 
     };
     v.push(format!("TRANSP:{transp}"));
     v.push(format!("X-MICROSOFT-CDO-BUSYSTATUS:{cdo}"));
+    // The calendar's default says nothing (iCalendar's own default is PUBLIC).
+    match e.visibility {
+        Visibility::Default => {}
+        Visibility::Public => v.push("CLASS:PUBLIC".into()),
+        Visibility::Private => v.push("CLASS:PRIVATE".into()),
+        Visibility::Confidential => v.push("CLASS:CONFIDENTIAL".into()),
+    }
     v.push("END:VEVENT".into());
     Some(v)
 }

@@ -206,6 +206,38 @@ impl BusyStatus {
     }
 }
 
+/// Who sees an event's details in a calendar shared with others: as the calendar is set, anyone
+/// it is shared with, or the time taken alone (private; confidential, as Microsoft and iCalendar
+/// also say).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Visibility {
+    #[default]
+    Default,
+    Public,
+    Private,
+    Confidential,
+}
+
+/// What a meeting's guests may do besides answering it: Google Calendar's settings (Microsoft
+/// and iCalendar have none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuestRights {
+    /// See who else is invited.
+    pub see_guests: bool,
+    /// Invite others.
+    pub invite: bool,
+    /// Change the event.
+    pub modify: bool,
+}
+
+impl Default for GuestRights {
+    /// Google's own: the guests see each other and may invite others, but not change the event.
+    fn default() -> Self {
+        GuestRights { see_guests: true, invite: true, modify: false }
+    }
+}
+
 /// Whether an event takes place.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EventStatus {
@@ -269,6 +301,12 @@ pub struct Event {
     pub my_response: Option<Response>,
     #[serde(default)]
     pub busy: BusyStatus,
+    /// Who sees its details in a calendar shared with others.
+    #[serde(default)]
+    pub visibility: Visibility,
+    /// What its guests may do besides answering (Google Calendar).
+    #[serde(default)]
+    pub guests_can: GuestRights,
     /// Reminders, in minutes before the start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reminders: Vec<u32>,
