@@ -3,8 +3,9 @@
 //! HTML description made text), addresses and links checked, numbers held to sane ranges.
 
 use mailalm_model::pim::{
-    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, ContactOrigin, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_REMINDERS, MAX_TEXT,
-    MeetingProvider, OnlineMeeting, Remote, Response, Task, TaskList, Until, ZoneRules, clean_address, clean_line, clean_text, date_text, date_time_text,
+    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, ContactOrigin, Event, EventStatus, GuestRights, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES,
+    MAX_REMINDERS, MAX_TEXT, MeetingProvider, OnlineMeeting, Remote, Response, Task, TaskList, Until, Visibility, ZoneRules, clean_address, clean_line,
+    clean_text, date_text, date_time_text,
     find_meeting_link, iana_of_windows, is_utc_name, nearest_midnight, parse_date, parse_date_time, parse_hex_color, utc_time,
 };
 use serde_json::{Value, json};
@@ -30,6 +31,22 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 
 fn truth(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// A boolean, `default` when Google leaves it out (it sends the guests' rights only when they
+/// differ from its own defaults).
+fn flag(v: &Value, k: &str, default: bool) -> bool {
+    v.get(k).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// An event's `visibility`.
+fn visibility_of(v: &Value) -> Visibility {
+    match s(v, "visibility") {
+        "public" => Visibility::Public,
+        "private" => Visibility::Private,
+        "confidential" => Visibility::Confidential,
+        _ => Visibility::Default,
+    }
 }
 
 /// A version string (`etag`): printable ASCII, at most 512 characters, else none.
@@ -197,6 +214,12 @@ pub(super) fn event_of(v: &Value, calendar: &str) -> Option<Event> {
         } else {
             BusyStatus::Busy
         },
+        visibility: visibility_of(v),
+        guests_can: GuestRights {
+            see_guests: flag(v, "guestsCanSeeOtherGuests", true),
+            invite: flag(v, "guestsCanInviteOthers", true),
+            modify: flag(v, "guestsCanModify", false),
+        },
         reminders: reminders
             .and_then(|r| r.get("overrides"))
             .and_then(Value::as_array)
@@ -274,9 +297,21 @@ pub(super) fn event_json(e: &Event, zones: &dyn ZoneRules, with_recurrence: bool
         "start": time(e.start),
         "end": time(end),
         "transparency": if e.busy == BusyStatus::Free { "transparent" } else { "opaque" },
+        "visibility": match e.visibility {
+            Visibility::Default => "default",
+            Visibility::Public => "public",
+            Visibility::Private => "private",
+            Visibility::Confidential => "confidential",
+        },
         "attendees": attendees,
         "reminders": reminders,
     });
+    // The guests' rights are the organizer's to set.
+    if e.is_organizer {
+        v["guestsCanSeeOtherGuests"] = json!(e.guests_can.see_guests);
+        v["guestsCanInviteOthers"] = json!(e.guests_can.invite);
+        v["guestsCanModify"] = json!(e.guests_can.modify);
+    }
     match &e.online {
         Some(OnlineMeeting { provider: MeetingProvider::Meet, url }) if url.is_empty() => {
             v["conferenceData"] = json!({"createRequest": {"requestId": request_id, "conferenceSolutionKey": {"type": "hangoutsMeet"}}});

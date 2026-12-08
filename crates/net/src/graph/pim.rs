@@ -37,7 +37,7 @@ const MAX_CONTACT_PHOTO: usize = 4 << 20;
 const MAX_WINDOW: i64 = 5 * 365 * 86_400;
 const CALENDAR_FIELDS: &str = "id,name,hexColor,canEdit,isDefaultCalendar,changeKey,allowedOnlineMeetingProviders";
 const EVENT_FIELDS: &str = "id,iCalUId,changeKey,subject,body,start,end,isAllDay,originalStartTimeZone,location,attendees,organizer,isOrganizer,\
-responseStatus,recurrence,type,seriesMasterId,originalStart,isCancelled,showAs,isReminderOn,reminderMinutesBeforeStart,isOnlineMeeting,\
+responseStatus,recurrence,type,seriesMasterId,originalStart,isCancelled,showAs,sensitivity,isReminderOn,reminderMinutesBeforeStart,isOnlineMeeting,\
 onlineMeetingProvider,onlineMeeting";
 const CONTACT_FIELDS: &str = "id,changeKey,displayName,givenName,surname,emailAddresses,businessPhones,homePhones,mobilePhone,companyName,jobTitle";
 

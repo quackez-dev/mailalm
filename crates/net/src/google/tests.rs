@@ -1,6 +1,6 @@
 //! Google Calendar, Tasks and People against a local test server answering canned JSON.
 
-use mailalm_model::pim::{Attendee, AttendeeKind, ContactOrigin, MeetingProvider, OnlineMeeting, Recurrence, Remote, Task, Weekday};
+use mailalm_model::pim::{Attendee, AttendeeKind, ContactOrigin, GuestRights, MeetingProvider, OnlineMeeting, Recurrence, Remote, Task, Visibility, Weekday};
 use mailalm_model::query::days_from_civil;
 use serde_json::json;
 
@@ -244,9 +244,38 @@ fn events_are_written() {
     let id = sent["conferenceData"]["createRequest"]["requestId"].as_str().unwrap();
     assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
     assert_eq!((sent["transparency"].as_str(), sent["summary"].as_str()), (Some("opaque"), Some("Planning")));
+    assert_eq!(sent["visibility"].as_str(), Some("default"));
     assert!(seen[1].starts_with("PATCH /calendar/v3/calendars/primary/events/ev3_20261126T140000Z?conferenceDataVersion=1&sendUpdates=all "), "{}", seen[1]);
     assert!(body(&seen[1]).get("recurrence").is_none() && body(&seen[1]).get("conferenceData").is_none());
     assert!(seen[2].starts_with("DELETE /calendar/v3/calendars/primary/events/ev1?sendUpdates=none "), "{}", seen[2]);
+}
+
+/// The visibility and the guests' rights: Google's defaults when it leaves them out, as it says
+/// them otherwise, and written back the same (the rights by the organizer only).
+#[test]
+fn visibility_and_guest_rights_are_read_and_written() {
+    let e = convert::event_of(&google_event(), "primary").unwrap();
+    assert_eq!((e.visibility, e.guests_can), (Visibility::Default, GuestRights::default()));
+    assert_eq!(GuestRights::default(), GuestRights { see_guests: true, invite: true, modify: false });
+    let mut v = google_event();
+    v["visibility"] = json!("private");
+    v["guestsCanSeeOtherGuests"] = json!(false);
+    v["guestsCanModify"] = json!(true);
+    let mut e = convert::event_of(&v, "primary").unwrap();
+    assert_eq!(e.visibility, Visibility::Private);
+    assert_eq!(e.guests_can, GuestRights { see_guests: false, invite: true, modify: true });
+    assert!(!e.is_organizer, "Zoe organizes it");
+    let sent = convert::event_json(&e, &November, false, "r1").unwrap();
+    assert_eq!(sent["visibility"].as_str(), Some("private"));
+    assert!(sent.get("guestsCanModify").is_none(), "a guest doesn't set the guests' rights");
+    e.is_organizer = true;
+    let sent = convert::event_json(&e, &November, false, "r1").unwrap();
+    assert_eq!(
+        (sent["visibility"].as_str(), sent["guestsCanSeeOtherGuests"].as_bool(), sent["guestsCanInviteOthers"].as_bool(), sent["guestsCanModify"].as_bool()),
+        (Some("private"), Some(false), Some(true), Some(true))
+    );
+    v["visibility"] = json!("confidential");
+    assert_eq!(convert::event_of(&v, "primary").unwrap().visibility, Visibility::Confidential);
 }
 
 /// Answering patches the user's own guest entry alone; Google's API has no counter-proposal.

@@ -38,6 +38,10 @@ pub struct Settings {
     /// case).
     #[serde(default)]
     pub picture_senders: Vec<String>,
+    /// Addresses seen in mail that the people search no longer offers (the × of its rows; lower
+    /// case). A contact's address is offered all the same.
+    #[serde(default)]
+    pub forgotten_addresses: Vec<String>,
     /// Dark, light, or as Windows is set.
     #[serde(default)]
     pub theme: ThemeChoice,
@@ -233,6 +237,17 @@ impl Settings {
             self.picture_senders.sort();
         }
     }
+
+    /// The people search no longer offers `address` (seen in mail); whether it is new.
+    pub fn forget_address(&mut self, address: &str) -> bool {
+        let a = address.trim().to_lowercase();
+        if a.is_empty() || self.forgotten_addresses.contains(&a) {
+            return false;
+        }
+        self.forgotten_addresses.push(a);
+        self.forgotten_addresses.sort();
+        true
+    }
 }
 
 #[cfg(test)]
@@ -287,5 +302,21 @@ mod tests {
         assert_eq!(s.saved_searches.first().map(|x| x.accounts.clone()), Some(SearchScope::Accounts(vec![AccountId(5)])));
         assert!(s.mcp_hidden.is_empty());
         assert!(!s.mcp_visible(AccountId(4)), "no such account");
+    }
+
+    /// An address forgotten by the people search is kept once, in lower case, in the file; a
+    /// file written before reads with none.
+    #[test]
+    fn forgotten_addresses_are_kept_once() {
+        let mut s = Settings::default();
+        assert!(s.forget_address(" Zack@Example.com "));
+        assert!(!s.forget_address("zack@example.com"));
+        assert!(!s.forget_address("  "));
+        assert!(s.forget_address("anna@example.com"));
+        assert_eq!(s.forgotten_addresses, ["anna@example.com", "zack@example.com"]);
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).expect("written")).expect("read");
+        assert_eq!(back.forgotten_addresses, s.forgotten_addresses);
+        let old: Settings = serde_json::from_str(r#"{"accounts":[],"next_id":1}"#).expect("old file");
+        assert!(old.forgotten_addresses.is_empty());
     }
 }

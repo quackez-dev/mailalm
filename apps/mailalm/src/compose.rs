@@ -93,8 +93,8 @@ pub struct AccountChoice {
 pub struct ComposeCtx<'a> {
     pub accounts: &'a [AccountChoice],
     pub writing: &'a [Writing],
-    /// Offers addresses in the recipient fields (K1).
-    pub suggest: &'a dyn Fn(&str) -> Vec<Person>,
+    /// The people search of the recipient fields (K1).
+    pub people: &'a autocomplete::People<'a>,
     /// Antidote's connector is installed.
     pub antidote: bool,
     /// Anti-Oups! checks each message before it goes.
@@ -995,7 +995,7 @@ impl Compose {
             // Room for the Cc and Bcc buttons still to show.
             let buttons = (if self.show_cc { 0.0 } else { 40.0 }) + (if self.show_bcc { 0.0 } else { 50.0 });
             let width = (ui.available_width() - buttons).max(120.0);
-            let to = autocomplete::bare_field(ui, Id::unique(("mailalm-compose-to", self.id)), &mut self.to, width, tr("name@example.com, …"), cx.suggest);
+            let to = autocomplete::bare_field(ui, Id::unique(("mailalm-compose-to", self.id)), &mut self.to, width, tr("name@example.com, …"), cx.people);
             if to.changed() {
                 self.touched = true;
             }
@@ -1014,7 +1014,7 @@ impl Compose {
             header_row(ui, |ui| {
                 field_label(ui, tr("Cc"));
                 let width = ui.available_width();
-                if autocomplete::bare_field(ui, Id::unique(("mailalm-compose-cc", self.id)), &mut self.cc, width, "", cx.suggest).changed() {
+                if autocomplete::bare_field(ui, Id::unique(("mailalm-compose-cc", self.id)), &mut self.cc, width, "", cx.people).changed() {
                     self.touched = true;
                 }
             });
@@ -1023,7 +1023,7 @@ impl Compose {
             header_row(ui, |ui| {
                 field_label(ui, tr("Bcc"));
                 let width = ui.available_width();
-                if autocomplete::bare_field(ui, Id::unique(("mailalm-compose-bcc", self.id)), &mut self.bcc, width, "", cx.suggest).changed() {
+                if autocomplete::bare_field(ui, Id::unique(("mailalm-compose-bcc", self.id)), &mut self.bcc, width, "", cx.people).changed() {
                     self.touched = true;
                 }
             });
@@ -1724,8 +1724,10 @@ mod tests {
             AccountChoice { id: AccountId(2), name: "Work".into(), address: "alex@work.example".into(), color: Color32::BLUE, limit: SizeLimit::Attachments(10) },
         ];
         let writing = [Writing { signature: "<p>Alex at work</p>".into(), ..Writing::new(AccountId(2)) }];
-        let suggest = |_: &str| -> Vec<Person> { Vec::new() };
-        let cx = ComposeCtx { accounts: &accounts, writing: &writing, suggest: &suggest, antidote: false, anti_oups: false, undo_delay: 10 };
+        let suggest = |_: &str| -> Vec<mailalm_engine::agenda::Suggestion> { Vec::new() };
+        let picture = |_: &str| -> Option<egui::TextureId> { None };
+        let people = autocomplete::People::new(&suggest, &picture);
+        let cx = ComposeCtx { accounts: &accounts, writing: &writing, people: &people, antidote: false, anti_oups: false, undo_delay: 10 };
         c.switch_account(&cx, AccountId(2));
         assert_eq!(c.from.address, "alex@work.example");
         assert!(matches!(&c.body, Body::Plain(s) if s == "Hi\n\n-- \nAlex at work"), "{:?}", c.body.text());

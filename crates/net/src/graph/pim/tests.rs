@@ -1,6 +1,6 @@
 //! Graph's calendars, To Do and contacts against a local test server answering canned JSON.
 
-use mailalm_model::pim::{Attendee, AttendeeKind, BusyStatus, EventStatus, Freq, OnlineMeeting, Recurrence, Remote, Until, Weekday};
+use mailalm_model::pim::{Attendee, AttendeeKind, BusyStatus, EventStatus, Freq, OnlineMeeting, Recurrence, Remote, Until, Visibility, Weekday};
 use mailalm_model::query::days_from_civil;
 use serde_json::json;
 
@@ -413,6 +413,24 @@ fn recurrences_both_ways() {
     let r = convert::recurrence_of(&Recurrence::new(Freq::Weekly), start_day).unwrap();
     assert_eq!(r["pattern"]["daysOfWeek"], json!(["monday"]), "the start's own day");
     assert_eq!(r["range"]["type"], "noEnd");
+}
+
+/// Graph's sensitivity: "personal" read as private, "normal" as the calendar's default; written
+/// back, the calendar's default and public both as "normal".
+#[test]
+fn sensitivity_is_read_and_written() {
+    let mut v = graph_event();
+    assert_eq!(convert::event_of(&v, "C1").unwrap().visibility, Visibility::Default, "none said");
+    v["sensitivity"] = json!("personal");
+    assert_eq!(convert::event_of(&v, "C1").unwrap().visibility, Visibility::Private);
+    v["sensitivity"] = json!("confidential");
+    assert_eq!(convert::event_of(&v, "C1").unwrap().visibility, Visibility::Confidential);
+    v["sensitivity"] = json!("normal");
+    assert_eq!(convert::event_of(&v, "C1").unwrap().visibility, Visibility::Default);
+    for (visibility, said) in [(Visibility::Default, "normal"), (Visibility::Public, "normal"), (Visibility::Private, "private"), (Visibility::Confidential, "confidential")] {
+        let sent = convert::event_json(&Event { visibility, ..new_event() }, &November, false).unwrap();
+        assert_eq!(sent["sensitivity"].as_str(), Some(said));
+    }
 }
 
 /// An event goes into the cache and comes back the same.

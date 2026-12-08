@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use mailalm_model::pim::{BusyBlock, BusyStatus, Calendar, Event, EventStatus, MAX_REMINDER_MINUTES, Response, Task, ZoneRules, busy_blocks, occurrences, utc_time};
+use mailalm_model::pim::{BusyBlock, BusyStatus, Calendar, ContactOrigin, Event, EventStatus, MAX_REMINDER_MINUTES, Response, Task, ZoneRules, busy_blocks, occurrences, utc_time};
 use mailalm_model::{AccountId, Person};
 
 /// How long after an event ends its reminder still shows, if it was neither dismissed nor
@@ -200,6 +200,19 @@ struct Entry {
     name_lower: String,
     address_lower: String,
     contact: bool,
+    /// Where the contact comes from, when `contact`.
+    origin: ContactOrigin,
+}
+
+/// A person offered while typing, and where the address comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub person: Person,
+    /// From an account's address book; otherwise only seen in mail.
+    pub contact: bool,
+    /// Where the contact comes from (the user's own, Other contacts, the directory), when
+    /// `contact`.
+    pub origin: ContactOrigin,
 }
 
 /// The most addresses kept.
@@ -218,8 +231,16 @@ impl AddressBook {
         self.entries.is_empty()
     }
 
-    /// Adds an address (checked) with a name; `contact`: from an address book, not from mail.
+    /// Adds an address (checked) with a name; `contact`: from an address book (the user's own),
+    /// not from mail.
     pub fn add(&mut self, name: &str, address: &str, contact: bool) {
+        self.add_from(name, address, contact.then_some(ContactOrigin::Own));
+    }
+
+    /// Adds an address (checked) with a name, from a contact of that `origin`, or seen in mail
+    /// (`None`).
+    pub fn add_from(&mut self, name: &str, address: &str, origin: Option<ContactOrigin>) {
+        let contact = origin.is_some();
         let address = address.trim();
         if !mailalm_model::pim::address_ok(address) {
             return;
@@ -233,6 +254,9 @@ impl AddressBook {
             {
                 e.name_lower = name.to_lowercase();
                 e.person.name = name;
+                if contact && !e.contact {
+                    e.origin = origin.unwrap_or_default();
+                }
                 e.contact |= contact;
             }
             return;
@@ -241,12 +265,12 @@ impl AddressBook {
             return;
         }
         self.by_address.insert(key.clone(), self.entries.len());
-        self.entries.push(Entry { name_lower: name.to_lowercase(), person: Person { name, address: address.to_owned() }, address_lower: key, contact });
+        self.entries.push(Entry { name_lower: name.to_lowercase(), person: Person { name, address: address.to_owned() }, address_lower: key, contact, origin: origin.unwrap_or_default() });
     }
 
     /// Up to `limit` people for what is typed: an address or a word of a name that starts with it
     /// first (contacts before addresses seen in mail), then those that contain it.
-    pub fn suggest(&self, typed: &str, limit: usize) -> Vec<Person> {
+    pub fn suggest(&self, typed: &str, limit: usize) -> Vec<Suggestion> {
         let t = typed.trim().to_lowercase();
         if t.is_empty() || limit == 0 {
             return Vec::new();
@@ -263,7 +287,7 @@ impl AddressBook {
             ranked.push((rank, e));
         }
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name_lower.cmp(&b.1.name_lower)).then_with(|| a.1.address_lower.cmp(&b.1.address_lower)));
-        ranked.into_iter().take(limit).map(|(_, e)| e.person.clone()).collect()
+        ranked.into_iter().take(limit).map(|(_, e)| Suggestion { person: e.person.clone(), contact: e.contact, origin: e.origin }).collect()
     }
 }
 
@@ -383,8 +407,9 @@ mod tests {
         book.add("bad", "not an address", true);
         book.add("Liz", "liz@zoetrope.example", false);
         assert_eq!(book.len(), 4);
-        let names: Vec<String> = book.suggest("zo", 10).into_iter().map(|p| p.name).collect();
-        assert_eq!(names, ["Anna Zorn", "Zoé Park (Studio)", "Liz"], "contacts first; a word of a name counts");
+        let found: Vec<(String, bool)> = book.suggest("zo", 10).into_iter().map(|s| (s.person.name, s.contact)).collect();
+        let want = [("Anna Zorn", true), ("Zoé Park (Studio)", true), ("Liz", false)].map(|(n, c)| (n.to_owned(), c));
+        assert_eq!(found, want, "contacts first; a word of a name counts; where each comes from");
         assert_eq!(book.suggest("ZACK", 10).len(), 1);
         assert!(book.suggest("  ", 10).is_empty());
         assert_eq!(book.suggest("example", 1).len(), 1);

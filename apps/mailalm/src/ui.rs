@@ -1722,7 +1722,7 @@ impl MailApp {
 // ---- message list -----------------------------------------------------------------------------
 
 /// The colour of a sender's avatar, from their address.
-fn avatar_color(address: &str) -> Color32 {
+pub(crate) fn avatar_color(address: &str) -> Color32 {
     const COLORS: [Color32; 8] = [
         Color32::from_rgb(0x3d, 0x7e, 0xd6),
         Color32::from_rgb(0xc2, 0x6a, 0x3a),
@@ -1747,7 +1747,7 @@ fn initials(name: &str) -> String {
 
 /// A sender's avatar of `radius` around `centre`: their picture when there is one (a disc
 /// already, `senders.rs`), else their initials in `font` on `color`.
-fn paint_avatar(p: &Painter, centre: Pos2, radius: f32, picture: Option<egui::TextureId>, color: Color32, name: &str, font: FontId) {
+pub(crate) fn paint_avatar(p: &Painter, centre: Pos2, radius: f32, picture: Option<egui::TextureId>, color: Color32, name: &str, font: FontId) {
     match picture {
         Some(id) => {
             p.image(id, Rect::from_center_size(centre, Vec2::splat(radius * 2.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);

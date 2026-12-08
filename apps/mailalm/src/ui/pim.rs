@@ -31,8 +31,11 @@ impl MailApp {
     pub(super) fn pim_windows(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let cx = Ctx { ws: &self.ws, engine: &self.engine };
-        self.pim.event_windows(&ctx, &cx);
+        let senders = &self.senders;
+        let picture = |address: &str| senders.picture(address, None, false);
+        let noted = self.pim.event_windows(&ctx, &cx, &picture);
         self.pim.reminders_tick(&ctx, &cx);
+        self.people_noted(noted);
         for (text, problem) in std::mem::take(&mut self.pim.notices) {
             if problem {
                 self.warn(text);
