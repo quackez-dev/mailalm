@@ -21,14 +21,18 @@ use mailalm_store::{FolderState, Store};
 
 use crate::ids::Ids;
 use crate::local::{self, sort_newest_first};
+use crate::mail_worker::wait_until_due;
 use crate::pim_sync::{self, Memo};
 use crate::{Command, Event, Link, drafts, Start, Wake, Zones, find, later, rules, secrets, unsubscribe};
 
 mod features;
 mod pim;
 
-/// How often the Inbox and the open folder are checked for new mail.
-const CHECK_EVERY: Duration = Duration::from_secs(3 * 60);
+/// How often the Inbox and the open folder are checked for new mail. A check with nothing new is
+/// one delta request per folder (its kept delta link, answered with no change and a new link):
+/// nothing is written to the cache nor shown. Two or so requests every 30 seconds are far below
+/// Graph's throttling for Outlook (about 10,000 requests per 10 minutes per mailbox).
+const CHECK_EVERY: Duration = Duration::from_secs(30);
 /// How often every folder is synced.
 const SYNC_ALL_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Messages fetched whole ahead of time (for the search): in the Inbox, in other folders. Graph
@@ -83,7 +87,10 @@ pub fn run(account: Account, start: Start) {
     while !w.stop {
         let cmd = match w.queued.pop() {
             Some(c) => Ok(c),
-            None => commands.recv_timeout(Duration::from_secs(20)),
+            None => {
+                let timers = [(last_check, CHECK_EVERY), (last_full, SYNC_ALL_EVERY), (last_pim, pim_sync::SYNC_EVERY), (last_later, later::EVERY)];
+                commands.recv_timeout(wait_until_due(Instant::now(), &timers))
+            }
         };
         match cmd {
             Ok(c) => w.handle(c, &commands),
@@ -447,16 +454,25 @@ impl Outlook {
         self.activity(None);
     }
 
+    /// Syncs one folder from its kept delta link (or lists it all the first time). "Syncing…" is
+    /// shown once the delta brings something (at once for a first pass). Nothing new (one page,
+    /// no change): the one delta request is all, the new link is kept, and nothing is shown,
+    /// written or fetched (unless the cache still has messages in part, or DMARC results to take
+    /// from messages read whole since).
     fn sync_folder(&mut self, folder: &Folder, commands: &Receiver<Command>) {
         let path = folder.path.clone();
-        self.activity(Some(format!("Syncing {}…", folder.name())));
         let state = self.store.folder_state(&path).unwrap_or_else(|| FolderState { path: path.clone(), ..FolderState::default() });
         let mut summaries = self.store.summaries(&path);
         // Newer DMARC rules: the unknown results are worked out again from the cache below.
-        local::dmarc_outdated(state.dmarc_version, &mut summaries);
+        let outdated = local::dmarc_outdated(state.dmarc_version, &mut summaries);
         let mut ids = Ids::load(&self.store, &path, state.uidnext);
         let mut link = state.delta.clone();
         let mut full = link.is_none();
+        // Whether the delta brought nothing so far: no message, no other page.
+        let mut quiet = !full;
+        if full {
+            self.activity(Some(format!("Syncing {}…", folder.name())));
+        }
         // A full pass lists every message: those it doesn't list are gone.
         let mut listed: HashSet<u32> = HashSet::new();
         let mut restarted = false;
@@ -480,6 +496,8 @@ impl Outlook {
                     link = None;
                     full = true;
                     listed.clear();
+                    quiet = false;
+                    self.activity(Some(format!("Syncing {}…", folder.name())));
                     continue;
                 }
                 Err(e) => {
@@ -489,6 +507,10 @@ impl Outlook {
                     break None;
                 }
             };
+            if quiet && (!page.changed.is_empty() || !page.removed.is_empty() || matches!(page.next, DeltaNext::More(_))) {
+                quiet = false;
+                self.activity(Some(format!("Syncing {}…", folder.name())));
+            }
             for id in &page.removed {
                 if let Some(uid) = ids.by_id.get(id).copied() {
                     summaries.retain(|s| s.uid != uid);
@@ -530,6 +552,21 @@ impl Outlook {
                 }
             }
         };
+
+        if quiet {
+            // The delta could not be read (said): the folder stays as it is.
+            let Some(d) = done_link.as_deref() else { return };
+            let partial = summaries.iter().any(|s| s.date == 0);
+            // Graph doesn't list the DMARC result: a message read whole since gives it.
+            if !outdated && !partial && !local::dmarc_from_cache(&self.store, &path, &mut summaries) {
+                // Nothing new: the new link is kept, nothing else is written, shown or fetched.
+                if state.delta.as_deref() != Some(d) {
+                    let _ = self.store.save_folder_state(&FolderState { delta: Some(d.to_owned()), ..state });
+                }
+                self.flush_pending();
+                return;
+            }
+        }
 
         if done_link.is_some() {
             self.repair(&path, &mut summaries, &mut ids);

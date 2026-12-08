@@ -1,7 +1,7 @@
 //! Gmail through the Gmail API (v1), over HTTPS with an OAuth bearer token ([`crate::oauth`]):
-//! the mailbox's address, its labels, the ids of the messages under labels, a message's header
-//! fields or its whole source, label changes, the bin, sending a MIME message, and the filters
-//! MailALM blocks and allows senders with.
+//! the mailbox's address, what changed in it since a history id, its labels, the ids of the
+//! messages under labels, a message's header fields or its whole source, label changes, the bin,
+//! sending a MIME message, and the filters MailALM blocks and allows senders with.
 //!
 //! Gmail has labels rather than folders: a message is in the Inbox because it has the `INBOX`
 //! label, in the spam because it has `SPAM`, and its id never changes. Listings go on by page
@@ -40,6 +40,13 @@ const MODIFY_BATCH: usize = 1000;
 const PAGE: usize = 500;
 /// Pages followed for one listing.
 const MAX_PAGES: usize = 2000;
+/// Pages of the history followed at once, and the most changes taken from them: past that, the
+/// history is not whole (the caller lists the folder instead).
+const MAX_HISTORY_PAGES: usize = 20;
+const MAX_HISTORY_CHANGES: usize = 10_000;
+/// The changes asked of the history: all those that move a message in or out of a label, or
+/// change its marks (which are labels too).
+const HISTORY_TYPES: &str = "&historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved";
 /// Labels taken from the label list.
 const MAX_LABELS: usize = 10_000;
 /// Filters looked at (Gmail keeps at most 1000).
@@ -56,6 +63,42 @@ pub struct Profile {
     pub address: String,
     /// Where its history stands now: changes are asked for from here on.
     pub history_id: u64,
+}
+
+/// What a change in the mailbox's history did to a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryKind {
+    /// The message came (received, sent, saved as a draft, imported).
+    Added,
+    /// The message was deleted for good.
+    Deleted,
+    /// Labels were put on it (a folder, a mark: `UNREAD`, `STARRED`, `TRASH`…).
+    LabelsAdded,
+    /// Labels were taken off it.
+    LabelsRemoved,
+}
+
+/// One message's change, as Gmail's history has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryChange {
+    pub kind: HistoryKind,
+    /// The message's id.
+    pub message: String,
+    /// The message's labels as the change gives them; `None` when it gives none, or more than
+    /// MailALM takes (then they are unknown).
+    pub labels: Option<Vec<String>>,
+    /// The labels put on or taken off ([`HistoryKind::LabelsAdded`],
+    /// [`HistoryKind::LabelsRemoved`]; empty for the other kinds); `None` when unknown.
+    pub changed: Option<Vec<String>>,
+}
+
+/// The mailbox's changes since a history id.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    /// Oldest first.
+    pub changes: Vec<HistoryChange>,
+    /// Whether every change is here: `false` when there were more than MailALM reads at once.
+    pub whole: bool,
 }
 
 /// Whether a label is one of Gmail's own (`INBOX`, `SPAM`, `CATEGORY_SOCIAL`…) or the user's.
@@ -161,6 +204,57 @@ impl GmailClient {
             .ok_or_else(|| NetError::Protocol("Gmail didn't say which mailbox this is".into()))?;
         let history_id = convert::number(v.get("historyId")).ok_or_else(|| NetError::Protocol("Gmail sent no history id".into()))?;
         Ok(Profile { address, history_id })
+    }
+
+    /// What changed in the mailbox since the history id `start` (`users.history.list`): messages
+    /// added and deleted, labels put on and taken off, oldest first, through as many pages as that
+    /// takes (at most [`MAX_HISTORY_PAGES`] and [`MAX_HISTORY_CHANGES`] changes: past that, the
+    /// history is not whole). `Ok(None)` when Gmail no longer has the history from there (404:
+    /// the id is too old, or not one of Gmail's): the caller lists the folder instead.
+    ///
+    /// No `labelId` is sent: Gmail's documentation doesn't say whether that filter keeps a change
+    /// that took the label off, or a message deleted for good; the caller sorts the changes out.
+    /// One request costs 2 units of Gmail's quota, whatever it holds.
+    pub fn history_since(&mut self, start: u64) -> Result<Option<History>> {
+        let mut out = History { changes: Vec::new(), whole: true };
+        let mut token: Option<String> = None;
+        for _ in 0..MAX_HISTORY_PAGES {
+            let mut url = format!("{}/history?startHistoryId={start}&maxResults={PAGE}{HISTORY_TYPES}", self.api());
+            if let Some(t) = &token {
+                url.push_str(&format!("&pageToken={}", http::pct(t)));
+            }
+            let resp = self.call(Request::get(&url, MAX_JSON))?;
+            if resp.status == 404 {
+                return Ok(None);
+            }
+            self.checked(&resp)?;
+            let v = json_of(&resp)?;
+            if !v.is_object() {
+                return Err(NetError::Protocol("Gmail sent a history that isn't one".into()));
+            }
+            // Nothing changed: no list at all.
+            let records: &[Value] = match v.get("history") {
+                None | Some(Value::Null) => &[],
+                Some(h) => h.as_array().map(Vec::as_slice).ok_or_else(|| NetError::Protocol("a history without its list".into()))?,
+            };
+            if records.len() > PAGE * 2 {
+                return Err(NetError::TooLarge(format!("a page of {} history records", records.len())));
+            }
+            for r in records {
+                if !convert::history_changes(r, &mut out.changes, MAX_HISTORY_CHANGES) {
+                    out.whole = false;
+                    return Ok(Some(out));
+                }
+            }
+            match v.get("nextPageToken").and_then(Value::as_str) {
+                Some(t) if convert::page_token_ok(t) => token = Some(t.to_string()),
+                Some(_) => return Err(NetError::Protocol("Gmail sent a page token that isn't one".into())),
+                None => return Ok(Some(out)),
+            }
+        }
+        // More pages than MailALM reads at once.
+        out.whole = false;
+        Ok(Some(out))
     }
 
     /// Every label, the system's and the user's; one with an id that isn't one is left out. At

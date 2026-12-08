@@ -366,3 +366,21 @@ fn drafts_are_saved_replaced_and_deleted() {
     drafts::save(&mut w, 8, &bad, None, &rx);
     assert!(matches!(w.told().first(), Some(Event::Draft { compose: 8, result: Err(e), .. }) if e.contains("nope")));
 }
+
+/// A worker's loop waits for the first of its timers, never less than a moment (no busy loop),
+/// never more than a minute.
+#[test]
+fn loops_wait_for_the_first_timer_due() {
+    let start = Instant::now();
+    let secs = Duration::from_secs;
+    let timers = [(start, secs(30)), (start, secs(30 * 60)), (start + secs(10), secs(60))];
+    assert_eq!(wait_until_due(start, &timers), secs(30));
+    assert_eq!(wait_until_due(start + secs(25), &timers), secs(5));
+    // Due, or late: a moment, not nothing.
+    assert_eq!(wait_until_due(start + secs(30), &timers), MIN_WAIT);
+    assert_eq!(wait_until_due(start + secs(500), &timers), MIN_WAIT);
+    // A timer run after `now` (its clock read later) counts from its full period.
+    assert_eq!(wait_until_due(start, &[(start + secs(1), secs(30))]), secs(30));
+    assert_eq!(wait_until_due(start, &[(start, secs(3600))]), MAX_WAIT);
+    assert_eq!(wait_until_due(start, &[]), MAX_WAIT);
+}

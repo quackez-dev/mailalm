@@ -92,6 +92,82 @@ fn profile_labels_and_ids() {
     assert!(seen[5].starts_with(&format!("{list}10&fields=messages/id,nextPageToken ")), "{}", seen[5]);
 }
 
+/// The history since a mark: nothing, changes over two pages, a mark too old (404), answers that
+/// aren't what they say.
+#[test]
+fn history_since_a_mark() {
+    let gone = r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
+    let (base, seen) = serve(vec![
+        // Nothing changed: no list at all.
+        ok(&json!({"historyId": "1200"})),
+        ok(&json!({"history": [
+            {"id": "1201", "messages": [{"id": "18c1"}], "messagesAdded": [{"message": {"id": "18c1", "threadId": "18c1", "labelIds": ["UNREAD", "INBOX", "bad label!"]}}]},
+            // A message id that isn't one is left out.
+            {"id": "1202", "labelsAdded": [{"message": {"id": "bad id"}, "labelIds": ["STARRED"]}], "labelsRemoved": [{"message": {"id": "18b0", "labelIds": ["INBOX"]}, "labelIds": ["UNREAD"]}]},
+        ], "nextPageToken": "p2/+=", "historyId": "1210"})),
+        // Labels not given: unknown, not none.
+        ok(&json!({"history": [
+            {"id": "1205", "messagesDeleted": [{"message": {"id": "18a0"}}], "labelsAdded": [{"message": {"id": "18a1", "labelIds": []}}], "messagesAdded": "not a list"},
+        ], "historyId": "1210"})),
+        answer("404 Not Found", gone),
+        ok(&json!({"history": [], "nextPageToken": "bad token\r\n"})),
+        ok(&json!([1, 2])),
+        ok(&json!({"history": {"id": "1"}})),
+    ]);
+    let mut c = client(&base);
+    assert_eq!(c.history_since(1200).unwrap(), Some(History { changes: Vec::new(), whole: true }));
+    let change = |kind, message: &str, labels: Option<&[&str]>, changed: Option<&[&str]>| HistoryChange {
+        kind,
+        message: message.into(),
+        labels: labels.map(|l| l.iter().map(|s| s.to_string()).collect()),
+        changed: changed.map(|l| l.iter().map(|s| s.to_string()).collect()),
+    };
+    let h = c.history_since(1200).unwrap().unwrap();
+    assert!(h.whole);
+    assert_eq!(
+        h.changes,
+        [
+            change(HistoryKind::Added, "18c1", Some(&["UNREAD", "INBOX"]), Some(&[])),
+            change(HistoryKind::LabelsRemoved, "18b0", Some(&["INBOX"]), Some(&["UNREAD"])),
+            change(HistoryKind::Deleted, "18a0", None, Some(&[])),
+            change(HistoryKind::LabelsAdded, "18a1", Some(&[]), None),
+        ]
+    );
+    assert_eq!(c.history_since(5).unwrap(), None, "too old");
+    assert!(matches!(c.history_since(1200), Err(NetError::Protocol(m)) if m.contains("page token")));
+    assert!(matches!(c.history_since(1200), Err(NetError::Protocol(_))));
+    assert!(matches!(c.history_since(1200), Err(NetError::Protocol(_))));
+
+    let seen = seen.join().unwrap();
+    assert_eq!(seen.len(), 7);
+    let types = "historyTypes=messageAdded&historyTypes=messageDeleted&historyTypes=labelAdded&historyTypes=labelRemoved";
+    assert!(seen[0].starts_with(&format!("GET /gmail/v1/users/me/history?startHistoryId=1200&maxResults=500&{types} HTTP/1.1\r\n")), "{}", seen[0]);
+    assert!(seen[0].contains("Authorization: Bearer tok-secret-xyz\r\n"), "{}", seen[0]);
+    assert!(seen[2].starts_with(&format!("GET /gmail/v1/users/me/history?startHistoryId=1200&maxResults=500&{types}&pageToken=p2%2F%2B%3D ")), "{}", seen[2]);
+    assert!(seen[3].starts_with("GET /gmail/v1/users/me/history?startHistoryId=5&"), "{}", seen[3]);
+}
+
+/// A history longer than MailALM reads at once is not whole: the caller lists the folder.
+#[test]
+fn history_cut_is_not_whole() {
+    let (base, seen) = serve((0..MAX_HISTORY_PAGES).map(|_| ok(&json!({"historyId": "9", "nextPageToken": "more"}))).collect());
+    let mut c = client(&base);
+    assert_eq!(c.history_since(1).unwrap(), Some(History { changes: Vec::new(), whole: false }));
+    assert_eq!(seen.join().unwrap().len(), MAX_HISTORY_PAGES);
+
+    // Past the most changes taken; labels past the most taken are unknown.
+    let record = json!({"messagesAdded": [
+        {"message": {"id": "a1", "labelIds": ["INBOX"]}},
+        {"message": {"id": "a2", "labelIds": vec!["Label_1"; 501]}},
+    ]});
+    let mut out = Vec::new();
+    assert!(!convert::history_changes(&record, &mut out, 1));
+    assert_eq!(out.len(), 1);
+    let mut out = Vec::new();
+    assert!(convert::history_changes(&record, &mut out, 10));
+    assert_eq!((out[0].labels.as_deref(), out[1].labels.as_deref()), (Some(&["INBOX".to_string()][..]), None));
+}
+
 #[test]
 fn metadata_makes_a_summary() {
     let first = json!({

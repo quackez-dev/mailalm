@@ -9,7 +9,9 @@
 //! A folder is synced by listing its message ids (newest first, at most [`MAX_LISTED`]), with
 //! its unread and starred ones: what is no longer listed is gone, marks follow the lists, and only
 //! messages new to the folder are read in detail. The mailbox's history id gates it: a folder
-//! synced at the history id Gmail still reports has nothing new, and is not listed again.
+//! synced at the history id Gmail still reports has nothing new, and is not listed again. Between
+//! two full syncs, a folder synced at an older history id is listed again only if Gmail's
+//! history since then touched it; the full sync lists it whenever the mailbox moved.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -18,21 +20,27 @@ use std::time::{Duration, Instant};
 use mailalm_mime::Outgoing;
 use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole, SenderDmarc, Summary};
 use mailalm_net::NetError;
-use mailalm_net::gmail::{FilterAction, GmailClient, LabelKind};
+use mailalm_net::gmail::{FilterAction, GmailClient, History, HistoryChange, HistoryKind, LabelKind};
 use mailalm_net::google::GoogleClient;
 use mailalm_net::oauth::{self, Provider, Tokens};
 use mailalm_store::{FolderState, Store};
 
 use crate::ids::Ids;
 use crate::local::{self, sort_newest_first};
+use crate::mail_worker::wait_until_due;
 use crate::pim_sync::{self, Memo};
 use crate::{Command, Event, Link, drafts, SenderCommand, SenderRule, SenderRuleKind, Start, Wake, Zones, find, later, rules, secrets, unsubscribe};
 
 mod features;
 mod pim;
 
-/// How often the Inbox and the open folder are checked for new mail.
-const CHECK_EVERY: Duration = Duration::from_secs(3 * 60);
+/// How often the Inbox and the open folder are checked for new mail. A check with nothing new is
+/// one request: the profile's history id (1 unit of Gmail's quota), the same as the folders'
+/// marks. When something changed elsewhere in the mailbox (a message read on the phone, one
+/// sent), one more: the history since the marks (`history.list`, 2 units), shared by both
+/// folders when their marks are the same; only a folder the history touched is listed again.
+/// That is at most 3 units every 30 seconds, against Gmail's 250 units per second per user.
+const CHECK_EVERY: Duration = Duration::from_secs(30);
 /// How often every folder is synced.
 const SYNC_ALL_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Messages fetched whole ahead of time (for the search): in the Inbox, in other folders; only
@@ -94,6 +102,7 @@ pub fn run(account: Account, start: Start) {
         queued: Vec::new(),
         details: HashMap::new(),
         pim: Memo::default(),
+        since: None,
     };
     w.show_cache();
     pim_sync::show_cache(&w);
@@ -108,7 +117,10 @@ pub fn run(account: Account, start: Start) {
     while !w.stop {
         let cmd = match w.queued.pop() {
             Some(c) => Ok(c),
-            None => commands.recv_timeout(Duration::from_secs(20)),
+            None => {
+                let timers = [(last_check, CHECK_EVERY), (last_full, SYNC_ALL_EVERY), (last_pim, pim_sync::SYNC_EVERY), (last_later, later::EVERY)];
+                commands.recv_timeout(wait_until_due(Instant::now(), &timers))
+            }
         };
         match cmd {
             Ok(c) => w.handle(c, &commands),
@@ -166,6 +178,38 @@ struct Gmail {
     details: HashMap<String, Summary>,
     /// The calendars' and tasks' sync (`pim_sync`).
     pim: Memo,
+    /// The history read last, for the other folders with the same mark.
+    since: Option<Since>,
+}
+
+/// Gmail's history from a folder's mark: the changes since `start`, read when the mailbox stood
+/// at `now` (`None`: Gmail no longer has the history from there). It holds every change up to
+/// `now` at least: while the mailbox stands there, it still says all there is.
+struct Since {
+    start: u64,
+    now: u64,
+    history: Option<History>,
+}
+
+/// Whether one of the mailbox's `changes` may have touched the folder of the label `wire` (empty
+/// for All Mail, which any change touches), whose cache has the messages `cached` says it has:
+/// a change to a message in the cache, or with the label (on it, put on or taken off), or whose
+/// labels Gmail didn't give. A message deleted for good touches only the folders that had it. A
+/// change to a message's marks (`UNREAD`, `STARRED`) touches the folders it is in, so that a
+/// message read elsewhere is shown read.
+fn touches(changes: &[HistoryChange], wire: &str, cached: impl Fn(&str) -> bool) -> bool {
+    let has = |labels: &Option<Vec<String>>| labels.as_ref().is_some_and(|l| l.iter().any(|x| x == wire));
+    changes.iter().any(|c| {
+        if wire.is_empty() || cached(c.message.as_str()) {
+            return true;
+        }
+        match c.kind {
+            HistoryKind::Deleted => has(&c.labels),
+            HistoryKind::Added | HistoryKind::LabelsAdded | HistoryKind::LabelsRemoved => {
+                c.labels.is_none() || c.changed.is_none() || has(&c.labels) || has(&c.changed)
+            }
+        }
+    })
 }
 
 /// An error as the user reads it. Never holds a token: the network layer never puts one in.
@@ -230,7 +274,7 @@ impl Gmail {
                 self.viewed = Some(folder.clone());
                 if let Some(f) = self.folder(&folder) {
                     let history = self.history();
-                    self.sync_folder(&f, history, commands);
+                    self.sync_folder(&f, history, false, commands);
                     self.activity(None);
                 }
             }
@@ -447,6 +491,29 @@ impl Gmail {
         self.call(GmailClient::profile).ok().map(|p| p.history_id)
     }
 
+    /// Whether Gmail's history says that nothing touched `folder` from the history id `since` on,
+    /// the mailbox standing at `now`: its listing can then be skipped. The history is read once
+    /// for every folder with the same mark at the same `now`. Any doubt is a no: a history Gmail
+    /// no longer has (too old), one cut short, an error.
+    fn untouched(&mut self, folder: &Folder, since: u64, now: u64) -> bool {
+        let known = self.since.as_ref().is_some_and(|s| s.start == since && s.now == now);
+        if !known {
+            match self.call(|c| c.history_since(since)) {
+                Ok(history) => self.since = Some(Since { start: since, now, history }),
+                Err(_) => return false,
+            }
+        }
+        let Some(Since { history: Some(h), .. }) = &self.since else { return false };
+        if !h.whole {
+            return false;
+        }
+        if h.changes.is_empty() {
+            return true;
+        }
+        let cached: HashSet<String> = self.store.ids(&folder.path).into_iter().map(|(_, id)| id).collect();
+        !touches(&h.changes, &folder.wire, |id| cached.contains(id))
+    }
+
     // ---- Sync ----
 
     /// The labels as MailALM's folders: the system ones it shows, All Mail, the user's.
@@ -501,7 +568,7 @@ impl Gmail {
             if self.stop || !self.online() && self.connect().is_none() {
                 break;
             }
-            self.sync_folder(f, history, commands);
+            self.sync_folder(f, history, true, commands);
         }
         // Once every folder is up to date: the DMARC results a cache written before MailALM read
         // them lacks, folder by folder (once).
@@ -568,20 +635,34 @@ impl Gmail {
         let history = self.history();
         for p in paths {
             if let Some(f) = self.folder(&p) {
-                self.sync_folder(&f, history, commands);
+                self.sync_folder(&f, history, false, commands);
             }
         }
         self.activity(None);
     }
 
     /// Syncs one folder. `history`: the mailbox's history id read just before (`None`: unknown).
-    fn sync_folder(&mut self, folder: &Folder, history: Option<u64>, commands: &Receiver<Command>) {
+    /// `full`: the full sync, which lists the folder again whenever the mailbox moved, without
+    /// asking the history first (it also mends whatever the history would have missed).
+    fn sync_folder(&mut self, folder: &Folder, history: Option<u64>, full: bool, commands: &Receiver<Command>) {
         let path = folder.path.clone();
         // A folder new to the cache: its summaries are made with the current DMARC rules.
         let state = self.store.folder_state(&path).unwrap_or_else(|| FolderState { path: path.clone(), dmarc_read: true, dmarc_version: DMARC_RULES, ..FolderState::default() });
         let mark = history.map(|h| h.to_string());
         if mark.is_some() && state.delta == mark {
             // Nothing changed in the mailbox since this folder's last complete sync.
+            return;
+        }
+        // Something changed elsewhere in the mailbox (a message read in another folder, one
+        // sent): if the history says nothing touched this folder, it stays as its last complete
+        // sync left it, at the new mark.
+        if !full
+            && let Some(now) = history
+            && let Some(since) = state.delta.as_deref().and_then(|d| d.parse::<u64>().ok())
+            && since < now
+            && self.untouched(folder, since, now)
+        {
+            let _ = self.store.save_folder_state(&FolderState { delta: mark, ..state });
             return;
         }
         self.activity(Some(format!("Syncing {}…", folder.name())));
@@ -897,7 +978,7 @@ impl Gmail {
             self.flush_pending();
             if let Some(f) = moved.and_then(|to| self.folder(&to)) {
                 let history = self.history();
-                self.sync_folder(&f, history, commands);
+                self.sync_folder(&f, history, false, commands);
             }
             self.activity(None);
         }
@@ -1113,7 +1194,7 @@ impl Gmail {
         // Gmail keeps the copy in Sent itself.
         if let Some(sent) = self.folder_with_role(FolderRole::Sent) {
             let history = self.history();
-            self.sync_folder(&sent, history, commands);
+            self.sync_folder(&sent, history, false, commands);
         }
         self.activity(None);
     }
@@ -1139,6 +1220,53 @@ mod tests {
         assert!(!removable("DRAFT"));
         assert!(!removable("STARRED"));
         assert!(!removable(""));
+    }
+
+    /// A quick check lists a folder again only when the history since its mark touched it.
+    #[test]
+    fn history_touches_only_the_folders_it_names() {
+        let change = |kind, message: &str, labels: Option<&[&str]>, changed: Option<&[&str]>| HistoryChange {
+            kind,
+            message: message.into(),
+            labels: labels.map(|l| l.iter().map(|s| s.to_string()).collect()),
+            changed: changed.map(|l| l.iter().map(|s| s.to_string()).collect()),
+        };
+        let none = |_: &str| false;
+        assert!(!touches(&[], "INBOX", none));
+        assert!(!touches(&[], "", none));
+        // A message sent: Sent and All Mail, not the Inbox.
+        let sent = [change(HistoryKind::Added, "m1", Some(&["SENT"]), Some(&[]))];
+        assert!(touches(&sent, "SENT", none) && touches(&sent, "", none));
+        assert!(!touches(&sent, "INBOX", none));
+        // New mail: the Inbox and its category, not another label.
+        let new = [change(HistoryKind::Added, "m2", Some(&["INBOX", "UNREAD", "CATEGORY_PERSONAL"]), Some(&[]))];
+        assert!(touches(&new, "INBOX", none) && touches(&new, "CATEGORY_PERSONAL", none));
+        assert!(!touches(&new, "Label_1", none));
+        // Read on the phone: the folders the message is in show it read.
+        let read = [change(HistoryKind::LabelsRemoved, "m3", Some(&["INBOX"]), Some(&["UNREAD"]))];
+        assert!(touches(&read, "INBOX", none));
+        assert!(!touches(&read, "STARRED", none));
+        // Its labels not given as they were: the cache says where it is.
+        let read_bare = [change(HistoryKind::LabelsRemoved, "m3", Some(&[]), Some(&["UNREAD"]))];
+        assert!(touches(&read_bare, "INBOX", |id| id == "m3"));
+        assert!(!touches(&read_bare, "INBOX", none));
+        // Archived, starred: the label put on or taken off.
+        let archived = [change(HistoryKind::LabelsRemoved, "m4", Some(&["UNREAD"]), Some(&["INBOX"]))];
+        assert!(touches(&archived, "INBOX", none));
+        let starred = [change(HistoryKind::LabelsAdded, "m4", Some(&["UNREAD"]), Some(&["STARRED"]))];
+        assert!(touches(&starred, "STARRED", none) && !touches(&starred, "INBOX", none));
+        // Labels Gmail didn't give: any folder may be touched.
+        let unknown = [change(HistoryKind::LabelsAdded, "m5", None, Some(&["STARRED"]))];
+        assert!(touches(&unknown, "INBOX", none));
+        let unknown_changed = [change(HistoryKind::LabelsRemoved, "m5", Some(&["Label_2"]), None)];
+        assert!(touches(&unknown_changed, "INBOX", none));
+        // Deleted for good: only the folders that had it.
+        let deleted = [change(HistoryKind::Deleted, "m6", None, Some(&[]))];
+        assert!(!touches(&deleted, "INBOX", none));
+        assert!(touches(&deleted, "INBOX", |id| id == "m6") && touches(&deleted, "", none));
+        // One change among others is enough.
+        let both = [sent[0].clone(), new[0].clone()];
+        assert!(touches(&both, "INBOX", none));
     }
 
     #[test]

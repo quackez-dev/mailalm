@@ -61,7 +61,7 @@ impl MailWorker for Gmail {
     fn refresh(&mut self, path: &str, commands: &Receiver<Command>) {
         if let Some(f) = self.folder(path) {
             let history = self.history();
-            self.sync_folder(&f, history, commands);
+            self.sync_folder(&f, history, false, commands);
             self.activity(None);
         }
     }

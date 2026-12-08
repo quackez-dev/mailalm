@@ -1,6 +1,7 @@
-//! Gmail's JSON as MailALM's model: a message's summary, a label, a filter, ids. Everything here
-//! came from the server: strings are cleaned (no control, direction or zero-width characters)
-//! and clipped, numbers checked, ids held to what Gmail's look like.
+//! Gmail's JSON as MailALM's model: a message's summary, a label, a filter, the history's
+//! changes, ids. Everything here came from the server: strings are cleaned (no control,
+//! direction or zero-width characters) and clipped, numbers checked, ids held to what Gmail's
+//! look like.
 //!
 //! A message's header fields are read by the same reader as the IMAP sync's
 //! ([`mailalm_mime::summary_from_header`]): address lists, encoded words (RFC 2047) and dates
@@ -9,7 +10,7 @@
 use mailalm_model::{Flags, Summary};
 use serde_json::{Map, Value};
 
-use super::{Filter, FilterAction, Label, LabelKind};
+use super::{Filter, FilterAction, HistoryChange, HistoryKind, Label, LabelKind};
 
 /// The header fields asked for with a message's metadata: what the message list shows.
 /// `In-Reply-To` and `References` follow the thread, for the follow-ups; `Authentication-Results`
@@ -97,6 +98,41 @@ pub(super) fn labels_of(m: &Value) -> Vec<String> {
         .and_then(Value::as_array)
         .map(|a| a.iter().take(MAX_MESSAGE_LABELS).filter_map(Value::as_str).filter(|l| id_ok(l)).map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+/// The label ids of a history entry's list (`labelIds`), those that are ids; `None` when there
+/// is no list, or more than [`MAX_MESSAGE_LABELS`] (a cut list would hide the label looked for).
+fn history_labels(v: &Value) -> Option<Vec<String>> {
+    let a = v.get("labelIds")?.as_array().filter(|a| a.len() <= MAX_MESSAGE_LABELS)?;
+    Some(a.iter().filter_map(Value::as_str).filter(|l| id_ok(l)).map(str::to_string).collect())
+}
+
+/// The changes one record of the history names, added to `out` while it has fewer than `max`.
+/// `false` when it is full and some were left out. An entry without a message id that is one is
+/// left out: no listing would give that message either.
+pub(super) fn history_changes(record: &Value, out: &mut Vec<HistoryChange>, max: usize) -> bool {
+    let kinds = [
+        ("messagesAdded", HistoryKind::Added),
+        ("messagesDeleted", HistoryKind::Deleted),
+        ("labelsAdded", HistoryKind::LabelsAdded),
+        ("labelsRemoved", HistoryKind::LabelsRemoved),
+    ];
+    for (key, kind) in kinds {
+        let Some(entries) = record.get(key).and_then(Value::as_array) else { continue };
+        for e in entries {
+            let Some(m) = e.get("message") else { continue };
+            let Some(id) = m.get("id").and_then(Value::as_str).filter(|id| id_ok(id)) else { continue };
+            if out.len() >= max {
+                return false;
+            }
+            let changed = match kind {
+                HistoryKind::LabelsAdded | HistoryKind::LabelsRemoved => history_labels(e),
+                HistoryKind::Added | HistoryKind::Deleted => Some(Vec::new()),
+            };
+            out.push(HistoryChange { kind, message: id.to_string(), labels: history_labels(m), changed });
+        }
+    }
+    true
 }
 
 /// The header block the metadata's fields make: only the fields asked for, under their own

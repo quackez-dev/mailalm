@@ -166,6 +166,7 @@ Règles de reprise :
 
 | Fonction | Côté serveur | Comment |
 |---|---|---|
+| Nouveaux messages | oui | requête delta (`messages/delta`, lien gardé par dossier) sur la boîte de réception et le dossier ouvert toutes les 30 secondes : une seule requête par dossier quand rien n'a changé, sans rien écrire ni afficher ; tous les dossiers toutes les 30 minutes |
 | Bloquer un expéditeur | **oui** | `message: markAsJunk` (ajoute l'expéditeur aux expéditeurs bloqués du compte et déplace le message dans Courrier indésirable) |
 | Débloquer, « pas un courrier indésirable » | **oui** | `message: markAsNotJunk` (retire l'expéditeur de la liste et ramène le message) |
 | Lire la liste des bloqués, gérer les expéditeurs approuvés | **non** : aucune API publique | MailALM garde le miroir de ce qu'il a bloqué. Les approuvés restent gérés dans Outlook.com ; MailALM renvoie à la page des réglages |
@@ -182,6 +183,7 @@ Règles de reprise :
 
 | Fonction | Côté serveur | Comment |
 |---|---|---|
+| Nouveaux messages | oui | toutes les 30 secondes, `historyId` du profil (1 unité de quota) : rien de changé, rien d'autre. Sinon `history.list` depuis la marque des dossiers (2 unités) : seuls la boîte de réception ou le dossier ouvert que l'historique touche sont relus (listes des messages, non lus, suivis). Tous les dossiers sont relus toutes les 30 minutes dès que la boîte a bougé. Pas d'IMAP IDLE : il demanderait la permission complète `https://mail.google.com/` |
 | Signaler comme spam | oui | libellé `SPAM` sur le message (`messages.modify`) |
 | Bloquer un expéditeur | **oui, par filtre** | filtre `from:` → **Spam** si Gmail l'accepte (non documenté, testé en phase 4), **sinon Corbeille** (`addLabelIds: TRASH`, documenté). La liste « Adresses bloquées » de l'interface Gmail n'a pas d'API (décision Q6) |
 | Autoriser un expéditeur | oui, par filtre | filtre `from:` → « Ne jamais envoyer dans le spam » (`removeLabelIds: SPAM`) |

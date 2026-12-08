@@ -3,6 +3,7 @@
 //! `unsubscribe` are written once against it.
 
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use mailalm_model::rules::{Host, Rule};
 use mailalm_model::{AccountId, Change, Folder, FolderRole, Query, Summary};
@@ -14,6 +15,17 @@ use crate::{Command, Event};
 pub(crate) const MAX_SERVER_HITS: usize = 200;
 /// The most folders searched one by one on the server.
 pub(crate) const MAX_SERVER_FOLDERS: usize = 30;
+/// The shortest and the longest a worker's loop waits for a command between two looks at its
+/// timers: never a busy loop, never a timer much late.
+const MIN_WAIT: Duration = Duration::from_millis(500);
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a worker's loop may wait for a command at `now` before one of its `timers` (when it
+/// last ran, how often it runs) is due: the time left until the first, between [`MIN_WAIT`] and
+/// [`MAX_WAIT`]. A command that comes meanwhile ends the wait at once.
+pub(crate) fn wait_until_due(now: Instant, timers: &[(Instant, Duration)]) -> Duration {
+    timers.iter().map(|(last, every)| every.saturating_sub(now.saturating_duration_since(*last))).fold(MAX_WAIT, Duration::min).max(MIN_WAIT)
+}
 
 pub(crate) trait MailWorker {
     fn who(&self) -> AccountId;
