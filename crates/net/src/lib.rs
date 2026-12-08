@@ -18,9 +18,11 @@
 //!   label `MailALM/Snoozed`, and [`one_click_unsubscribe`] (RFC 8058), the only request MailALM
 //!   makes to a domain a message chose, and only on the user's confirmation.
 //! * The sender pictures: [`dns::txt_records`] (a sender's domain's BIMI and DMARC records,
-//!   through the system's resolver), [`fetch_bimi_logo`] (the logo such a record names), and the
-//!   photos of the user's own contacts ([`graph::GraphClient::contact_photo`],
-//!   [`google::contact_photo`]).
+//!   through the system's resolver), [`fetch_bimi_logo`] (the logo such a record names), the
+//!   photos of the user's own contacts, other contacts and directory
+//!   ([`graph::GraphClient::contact_photo`], [`google::contact_photo`]), a sender's Gravatar
+//!   picture ([`fetch_gravatar`]: Gravatar is told the address's SHA-256) and an icon of the
+//!   sender's own website ([`fetch_site_icon`]).
 //! * The calendars, tasks and contacts (phase 6): [`graph::GraphClient`] for Outlook.com
 //!   (calendars and events, invitations, Teams links, Microsoft To Do, contacts) and
 //!   [`google::GoogleClient`] for a Gmail account (Google Calendar with Meet links, Google Tasks,
@@ -43,7 +45,7 @@ pub mod oauth;
 pub mod smtp;
 mod stream;
 
-pub use http::{fetch_bimi_logo, fetch_picture, one_click_unsubscribe};
+pub use http::{MAX_SENDER_PICTURE, fetch_bimi_logo, fetch_gravatar, fetch_picture, fetch_site_icon, gravatar_url, one_click_unsubscribe};
 pub use imap::{Fetched, ImapSession, Mailbox};
 
 #[derive(Debug, thiserror::Error)]

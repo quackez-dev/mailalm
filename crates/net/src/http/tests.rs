@@ -348,3 +348,62 @@ fn a_bimi_logo_is_fetched_plainly_and_capped() {
     }
     assert!(matches!(fetch_bimi_logo("https://x.example/a logo.svg"), Err(NetError::Invalid(_))));
 }
+
+/// Gravatar is told the SHA-256 of the address (trimmed, lower case), never the address; nothing
+/// is asked about what isn't an address, nor of a website that isn't a public name.
+#[test]
+fn gravatar_is_told_a_fingerprint_only() {
+    assert_eq!(sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    let url = gravatar_url("  Zoe@Example.COM ").unwrap();
+    assert_eq!(url, format!("https://gravatar.com/avatar/{}?s=96&d=404", sha256_hex("zoe@example.com")));
+    assert!(!url.to_ascii_lowercase().contains("zoe"));
+    assert_eq!(gravatar_url("no address"), None);
+    assert_eq!(gravatar_url("@example.com"), None);
+    assert!(matches!(fetch_gravatar("nobody"), Err(NetError::Invalid(_))), "nothing sent");
+    for (domain, path) in [("localhost", "/favicon.ico"), ("10.0.0.1", "/favicon.ico"), ("printer.local", "/favicon.ico"), ("example.com", "favicon.ico"), ("example.com", "/a b")] {
+        assert!(matches!(fetch_site_icon(domain, path), Err(NetError::Invalid(_))), "{domain}{path}");
+    }
+}
+
+/// A redirect is followed to the same site only (a name under it too), and only to an address
+/// it names plainly.
+#[test]
+fn sites_and_redirect_targets() {
+    let u = Url::parse("https://example.com/favicon.ico").unwrap();
+    assert_eq!(redirect_target(&u, "/i/f.ico").as_deref(), Some("https://example.com/i/f.ico"));
+    assert_eq!(redirect_target(&u, "//www.example.com/f.ico").as_deref(), Some("https://www.example.com/f.ico"));
+    assert_eq!(redirect_target(&u, "HTTPS://www.example.com/f.ico").as_deref(), Some("HTTPS://www.example.com/f.ico"));
+    assert_eq!(redirect_target(&u, "f.ico"), None, "a relative path");
+    assert_eq!(redirect_target(&u, "/a b"), None);
+    let on = |s: &str| within_site(&Url::parse(s).unwrap(), "example.com");
+    assert!(on("https://www.example.com/f.ico") && on("https://example.com/f.ico"));
+    assert!(!on("https://evilexample.com/f.ico") && !on("https://example.com.evil.example/f.ico") && !on("https://elsewhere.example/"));
+}
+
+/// A website's icon or a Gravatar picture: a redirect within the site followed, nothing there
+/// (a 4xx) is none, a redirect elsewhere is never followed, a busy server is an error; nothing of
+/// the user's goes.
+#[test]
+fn a_sender_picture_follows_redirects_only_within_its_site() {
+    let (base, h) = serve(vec![
+        b"HTTP/1.1 301 Moved Permanently\r\nLocation: /icons/apple-touch-icon.png\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nSet-Cookie: id=1\r\nContent-Type: image/png\r\nContent-Length: 4\r\n\r\nPNG!".to_vec(),
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example/x.png\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    ]);
+    let site = "127.0.0.1";
+    assert_eq!(fetch_within(&format!("{base}/apple-touch-icon.png"), site, 100, "image/png").unwrap().as_deref(), Some(&b"PNG!"[..]));
+    assert_eq!(fetch_within(&format!("{base}/favicon.ico"), site, 100, "image/png").unwrap(), None);
+    assert!(matches!(fetch_within(&format!("{base}/favicon.ico"), site, 100, "image/png"), Err(NetError::Invalid(_))), "another site");
+    assert!(matches!(fetch_within(&format!("{base}/favicon.ico"), site, 100, "image/png"), Err(NetError::Server(_))));
+    let seen = h.join().unwrap();
+    assert_eq!(seen.len(), 5, "the redirect elsewhere was not followed");
+    assert!(seen[1].starts_with("GET /icons/apple-touch-icon.png HTTP/1.1\r\n"), "{}", seen[1]);
+    for req in &seen {
+        let lower = req.to_ascii_lowercase();
+        for word in ["cookie", "referer", "authorization", "origin"] {
+            assert!(!lower.contains(word), "{word} in {req}");
+        }
+    }
+}
