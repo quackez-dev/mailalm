@@ -1,7 +1,9 @@
 //! The contacts page (K1): every account's contacts (Outlook's and Google's, read here), searched
 //! by name, address, company or phone; a click on an address writes to it from that account. An
 //! IMAP account has no address book of its own yet: the people seen in its mail are offered in
-//! the recipient fields.
+//! the recipient fields. Gmail's "Other contacts" and its organization's directory are not the
+//! user's contacts: they are not listed here (they complete addresses and give the senders'
+//! pictures).
 
 use egui::{Button, Frame, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2};
 use mailalm_model::{AccountId, Person};
@@ -50,12 +52,12 @@ impl Pim {
         ui.add_space(6.0);
         ui.label(look::caps(tr("ADDRESS BOOKS")));
         ui.add_space(4.0);
-        let total: usize = self.data.values().map(|d| d.contacts.len()).sum();
+        let total: usize = self.data.values().map(|d| d.contacts.iter().filter(|c| c.origin.is_own()).count()).sum();
         if ui.add(Button::selectable(self.contacts.account.is_none(), (look::icon(Icon::Users, 15.0, t::text()), trf!("All accounts  ({count})", count = total)))).clicked() {
             self.contacts.account = None;
         }
         for a in cx.ws.accounts() {
-            let n = self.data.get(&a.id).map_or(0, |d| d.contacts.len());
+            let n = self.data.get(&a.id).map_or(0, |d| d.contacts.iter().filter(|c| c.origin.is_own()).count());
             if ui.add(Button::selectable(self.contacts.account == Some(a.id), (look::dot_atom(t::account(a.color), 8.0), format!("{}  ({n})", a.name)))).clicked() {
                 self.contacts.account = Some(a.id);
             }
@@ -73,7 +75,7 @@ impl Pim {
             v.shown = Vec::new();
             for a in cx.ws.accounts().iter().filter(|a| key.2.is_none_or(|id| id == a.id)) {
                 let Some(d) = self.data.get(&a.id) else { continue };
-                for (i, c) in d.contacts.iter().enumerate() {
+                for (i, c) in d.contacts.iter().enumerate().filter(|(_, c)| c.origin.is_own()) {
                     let hit = q.is_empty()
                         || c.display().to_lowercase().contains(q.as_str())
                         || c.emails.iter().any(|e| e.to_lowercase().contains(q.as_str()))

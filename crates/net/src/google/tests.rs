@@ -1,6 +1,6 @@
 //! Google Calendar, Tasks and People against a local test server answering canned JSON.
 
-use mailalm_model::pim::{Attendee, AttendeeKind, MeetingProvider, OnlineMeeting, Recurrence, Remote, Task, Weekday};
+use mailalm_model::pim::{Attendee, AttendeeKind, ContactOrigin, MeetingProvider, OnlineMeeting, Recurrence, Remote, Task, Weekday};
 use mailalm_model::query::days_from_civil;
 use serde_json::json;
 
@@ -333,6 +333,39 @@ fn contacts_are_read() {
     let seen = seen.join().unwrap();
     assert!(seen[0].starts_with("GET /v1/people/me/connections?personFields=names,emailAddresses,phoneNumbers,organizations,photos&pageSize=1000 "), "{}", seen[0]);
     assert!(seen[1].contains("&pageToken=pp "), "{}", seen[1]);
+}
+
+#[test]
+fn other_contacts_and_the_directory_are_read_apart() {
+    let (base, seen) = serve(vec![
+        ok(&json!({"otherContacts": [
+            {"resourceName": "otherContacts/c7", "names": [{"displayName": "Hana Sato"}], "emailAddresses": [{"value": "hana@x.example"}],
+             "photos": [{"url": "https://lh3.googleusercontent.com/a-/hana=s100"}]},
+            {"resourceName": "otherContacts/c8", "names": [{"displayName": "No address"}]},
+            {"resourceName": "people/c9", "emailAddresses": [{"value": "wrong@x.example"}]},
+        ]})),
+        ok(&json!({"people": [
+            {"resourceName": "people/1042", "names": [{"displayName": "Daniel Ng"}], "emailAddresses": [{"value": "daniel@work.example"}],
+             "photos": [{"url": "https://lh3.googleusercontent.com/a-/daniel=s100", "metadata": {"primary": true}}]},
+        ], "nextPageToken": "dd"})),
+        ok(&json!({"people": []})),
+    ]);
+    let mut c = GoogleClient::with_base(&base, "tok");
+    let other = c.other_contacts().unwrap();
+    assert_eq!(other.iter().map(|p| (p.remote.id.as_str(), p.origin)).collect::<Vec<_>>(), [("otherContacts/c7", ContactOrigin::Other)]);
+    assert_eq!(other[0].photo_url, "https://lh3.googleusercontent.com/a-/hana=s100");
+    let directory = c.directory().unwrap();
+    assert_eq!(directory.len(), 1);
+    assert_eq!((directory[0].display(), directory[0].origin), ("Daniel Ng".to_string(), ContactOrigin::Directory));
+    assert_eq!(directory[0].emails, ["daniel@work.example"]);
+    let seen = seen.join().unwrap();
+    assert!(
+        seen[0].starts_with("GET /v1/otherContacts?readMask=names,emailAddresses,photos&pageSize=1000&sources=READ_SOURCE_TYPE_CONTACT&sources=READ_SOURCE_TYPE_PROFILE "),
+        "{}",
+        seen[0]
+    );
+    assert!(seen[1].starts_with("GET /v1/people:listDirectoryPeople?readMask=names,emailAddresses,photos&sources=DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE&pageSize=1000 "), "{}", seen[1]);
+    assert!(seen[2].contains("&pageToken=dd "), "{}", seen[2]);
 }
 
 #[test]

@@ -331,7 +331,13 @@ impl Gmail {
                         Some(g) => g.set_token(&t.access),
                         None => self.google = Some(GoogleClient::new(&t.access)),
                     }
+                    let grants = Event::GoogleGrants {
+                        account: self.id,
+                        other_contacts: t.granted(pim::OTHER_CONTACTS_SCOPE),
+                        directory: t.granted(pim::DIRECTORY_SCOPE),
+                    };
                     self.tokens = Some(t);
+                    self.emit(grants);
                     if first {
                         self.link(Link::Online, "gmail.googleapis.com");
                         self.flush_pending();

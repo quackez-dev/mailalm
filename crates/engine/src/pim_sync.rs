@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mailalm_mime::Outgoing;
 use mailalm_model::pim::ical::Method;
-use mailalm_model::pim::{Calendar, Contact, Event as CalendarEvent, Remote, Response, Task, TaskList};
+use mailalm_model::pim::{Calendar, Contact, ContactOrigin, Event as CalendarEvent, Remote, Response, Task, TaskList};
 use mailalm_model::{AccountId, Person};
 use mailalm_net::NetError;
 use mailalm_net::oauth::now_unix;
@@ -197,6 +197,10 @@ pub(crate) enum Part {
     Calendar,
     Tasks,
     Contacts,
+    /// Gmail's "Other contacts" (the people the user wrote to).
+    OtherContacts,
+    /// The organization's directory (Google Workspace).
+    Directory,
 }
 
 /// What a calendar's sync brought.
@@ -258,6 +262,16 @@ pub(crate) trait PimWorker {
     fn update_task(&mut self, task: &Task) -> Result<Task, NetError>;
     fn delete_task(&mut self, task: &Task) -> Result<(), NetError>;
     fn contacts(&mut self) -> Result<Vec<Contact>, NetError>;
+    /// The people the provider keeps apart from the contacts because the user wrote to them
+    /// (Gmail's "Other contacts"), as contacts of [`ContactOrigin::Other`]. None by default.
+    fn other_contacts(&mut self) -> Result<Vec<Contact>, NetError> {
+        Ok(Vec::new())
+    }
+    /// The people of the organization's directory (Google Workspace), as contacts of
+    /// [`ContactOrigin::Directory`]. None by default.
+    fn directory(&mut self) -> Result<Vec<Contact>, NetError> {
+        Ok(Vec::new())
+    }
     /// A contact's photo, by its remote id: its bytes, or `None` when it has none. None by
     /// default (a provider without contact photos).
     fn contact_photo(&mut self, _id: &str) -> Result<Option<Vec<u8>>, NetError> {
@@ -445,15 +459,45 @@ pub(crate) fn handle<W: PimWorker>(w: &mut W, command: PimCommand) {
 
 /// A contact's photo, for the sender pictures: told back with [`Event::ContactPhoto`] alone (a
 /// failure is not an error the user hears of). Only for a contact the cache has, and only when
-/// the provider lets MailALM read the contacts.
+/// the provider lets MailALM read the contacts it comes from (its own, the other contacts, the
+/// directory).
 fn contact_photo<W: PimWorker>(w: &mut W, id: String) {
-    let known = w.cache().contacts().iter().any(|c| c.remote.id == id);
-    let result = if !known || !w.allowed(Part::Contacts) {
+    let part = w.cache().contacts().iter().find(|c| c.remote.id == id).map(|c| part_of(c.origin));
+    let result = if !part.is_some_and(|p| w.allowed(p)) {
         Ok(None)
     } else {
         w.contact_photo(&id).map_err(|e| w.explain(&e))
     };
     w.tell(Event::ContactPhoto { account: w.who(), id, result });
+}
+
+/// The part of the provider's data a contact of this origin is read from.
+fn part_of(origin: ContactOrigin) -> Part {
+    match origin {
+        ContactOrigin::Own => Part::Contacts,
+        ContactOrigin::Other => Part::OtherContacts,
+        ContactOrigin::Directory => Part::Directory,
+    }
+}
+
+/// The contacts to keep: the user's own, then the other contacts and the directory's people
+/// (each `Ok` as read, else `None`: those of that origin the cache had stay), none twice (by
+/// their id).
+pub(crate) fn merged_contacts(own: Vec<Contact>, other: Option<Vec<Contact>>, directory: Option<Vec<Contact>>, cached: &[Contact]) -> Vec<Contact> {
+    let kept = |origin: ContactOrigin| cached.iter().filter(|c| c.origin == origin).cloned().collect::<Vec<_>>();
+    let other = other.unwrap_or_else(|| kept(ContactOrigin::Other));
+    let directory = directory.unwrap_or_else(|| kept(ContactOrigin::Directory));
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(own.len() + other.len() + directory.len());
+    for (origin, list) in [(ContactOrigin::Own, own), (ContactOrigin::Other, other), (ContactOrigin::Directory, directory)] {
+        for mut c in list {
+            if c.remote.id.is_empty() || seen.insert(c.remote.id.clone()) {
+                c.origin = origin;
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// Sends the waiting changes, then syncs again if the provider refused one (the cache shows what
@@ -637,13 +681,45 @@ pub(crate) fn sync<W: PimWorker>(w: &mut W) {
         match w.contacts() {
             Ok(contacts) => {
                 let store = w.cache().clone();
-                let _ = store.save_contacts(&contacts);
+                let (other, directory) = more_contacts(w);
+                let _ = store.save_contacts(&merged_contacts(contacts, other, directory, &store.contacts()));
                 w.tell(contacts_event(&store, account));
             }
             Err(e) => problem(w, "The contacts could not be synced", &e),
         }
     }
     w.tell(Event::Activity { account, text: None });
+}
+
+/// The other contacts and the directory's people, each when the provider lets MailALM read them
+/// (none when it doesn't: `Some` of nothing). A failure keeps what the cache had (`None`), told
+/// once for the other contacts; never told for the directory, which an account outside an
+/// organization doesn't have (Google may refuse it rather than give an empty one).
+fn more_contacts<W: PimWorker>(w: &mut W) -> (Option<Vec<Contact>>, Option<Vec<Contact>>) {
+    let other = if w.allowed(Part::OtherContacts) {
+        match w.other_contacts() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                problem(w, "The other contacts could not be synced", &e);
+                None
+            }
+        }
+    } else {
+        Some(Vec::new())
+    };
+    let directory = if w.allowed(Part::Directory) && w.is_online() {
+        match w.directory() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log::debug!("{}: the directory could not be read: {}", w.name(), w.explain(&e));
+                // Refused (no directory): none. Offline or busy: those of the cache stay.
+                matches!(e, NetError::Server(_) | NetError::Auth(_)).then(Vec::new)
+            }
+        }
+    } else {
+        Some(Vec::new())
+    };
+    (other, directory)
 }
 
 fn sync_calendars<W: PimWorker>(w: &mut W) {

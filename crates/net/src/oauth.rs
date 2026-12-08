@@ -39,11 +39,16 @@ https://graph.microsoft.com/Contacts.ReadWrite offline_access";
 
 /// What MailALM asks Google for: reading, changing and sending mail, short of deleting it for
 /// good (`gmail.modify`), the mailbox's basic settings, its filters (`gmail.settings.basic`), the
-/// calendars (`calendar`: events, invitations, Meet links), Google Tasks (`tasks`), and the
-/// contacts, read only (`contacts.readonly`: they complete addresses). Google's consent screen
-/// lets the user untick any of them: see [`Tokens::granted`].
+/// calendars (`calendar`: events, invitations, Meet links), Google Tasks (`tasks`), the
+/// contacts, read only (`contacts.readonly`: they complete addresses), and, read only too, the
+/// "Other contacts" (`contacts.other.readonly`: the people the user wrote to) and the
+/// organization's directory (`directory.readonly`, Google Workspace), which complete addresses
+/// and give the senders' pictures. Google's consent screen lets the user untick any of them: see
+/// [`Tokens::granted`]. An account signed in before the last two were asked for goes on without
+/// them (its refresh token keeps what was granted) until it signs in again.
 pub const GOOGLE_SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/gmail.settings.basic \
-https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/contacts.readonly";
+https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks https://www.googleapis.com/auth/contacts.readonly \
+https://www.googleapis.com/auth/contacts.other.readonly https://www.googleapis.com/auth/directory.readonly";
 
 /// What the browser sign-in asks for besides the provider's scope: who signed in (an ID token).
 /// Refreshing asks for the mail permissions alone.

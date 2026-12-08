@@ -368,6 +368,30 @@ pub struct Contact {
     /// by the contact's id.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub photo_url: String,
+    /// Where the contact comes from: the user's own contacts, or (Gmail) the people they wrote
+    /// to or the organization's directory, which complete addresses and give sender pictures but
+    /// are not the user's contacts. A cache written before has the user's own.
+    #[serde(default, skip_serializing_if = "ContactOrigin::is_own")]
+    pub origin: ContactOrigin,
+}
+
+/// Where a contact comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContactOrigin {
+    /// The user's own contacts (Outlook's contacts, Gmail's "Contacts").
+    #[default]
+    Own,
+    /// Gmail's "Other contacts": people the user wrote to, which Google keeps apart.
+    Other,
+    /// The organization's directory (Google Workspace): colleagues' profiles.
+    Directory,
+}
+
+impl ContactOrigin {
+    /// Whether it is the user's own contact.
+    pub fn is_own(&self) -> bool {
+        *self == ContactOrigin::Own
+    }
 }
 
 impl Contact {
