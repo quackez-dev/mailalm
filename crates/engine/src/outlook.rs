@@ -75,7 +75,7 @@ pub fn run(account: Account, start: Start) {
     later::show(&w);
     w.sync_all(&commands);
     later::tick(&mut w, &commands);
-    pim_sync::sync(&mut w);
+    pim_sync::sync(&mut w, &commands);
     let mut last_check = Instant::now();
     let mut last_full = Instant::now();
     let mut last_pim = Instant::now();
@@ -90,7 +90,7 @@ pub fn run(account: Account, start: Start) {
             Err(RecvTimeoutError::Timeout) => {
                 if last_pim.elapsed() >= pim_sync::SYNC_EVERY {
                     last_pim = Instant::now();
-                    pim_sync::sync(&mut w);
+                    pim_sync::sync(&mut w, &commands);
                 }
                 if last_full.elapsed() >= SYNC_ALL_EVERY {
                     last_full = Instant::now();
@@ -179,7 +179,7 @@ impl Outlook {
         match c {
             Command::SyncAll => {
                 self.sync_all(commands);
-                pim_sync::sync(self);
+                pim_sync::sync(self, commands);
             }
             Command::Pim(p) => pim_sync::handle(self, p),
             Command::View(folder) => {
@@ -202,7 +202,7 @@ impl Outlook {
                 self.client = None;
                 self.tokens = None;
                 self.sync_all(commands);
-                pim_sync::sync(self);
+                pim_sync::sync(self, commands);
             }
             Command::Senders(_) => self.error("Microsoft's API cannot change Outlook.com's blocked senders: block a sender in Outlook.com's settings (Mail, Junk email)."),
             Command::Rules(c) => rules::handle(self, c),
@@ -246,6 +246,30 @@ impl Outlook {
             }
         }
         served
+    }
+
+    /// During the calendars' and tasks' sync: what the user waits to read is done now (a message
+    /// opened, an attachment reviewed, a search, a change to mail kept in the cache); a calendar
+    /// or task change waits for the sync's end, so that it never meets the sync halfway. `true`
+    /// when MailALM is closing.
+    fn serve_reads(&mut self, commands: &Receiver<Command>) -> bool {
+        while let Ok(c) = commands.try_recv() {
+            match c {
+                Command::Open { folder, uid } => self.open(&folder, uid),
+                Command::Attachment { folder, uid, index } => self.emit(local::review(&self.store, self.id, &folder, uid, index)),
+                Command::Search { id, query } => {
+                    let hits = local::search(&self.store, &self.folders, &query, (self.name.as_str(), self.address.as_str()));
+                    self.emit(Event::SearchResults { account: self.id, id, hits });
+                }
+                Command::Apply(change) => self.apply_local(change),
+                Command::Stop => {
+                    self.stop = true;
+                    return true;
+                }
+                other => self.queued.insert(0, other),
+            }
+        }
+        self.stop
     }
 
     fn folder(&self, path: &str) -> Option<Folder> {
@@ -370,6 +394,8 @@ impl Outlook {
         let viewed = self.viewed.clone();
         order.sort_by_key(|f| (f.role != FolderRole::Inbox, Some(&f.path) != viewed.as_ref()));
         for f in order {
+            // A message opened meanwhile is shown before the next folder is synced.
+            let _ = self.serve_waiting(commands);
             if self.stop || !self.online() && self.connect().is_none() {
                 break;
             }

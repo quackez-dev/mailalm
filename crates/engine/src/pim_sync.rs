@@ -17,6 +17,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mailalm_mime::Outgoing;
@@ -27,7 +28,7 @@ use mailalm_net::NetError;
 use mailalm_net::oauth::now_unix;
 use mailalm_store::{PimChange, Store};
 
-use crate::{Event, PimCommand, Zones, itip, local};
+use crate::{Command, Event, PimCommand, Zones, itip, local};
 
 /// How often the calendars, tasks and contacts are synced.
 pub(crate) const SYNC_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -263,6 +264,12 @@ pub(crate) trait PimWorker {
     fn contact_photo(&mut self, _id: &str) -> Result<Option<Vec<u8>>, NetError> {
         Ok(None)
     }
+    /// Between two calendars or task lists of a sync: what the user waits to read (a message
+    /// opened, an attachment reviewed, a search) is done now; anything else waits for the sync's
+    /// end. `true` when MailALM is closing: the sync stops.
+    fn serve_reading(&mut self, _commands: &Receiver<Command>) -> bool {
+        false
+    }
 }
 
 /// The cache, as the interface is told it at start.
@@ -435,7 +442,7 @@ pub(crate) fn take_local<W: PimWorker>(w: &mut W, command: PimCommand) -> Option
 /// A command, done now: the change made and sent, or the sync or range read.
 pub(crate) fn handle<W: PimWorker>(w: &mut W, command: PimCommand) {
     match take_local(w, command) {
-        Some(PimCommand::Sync) => sync(w),
+        Some(PimCommand::Sync) => sync_serving(w, None),
         Some(PimCommand::Range { from, to }) => range(w, from, to),
         Some(PimCommand::ContactPhoto { id }) => contact_photo(w, id),
         Some(_) => {}
@@ -461,7 +468,7 @@ fn contact_photo<W: PimWorker>(w: &mut W, id: String) {
 pub(crate) fn flush<W: PimWorker>(w: &mut W) {
     w.memo().dirty = false;
     if flush_now(w) {
-        sync(w);
+        sync_serving(w, None);
     }
 }
 
@@ -614,24 +621,38 @@ fn send<W: PimWorker>(w: &mut W, store: &Store, change: &PimChange, pending: &mu
 }
 
 /// Syncs the calendars, tasks and contacts (each part the provider lets MailALM read), after
-/// sending the waiting changes.
-pub(crate) fn sync<W: PimWorker>(w: &mut W) {
+/// sending the waiting changes. Between two calendars or task lists, what the user waits to read
+/// in `commands` is done ([`PimWorker::serve_reading`]).
+pub(crate) fn sync<W: PimWorker>(w: &mut W, commands: &Receiver<Command>) {
+    sync_serving(w, Some(commands));
+}
+
+/// [`sync`], serving `commands` when there are (a sync asked from within a change has none).
+fn sync_serving<W: PimWorker>(w: &mut W, commands: Option<&Receiver<Command>>) {
     if !w.reach() {
         return;
     }
     flush_now(w);
     let account = w.who();
-    w.tell(Event::Activity { account, text: Some("Syncing the calendars and tasksâ€¦".to_owned()) });
+    w.tell(Event::Activity { account, text: Some("Syncing the calendars and tasks…".to_owned()) });
     let name = w.name();
     if w.allowed(Part::Calendar) {
-        sync_calendars(w);
+        sync_calendars(w, commands);
     } else {
         note_once(w, format!("{name} did not give MailALM access to this account's calendar: sign in again from the account's settings and allow it."));
     }
+    if serve(w, commands) {
+        w.tell(Event::Activity { account, text: None });
+        return;
+    }
     if w.allowed(Part::Tasks) {
-        sync_tasks(w);
+        sync_tasks(w, commands);
     } else {
         note_once(w, format!("{name} did not give MailALM access to this account's tasks: sign in again from the account's settings and allow them."));
+    }
+    if serve(w, commands) {
+        w.tell(Event::Activity { account, text: None });
+        return;
     }
     if w.allowed(Part::Contacts) {
         match w.contacts() {
@@ -646,7 +667,12 @@ pub(crate) fn sync<W: PimWorker>(w: &mut W) {
     w.tell(Event::Activity { account, text: None });
 }
 
-fn sync_calendars<W: PimWorker>(w: &mut W) {
+/// What the user waits to read in `commands`, done now; `true` when MailALM is closing.
+fn serve<W: PimWorker>(w: &mut W, commands: Option<&Receiver<Command>>) -> bool {
+    commands.is_some_and(|c| w.serve_reading(c))
+}
+
+fn sync_calendars<W: PimWorker>(w: &mut W, commands: Option<&Receiver<Command>>) {
     let store = w.cache().clone();
     let calendars = match w.calendars() {
         Ok(c) => c,
@@ -667,6 +693,10 @@ fn sync_calendars<W: PimWorker>(w: &mut W) {
     let win = window(now_unix());
     let mut windowed = false;
     for cal in &calendars {
+        // A message opened meanwhile is shown now, not after the last calendar.
+        if serve(w, commands) {
+            break;
+        }
         let mut token = state.tokens.get(&cal.id).cloned();
         let mut answer = w.sync_calendar(cal, token.as_deref(), win);
         if matches!(answer, Err(NetError::Resync(_))) {
@@ -719,7 +749,7 @@ fn sync_calendars<W: PimWorker>(w: &mut W) {
     w.tell(calendars_event(&store, w.who()));
 }
 
-fn sync_tasks<W: PimWorker>(w: &mut W) {
+fn sync_tasks<W: PimWorker>(w: &mut W, commands: Option<&Receiver<Command>>) {
     let store = w.cache().clone();
     let lists = match w.task_lists() {
         Ok(l) => l,
@@ -731,6 +761,9 @@ fn sync_tasks<W: PimWorker>(w: &mut W) {
     let _ = store.save_task_lists(&lists);
     let _ = store.forget_lists_except(&lists);
     for list in &lists {
+        if serve(w, commands) {
+            break;
+        }
         let fresh = match w.tasks(&list.id) {
             Ok(t) => t,
             Err(e) => {

@@ -6,6 +6,7 @@
 //! granted is not asked for (its page says so), and a refusal of one of them never stops the mail.
 
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 
 use mailalm_mime::Outgoing;
 use mailalm_model::pim::{Calendar, Contact, Event as CalendarEvent, Response, Task, TaskList};
@@ -17,7 +18,7 @@ use mailalm_store::Store;
 
 use super::{Gmail, describe};
 use crate::pim_sync::{CalendarSync, Memo, Part, PimWorker};
-use crate::{Event, Zones, itip};
+use crate::{Command, Event, Zones, itip};
 
 /// The permissions each part needs (as `mailalm_net::oauth` asks for them).
 const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar";
@@ -185,5 +186,9 @@ impl PimWorker for Gmail {
             return Ok(None);
         }
         mailalm_net::google::contact_photo(&url).map(Some)
+    }
+
+    fn serve_reading(&mut self, commands: &Receiver<Command>) -> bool {
+        self.serve_reads(commands)
     }
 }

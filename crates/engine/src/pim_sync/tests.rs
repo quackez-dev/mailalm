@@ -16,6 +16,8 @@ struct Fake {
     memo: Memo,
     made: u32,
     delta: Option<CalendarSync>,
+    /// MailALM is closing: the next [`PimWorker::serve_reading`] says so.
+    closing: bool,
 }
 
 impl Fake {
@@ -26,7 +28,7 @@ impl Fake {
         let cal = Calendar { id: "primary".into(), remote: Remote::new("primary", ""), name: "Calendar".into(), can_edit: true, primary: true, ..Calendar::default() };
         store.save_calendars(&[cal]).expect("calendars");
         store.save_task_lists(&[TaskList { id: "L".into(), remote: Remote::new("L", ""), name: "Tasks".into(), default: true }]).expect("lists");
-        Fake { store, online: false, told: RefCell::new(Vec::new()), calls: Vec::new(), memo: Memo::default(), made: 0, delta: None }
+        Fake { store, online: false, told: RefCell::new(Vec::new()), calls: Vec::new(), memo: Memo::default(), made: 0, delta: None, closing: false }
     }
 
     fn errors(&self) -> Vec<String> {
@@ -144,6 +146,10 @@ impl PimWorker for Fake {
     fn contact_photo(&mut self, id: &str) -> Result<Option<Vec<u8>>, NetError> {
         self.calls.push(format!("photo {id}"));
         if self.online { Ok(Some(b"JPG!".to_vec())) } else { self.offline() }
+    }
+    fn serve_reading(&mut self, _commands: &Receiver<Command>) -> bool {
+        self.calls.push("serve".into());
+        self.closing
     }
 }
 
@@ -367,4 +373,30 @@ fn a_contact_photo_is_asked_only_for_a_cached_contact() {
     assert_eq!(photo(&w), Some(("C1".to_owned(), Ok(Some(b"JPG!".to_vec())))));
     assert_eq!(w.calls, ["photo C1", "photo C1"]);
     assert!(w.errors().is_empty(), "{:?}", w.errors());
+}
+
+#[test]
+fn a_sync_lets_the_user_read_between_its_parts() {
+    let (_tx, rx) = std::sync::mpsc::channel::<Command>();
+    let mut w = Fake::new("serve");
+    w.online = true;
+    sync(&mut w, &rx);
+    let served = w.calls.iter().filter(|c| *c == "serve").count();
+    // Before the calendar, after the calendars, before the task list, after the task lists.
+    assert_eq!(served, 4, "{:?}", w.calls);
+    assert_eq!(w.store.contacts().len(), 1, "the contacts came too");
+
+    // MailALM closing: the sync stops at the first chance, before the tasks and contacts.
+    let mut w = Fake::new("serve-closing");
+    w.online = true;
+    w.closing = true;
+    sync(&mut w, &rx);
+    assert_eq!(w.calls.iter().filter(|c| *c == "serve").count(), 2, "{:?}", w.calls);
+    assert!(w.store.contacts().is_empty(), "no contacts read while closing");
+
+    // A sync asked from within a change has no commands to serve.
+    let mut w = Fake::new("serve-none");
+    w.online = true;
+    handle(&mut w, PimCommand::Sync);
+    assert!(!w.calls.iter().any(|c| c == "serve"), "{:?}", w.calls);
 }

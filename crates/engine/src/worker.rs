@@ -327,6 +327,8 @@ impl Worker {
         let viewed = self.viewed.clone();
         order.sort_by_key(|f| (f.role != FolderRole::Inbox, Some(&f.path) != viewed.as_ref()));
         for f in order {
+            // A message opened meanwhile is shown before the next folder is synced.
+            let _ = self.serve_waiting(commands);
             if self.stop || self.session.is_none() && self.connect().is_none() {
                 break;
             }

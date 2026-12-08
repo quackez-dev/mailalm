@@ -4,6 +4,7 @@
 //! Teams meeting when the account offers one (else its refusal says why).
 
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 
 use mailalm_mime::Outgoing;
 use mailalm_model::AccountId;
@@ -13,7 +14,7 @@ use mailalm_store::Store;
 
 use super::{Outlook, describe};
 use crate::pim_sync::{CalendarSync, Memo, PimWorker};
-use crate::{Event, Zones};
+use crate::{Command, Event, Zones};
 
 impl PimWorker for Outlook {
     fn who(&self) -> AccountId {
@@ -119,5 +120,9 @@ impl PimWorker for Outlook {
 
     fn contact_photo(&mut self, id: &str) -> Result<Option<Vec<u8>>, NetError> {
         self.call(|c| c.contact_photo(id))
+    }
+
+    fn serve_reading(&mut self, commands: &Receiver<Command>) -> bool {
+        self.serve_reads(commands)
     }
 }
