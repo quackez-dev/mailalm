@@ -132,8 +132,6 @@ pub(crate) struct Atom {
     pub block: Block,
     /// The link it is (its whole box can be clicked).
     pub link: Option<u32>,
-    /// Its text, as the link's text.
-    pub text: String,
     /// As wide as the line (an `<a style="display:block">`), not as its content.
     pub full: bool,
 }
@@ -252,60 +250,79 @@ pub(crate) struct Doc {
     pub remote: Vec<RemoteImage>,
 }
 
-impl Doc {
-    /// The text of the link `link` that holds run `run` of piece `piece`: the runs of the same
-    /// link around it.
-    pub(crate) fn link_text(&self, piece: usize, run: usize) -> String {
-        let Some(p) = self.pieces.get(piece) else { return String::new() };
-        let Some(link) = p.runs.get(run).and_then(|r| r.style.link) else { return String::new() };
-        let mut start = run;
-        while start > 0 && p.runs.get(start - 1).is_some_and(|r| r.style.link == Some(link)) {
-            start -= 1;
-        }
-        p.runs.iter().skip(start).take_while(|r| r.style.link == Some(link)).map(|r| r.text.as_str()).collect::<String>().trim().to_owned()
-    }
+/// The most bytes of a link's text gathered (its text is checked against where it goes).
+const MAX_LINK_TEXT: usize = 1000;
 
-    /// The text of a block, at most `max` characters (an inline box's, as its link's text).
-    fn block_text(&self, block: &Block, max: usize) -> String {
+/// The least opacity of text that is seen: fainter text is not a link's text.
+const MIN_SEEN_ALPHA: u8 = 32;
+
+impl Doc {
+    /// The text the link `link` shows, all of it (PLAN.md section 10.2: its text is checked
+    /// against where it goes): every run, button and picture of that link in the document, in
+    /// order, not only the part pointed at. What is not seen is left out: text drawn transparent
+    /// and the alternative text of a picture that is shown. Parts of one line are joined as they
+    /// are drawn, with nothing between them (a picture of no width cannot split a name in two);
+    /// lines and blocks are separated by a space. Spaces are collapsed; about [`MAX_LINK_TEXT`]
+    /// bytes at most are gathered.
+    pub(crate) fn link_text(&self, link: u32) -> String {
         let mut out = String::new();
-        self.collect_text(block, &mut out, max);
+        self.gather_link_text(&self.root, link, false, &mut out);
         out.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    fn collect_text(&self, block: &Block, out: &mut String, max: usize) {
+    /// The seen text of `link` in `block`; `inside`: the block is a box of that link (a button),
+    /// all its text is the link's.
+    fn gather_link_text(&self, block: &Block, link: u32, inside: bool, out: &mut String) {
         for node in &block.children {
-            if out.chars().count() >= max {
+            if out.len() >= MAX_LINK_TEXT {
                 return;
             }
             match node {
-                Node::Block(b) => self.collect_text(b, out, max),
+                Node::Block(b) => self.gather_link_text(b, link, inside, out),
                 Node::Table(t) => {
                     for c in &t.cells {
-                        self.collect_text(&c.block, out, max);
+                        self.gather_link_text(&c.block, link, inside, out);
                     }
                 }
                 Node::Para(p) => {
                     for item in &p.items {
                         match item {
                             Inline::Text(i) => {
-                                if let Some(piece) = self.pieces.get(*i) {
-                                    out.push(' ');
-                                    out.extend(piece.text().chars().take(max));
+                                let seen = self.pieces.get(*i).into_iter().flat_map(|piece| &piece.runs).filter(|r| (inside || r.style.link == Some(link)) && r.style.color.0[3] >= MIN_SEEN_ALPHA);
+                                for r in seen {
+                                    let room = MAX_LINK_TEXT.saturating_sub(out.len());
+                                    out.extend(r.text.chars().take(room));
                                 }
                             }
                             Inline::Picture(i) => {
-                                if let Some(p) = self.pictures.get(*i) {
+                                // A picture not shown is a box with its alternative text.
+                                if let Some(pic) = self.pictures.get(*i).filter(|pic| (inside || pic.link == Some(link)) && pic.shown.is_none() && !pic.alt.is_empty()) {
+                                    space(out);
+                                    out.push_str(&pic.alt);
                                     out.push(' ');
-                                    out.push_str(&p.alt);
                                 }
                             }
-                            Inline::Atom(a) => self.collect_text(&a.block, out, max),
-                            Inline::Break => {}
+                            Inline::Atom(a) => {
+                                // A box in the line: its text joins the line's, as drawn.
+                                let mut boxed = String::new();
+                                self.gather_link_text(&a.block, link, inside || a.link == Some(link), &mut boxed);
+                                let room = MAX_LINK_TEXT.saturating_sub(out.len());
+                                out.extend(boxed.trim().chars().take(room));
+                            }
+                            Inline::Break => space(out),
                         }
                     }
+                    space(out);
                 }
             }
         }
+    }
+}
+
+/// A space at the end of `out`, unless it is empty or ends with one (a link's text gathered).
+fn space(out: &mut String) {
+    if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
     }
 }
 
@@ -824,9 +841,8 @@ impl Builder<'_> {
                 match role {
                     Role::Cell { colspan, rowspan } => self.add_cell(block, colspan, rowspan),
                     Role::Atom { link, full } => {
-                        let text = self.doc.block_text(&block, MAX_ALT);
                         let align = self.style().align;
-                        self.add_inline(Inline::Atom(Box::new(Atom { block, link, text, full })), align);
+                        self.add_inline(Inline::Atom(Box::new(Atom { block, link, full })), align);
                     }
                     Role::Plain | Role::List { .. } => self.add_node(Node::Block(block)),
                 }

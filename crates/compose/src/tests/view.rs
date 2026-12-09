@@ -308,14 +308,15 @@ fn links_and_buttons() {
     let p = first_para(&doc.root.children).unwrap();
     let atoms: Vec<_> = p.items.iter().filter_map(|i| if let Inline::Atom(a) = i { Some(a) } else { None }).collect();
     assert_eq!(atoms.len(), 1);
-    assert_eq!((atoms[0].text.as_str(), atoms[0].link), ("View reports", Some(0)));
+    assert_eq!(atoms[0].link, Some(0));
+    assert_eq!(doc.link_text(0), "View reports");
     let l = laid(&doc, 600.0);
-    let areas: Vec<(&str, u32, Vec2)> = l.links.iter().map(|a| (a.text.as_str(), a.link, a.rect.size())).collect();
+    let areas: Vec<(String, u32, Vec2)> = l.links.iter().map(|a| (doc.link_text(a.link), a.link, a.rect.size())).collect();
     assert_eq!(areas.len(), 2, "{areas:?}");
     // As wide as its text (12 characters of 7 points) and its padding.
-    assert_eq!((areas[0].0, areas[0].1), ("View reports", 0));
+    assert_eq!((areas[0].0.as_str(), areas[0].1), ("View reports", 0));
     assert!(near(areas[0].2.x, 124.0) && near(areas[0].2.y, 16.8 + 20.0), "{areas:?}");
-    assert_eq!((areas[1].0, areas[1].1), ("Logo", 2));
+    assert_eq!((areas[1].0.as_str(), areas[1].1), ("Logo", 2));
     assert!(near(areas[1].2.x, 50.0) && near(areas[1].2.y, 20.0), "{areas:?}");
     assert!(l.boxes.iter().any(|b| b.fill == Some(Rgba::rgb(0xff, 0x66, 0)) && near(b.radius, 4.0)));
     // A linked word's link text is its whole link's.
@@ -326,9 +327,34 @@ fn links_and_buttons() {
         .find_map(|(i, p)| p.runs.iter().position(|r| r.text == "bold").map(|r| (i, r)))
         .unwrap();
     assert!(doc.pieces[piece].runs[run].style.bold);
-    assert_eq!(doc.link_text(piece, run), "plain bold");
+    assert_eq!(doc.pieces[piece].runs[run].style.link.map(|l| doc.link_text(l)).as_deref(), Some("plain bold"));
     // `javascript:` is no link: its text is plain.
     assert!(doc.pieces.iter().flat_map(|p| &p.runs).filter(|r| r.text.contains("bad")).all(|r| r.style.link.is_none() && !r.style.underline));
+}
+
+#[test]
+fn a_links_text_is_all_of_it_as_seen() {
+    let dot = InlineImage::with_content_id(png(1, 1), "dot@x").unwrap();
+    let doc = build(
+        "<p><a href=\"https://one.example/\">bank.ex<img src=\"cid:dot@x\" width=\"0\" height=\"0\" alt=\"zz\">ample</a></p>\
+         <p><a href=\"https://two.example/\">bank<span style=\"color:transparent\">-not-</span><span style=\"color:rgba(0,0,0,0.05)\">faint</span>.example</a></p>\
+         <p><a href=\"https://three.example/\">ba<img src=\"cid:gone@x\" alt=\"nk\">.example</a> plain</p>\
+         <p><a href=\"https://four.example/\" style=\"background:#f60;padding:2px;color:#fff\">bank.example</a></p>",
+        &[dot],
+        &[],
+    );
+    let text = |url: &str| {
+        let i = doc.links.iter().position(|l| l.as_str() == url).unwrap();
+        doc.link_text(u32::try_from(i).unwrap())
+    };
+    // A picture shown between two parts does not split the name; its alternative text is not seen.
+    assert_eq!(text("https://one.example/"), "bank.example");
+    // Transparent or nearly transparent text is not seen.
+    assert_eq!(text("https://two.example/"), "bank.example");
+    // A picture not shown is a box with its alternative text, apart from the text around it.
+    assert_eq!(text("https://three.example/"), "ba nk .example");
+    // A button's text.
+    assert_eq!(text("https://four.example/"), "bank.example");
 }
 
 #[test]

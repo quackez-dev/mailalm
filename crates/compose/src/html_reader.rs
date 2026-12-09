@@ -357,18 +357,20 @@ fn char_at(c: &Cached, i: usize, p: Pos2) -> Option<usize> {
 }
 
 /// The link at `p` (from the layout's top left): a linked character, or a button's box or a
-/// linked picture.
+/// linked picture. Its text is the whole link's seen text ([`Doc::link_text`]), not only the part
+/// pointed at.
 fn link_at(doc: &Doc, c: &Cached, p: Pos2) -> Option<LinkHit> {
     let in_text = c.rects.iter().enumerate().filter(|(_, r)| r.contains(p)).find_map(|(i, _)| {
         let ch = char_at(c, i, p)?;
         let piece_index = c.laid.texts.get(i)?.piece;
         let piece = doc.pieces.get(piece_index)?;
         let mut start = 0;
-        for (run_index, run) in piece.runs.iter().enumerate() {
+        for run in &piece.runs {
             let len = run.text.chars().count();
             if ch < start + len {
-                let link = run.style.link.and_then(|l| doc.links.get(l as usize))?;
-                return Some(LinkHit { link: link.clone(), text: doc.link_text(piece_index, run_index) });
+                let index = run.style.link?;
+                let link = doc.links.get(index as usize)?;
+                return Some(LinkHit { link: link.clone(), text: doc.link_text(index) });
             }
             start += len;
         }
@@ -379,7 +381,7 @@ fn link_at(doc: &Doc, c: &Cached, p: Pos2) -> Option<LinkHit> {
     }
     c.laid.links.iter().rev().find(|a| a.rect.contains(p)).and_then(|a| {
         let link = doc.links.get(a.link as usize)?;
-        Some(LinkHit { link: link.clone(), text: a.text.clone() })
+        Some(LinkHit { link: link.clone(), text: doc.link_text(a.link) })
     })
 }
 
