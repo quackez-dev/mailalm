@@ -158,12 +158,26 @@ fn block(out: &mut String, p: &Paragraph, doc: &Document) {
     match &p.kind {
         Kind::Image(id) => {
             let Some(image) = doc.image(id) else { return };
-            let width = image.width.min(MAX_IMAGE_WIDTH).max(1);
-            let height = (u64::from(image.height) * u64::from(width) / u64::from(image.width.max(1))).max(1);
-            out.push_str(&format!(
-                "<p><img src=\"cid:{}\" alt=\"\" width=\"{width}\" height=\"{height}\" style=\"max-width:100%;height:auto\"></p>\n",
-                escape_attr(&image.content_id)
-            ));
+            match p.width.and_then(|w| image.fit_width(w)) {
+                // The width the user chose, in the style too: the import reads it back from
+                // there (a draft reopened), and tells it from the plain attributes every picture
+                // has.
+                Some(width) => {
+                    let height = image.height_at(width);
+                    out.push_str(&format!(
+                        "<p><img src=\"cid:{}\" alt=\"\" width=\"{width}\" height=\"{height}\" style=\"width:{width}px;max-width:100%;height:auto\"></p>\n",
+                        escape_attr(&image.content_id)
+                    ));
+                }
+                None => {
+                    let width = image.width.min(MAX_IMAGE_WIDTH).max(1);
+                    let height = (u64::from(image.height) * u64::from(width) / u64::from(image.width.max(1))).max(1);
+                    out.push_str(&format!(
+                        "<p><img src=\"cid:{}\" alt=\"\" width=\"{width}\" height=\"{height}\" style=\"max-width:100%;height:auto\"></p>\n",
+                        escape_attr(&image.content_id)
+                    ));
+                }
+            }
         }
         Kind::Heading(level) => {
             let level = (*level).clamp(1, 3);
@@ -353,4 +367,32 @@ pub fn html_body(doc: &Document) -> mailalm_mime::HtmlBody {
         }
     }
     mailalm_mime::HtmlBody { html: to_html(doc), images }
+}
+
+/// [`html_body`] as the message is sent: each picture the user made smaller is resampled once
+/// to the width chosen (the widest, when it is shown twice), so that the message is lighter
+/// (see [`crate::InlineImage::scaled_to`]: PNG stays PNG, JPEG stays JPEG; a GIF, or a picture
+/// that comes out no lighter, keeps its own bytes, the HTML giving its size either way). The
+/// HTML is the same as a draft's. A draft keeps the pictures as they are ([`html_body`]), so
+/// that a picture made smaller can be made larger again.
+pub fn html_body_to_send(doc: &Document) -> mailalm_mime::HtmlBody {
+    let mut body = html_body(doc);
+    for part in &mut body.images {
+        let Some(image) = doc.image(&part.content_id) else { continue };
+        // The width each paragraph shows it at; `None` (its own width) wins.
+        let mut widest: Option<u32> = Some(0);
+        for p in &doc.paragraphs {
+            if matches!(&p.kind, Kind::Image(id) if *id == image.content_id) {
+                let shown = p.width.and_then(|w| image.fit_width(w));
+                widest = match (widest, shown) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            }
+        }
+        if let Some(scaled) = widest.filter(|w| *w > 0).and_then(|w| image.scaled_to(w)) {
+            *part = scaled.to_mime();
+        }
+    }
+    body
 }

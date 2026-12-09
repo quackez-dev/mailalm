@@ -255,6 +255,37 @@ fn what_is_exported_imports_back_the_same() {
     assert_eq!(back.images, d.images);
 }
 
+/// A picture's chosen width is written in its attributes and its style, and read back from its
+/// style only (a draft, a signature or a template reopened), within what the picture can take.
+#[test]
+fn a_pictures_chosen_width_goes_out_and_comes_back() {
+    let image = InlineImage::with_content_id(png(640, 360), "pic@mailalm").unwrap();
+    let mut small = Paragraph::image("pic@mailalm");
+    small.width = Some(320);
+    let d = Document::from_parts(vec![small, Paragraph::new(vec![Run::plain("between")]), Paragraph::image("pic@mailalm")], vec![image.clone()]);
+    let html = to_html(&d);
+    assert!(html.contains("<img src=\"cid:pic@mailalm\" alt=\"\" width=\"320\" height=\"180\" style=\"width:320px;max-width:100%;height:auto\">"), "{html}");
+    assert!(html.contains("<img src=\"cid:pic@mailalm\" alt=\"\" width=\"640\" height=\"360\" style=\"max-width:100%;height:auto\">"), "{html}");
+    let back = import_html(&html, &[image.clone()]);
+    assert_eq!(back.paragraphs, d.paragraphs);
+    assert_eq!(to_html(&back), html);
+
+    let read = |style: &str| import_html(&format!("<img src=\"cid:pic@mailalm\" width=\"100\" style=\"{style}\">"), &[image.clone()]).paragraphs[0].width;
+    assert_eq!(read("width:200px"), Some(200));
+    assert_eq!(read("height:auto; WIDTH: 250.7px"), Some(250));
+    assert_eq!(read("width:9000px"), None, "never wider than itself");
+    assert_eq!(read("width:640px"), None, "its own width");
+    assert_eq!(read("width:2px"), Some(MIN_PICTURE_WIDTH));
+    assert_eq!(read("width:0"), None);
+    assert_eq!(read("width:-20px"), None);
+    assert_eq!(read("width:1e30px"), None);
+    assert_eq!(read("width:50%"), None);
+    assert_eq!(read("width:3in"), None);
+    assert_eq!(read("max-width:100px"), None);
+    // The plain attribute every picture has is not a choice.
+    assert_eq!(import_html("<img src=\"cid:pic@mailalm\" width=\"100\">", &[image]).paragraphs[0].width, None);
+}
+
 /// The reading pane's import: web pictures are listed (never fetched), with the size the message
 /// declares; those the window fetched are shown where the message names them.
 #[test]

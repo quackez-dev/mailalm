@@ -5,7 +5,7 @@
 //!   with a nesting level, quoted any number of times, part of the signature or not) of runs of
 //!   text with marks (bold, italic, underline, strike), a palette colour and a link
 //!   (`https`, `http` or `mailto` only); pictures (PNG, JPEG, GIF, checked by their content and
-//!   capped) in paragraphs of their own.
+//!   capped) in paragraphs of their own, each at its own size or at the width the user chose.
 //! - The edits ([`Editor`]): typing, deleting, Enter (lists go on, an empty item ends them),
 //!   marks, kinds, indenting, links, pictures, copy and paste, word moves, undo and redo. All
 //!   pure, so they are tested without a window.
@@ -19,7 +19,8 @@
 //!   [`RemoteImage`]s). In the dark theme its colours' lightness is inverted, text keeping its
 //!   contrast. Its links are reported as the editor's are ([`LinkHit`]).
 //! - What is sent: [`to_html`] (a small, safe HTML), [`plain_text`] (its alternative) and
-//!   [`html_body`] (both, with the pictures, for `mailalm_mime::Outgoing::html`).
+//!   [`html_body`] (both, with the pictures, for `mailalm_mime::Outgoing::html`; a draft's), or
+//!   [`html_body_to_send`] (the pictures made smaller resampled to the size chosen).
 //! - What is quoted or pasted: [`import_html`], from untrusted HTML to the model, fetching
 //!   nothing; [`import_message_html`], which also lists the web pictures a message names
 //!   ([`RemoteImage`]) and shows those the window fetched after the user asked.
@@ -42,11 +43,11 @@ mod widget;
 
 pub use editor::{Editor, ListKind, MAX_PARAGRAPHS, MAX_TEXT, MAX_UNDO, signature_slot};
 pub use html_in::{Imported, MAX_IMPORT_HTML, RemoteImage, import_html, import_message_html};
-pub use html_out::{html_body, plain_text, to_html};
+pub use html_out::{html_body, html_body_to_send, plain_text, to_html};
 pub use html_reader::HtmlReader;
 pub use html_view::MessageHtml;
 pub use model::{Color, Document, Format, Kind, Link, MAX_LEVEL, MAX_NUMBER, MAX_QUOTE, Mark, OBJECT, Paragraph, Pos, Run, Selection};
-pub use picture::{ImageError, InlineImage, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_IMAGES, MAX_IMAGES_BYTES, is_valid_content_id, sniff};
+pub use picture::{ImageError, InlineImage, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_IMAGES, MAX_IMAGES_BYTES, MIN_PICTURE_WIDTH, is_valid_content_id, sniff};
 pub use text::TextMap;
 pub use widget::{IconPainter, LinkHit, RichEditor, ToolbarIcon, ToolbarLook, ToolbarRequest, ToolbarState, set_toolbar_look, toolbar, toolbar_with};
 

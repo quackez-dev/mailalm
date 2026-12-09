@@ -23,6 +23,11 @@ pub const MAX_IMAGES: usize = 64;
 pub const MAX_IMAGES_BYTES: usize = 25 << 20;
 /// The longest content id kept.
 const MAX_CONTENT_ID: usize = 200;
+/// The narrowest a picture can be made, in pixels: smaller, its corners could no longer be taken.
+pub const MIN_PICTURE_WIDTH: u32 = 16;
+/// The quality a JPEG made smaller is written at: close to what cameras and editors write, so
+/// that the picture loses nothing visible beyond its size.
+const JPEG_QUALITY: u8 = 90;
 
 /// A picture shown in the message, sent as a part of its own (`Content-ID`) the HTML names with
 /// `cid:`.
@@ -140,6 +145,55 @@ impl InlineImage {
     pub fn to_mime(&self) -> mailalm_mime::InlineImage {
         mailalm_mime::InlineImage { content_id: self.content_id.clone(), content_type: self.content_type.to_owned(), bytes: self.bytes.to_vec() }
     }
+
+    /// The width it is kept at when `wanted` pixels are asked for: never wider than itself
+    /// (`None` then: its own width), never narrower than [`MIN_PICTURE_WIDTH`]; `None` for a
+    /// picture that narrow already (or for 0, which a hidden picture's HTML says).
+    pub fn fit_width(&self, wanted: u32) -> Option<u32> {
+        if wanted == 0 || wanted >= self.width || self.width <= MIN_PICTURE_WIDTH {
+            return None;
+        }
+        Some(wanted.max(MIN_PICTURE_WIDTH))
+    }
+
+    /// Its height at `width` pixels wide, keeping its proportions (rounded, at least 1).
+    pub fn height_at(&self, width: u32) -> u32 {
+        let w = u64::from(self.width.max(1));
+        let h = (u64::from(self.height) * u64::from(width) + w / 2) / w;
+        u32::try_from(h).unwrap_or(u32::MAX).max(1)
+    }
+
+    /// The picture resampled to `width` pixels wide (its height following), as it is sent once
+    /// the user made it smaller: in its own format (PNG stays PNG, JPEG stays JPEG), with the
+    /// same content id, so that the message is lighter. `None` (it is sent as it is) when `width`
+    /// is not narrower than it ([`Self::fit_width`]), for a GIF (resampling would lose its
+    /// animation and its palette; the HTML still shows it at the width chosen), when it cannot
+    /// be decoded under the same limits as for showing it, or when the result is no lighter.
+    pub fn scaled_to(&self, width: u32) -> Option<InlineImage> {
+        let width = self.fit_width(width)?;
+        let height = self.height_at(width);
+        if !matches!(self.content_type, "image/png" | "image/jpeg") {
+            return None;
+        }
+        let decoded = decode_image(self)?;
+        let resized = decoded.resize_exact(width, height, ::image::imageops::FilterType::CatmullRom);
+        let mut bytes = Vec::new();
+        let written = if self.content_type == "image/png" {
+            let encoder = ::image::codecs::png::PngEncoder::new_with_quality(
+                &mut bytes,
+                ::image::codecs::png::CompressionType::Best,
+                ::image::codecs::png::FilterType::Adaptive,
+            );
+            resized.write_with_encoder(encoder)
+        } else {
+            resized.write_with_encoder(::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY))
+        };
+        written.ok()?;
+        if bytes.len() >= self.bytes.len() {
+            return None;
+        }
+        InlineImage::with_content_id(bytes, &self.content_id).ok()
+    }
 }
 
 /// Whether `id` can be written as a content id and in a `cid:` address as it is.
@@ -215,6 +269,18 @@ fn new_content_id() -> String {
 /// The picture's pixels (RGBA, straight alpha), at most `max_side` on a side, decoded with the
 /// type found from its content and with size limits; `None` if it cannot be decoded.
 pub(crate) fn decode(image: &InlineImage, max_side: u32) -> Option<([usize; 2], Vec<u8>)> {
+    let decoded = decode_image(image)?;
+    let max_side = max_side.max(16);
+    let fitted = if decoded.width() > max_side || decoded.height() > max_side { decoded.thumbnail(max_side, max_side) } else { decoded };
+    let rgba = fitted.to_rgba8();
+    let size = [usize::try_from(rgba.width()).ok()?, usize::try_from(rgba.height()).ok()?];
+    let raw = rgba.into_raw();
+    (size[0].checked_mul(size[1])?.checked_mul(4)? == raw.len()).then_some((size, raw))
+}
+
+/// The picture decoded whole, with the type found from its content and with size limits; `None`
+/// if it cannot be decoded.
+fn decode_image(image: &InlineImage) -> Option<::image::DynamicImage> {
     let format = match image.content_type {
         "image/png" => ::image::ImageFormat::Png,
         "image/jpeg" => ::image::ImageFormat::Jpeg,
@@ -227,11 +293,5 @@ pub(crate) fn decode(image: &InlineImage, max_side: u32) -> Option<([usize; 2], 
     limits.max_alloc = Some(MAX_IMAGE_PIXELS * 4 + (64 << 20));
     let mut reader = ::image::ImageReader::with_format(std::io::Cursor::new(&image.bytes[..]), format);
     reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    let max_side = max_side.max(16);
-    let fitted = if decoded.width() > max_side || decoded.height() > max_side { decoded.thumbnail(max_side, max_side) } else { decoded };
-    let rgba = fitted.to_rgba8();
-    let size = [usize::try_from(rgba.width()).ok()?, usize::try_from(rgba.height()).ok()?];
-    let raw = rgba.into_raw();
-    (size[0].checked_mul(size[1])?.checked_mul(4)? == raw.len()).then_some((size, raw))
+    reader.decode().ok()
 }

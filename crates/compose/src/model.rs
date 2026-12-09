@@ -247,6 +247,10 @@ pub struct Paragraph {
     pub quote: u8,
     /// It belongs to the signature.
     pub signature: bool,
+    /// A picture's width as the user chose it, in pixels (its height follows its proportions):
+    /// narrower than the picture itself and at least [`crate::MIN_PICTURE_WIDTH`]
+    /// ([`InlineImage::fit_width`]). `None`: the picture's own width, and for any other paragraph.
+    pub width: Option<u32>,
     pub runs: Vec<Run>,
 }
 
@@ -289,8 +293,11 @@ impl Paragraph {
     }
 
     /// Merges adjacent runs of the same format and removes empty ones; a picture holds exactly
-    /// the object character, and only list items have a level.
+    /// the object character, only list items have a level, and only pictures a width.
     pub(crate) fn normalize(&mut self) {
+        if !self.kind.is_image() {
+            self.width = None;
+        }
         if self.kind.is_list() {
             self.continued = false;
         }
@@ -513,18 +520,22 @@ impl Document {
     }
 
     /// Restores the invariants: at least one paragraph, each normalized, a picture paragraph
-    /// only for a picture the document has, and only the pictures a paragraph shows.
+    /// only for a picture the document has (its width one it can take), and only the pictures a
+    /// paragraph shows.
     pub fn normalize(&mut self) {
         if self.paragraphs.is_empty() {
             self.paragraphs.push(Paragraph::default());
         }
         let images = &self.images;
         for p in &mut self.paragraphs {
-            if let Kind::Image(id) = &p.kind
-                && !images.iter().any(|i| &i.content_id == id)
-            {
-                p.kind = Kind::Normal;
-                p.runs.clear();
+            if let Kind::Image(id) = &p.kind {
+                match images.iter().find(|i| &i.content_id == id) {
+                    Some(image) => p.width = p.width.and_then(|w| image.fit_width(w)),
+                    None => {
+                        p.kind = Kind::Normal;
+                        p.runs.clear();
+                    }
+                }
             }
             p.normalize();
         }

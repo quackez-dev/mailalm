@@ -809,7 +809,8 @@ impl Editor {
         }
         let tail_runs = p.split_off(at.offset);
         // The next item counts on from this one (its number is not copied).
-        let mut next = Paragraph { kind: p.kind.clone(), level: p.level, continued: p.continued, number: None, quote: p.quote, signature: p.signature, runs: tail_runs };
+        let mut next =
+            Paragraph { kind: p.kind.clone(), level: p.level, continued: p.continued, number: None, quote: p.quote, signature: p.signature, width: None, runs: tail_runs };
         if enter && matches!(p.kind, Kind::Heading(_)) && next.is_empty() {
             next.kind = Kind::Normal;
         }
@@ -1041,6 +1042,31 @@ impl Editor {
         Ok(())
     }
 
+    /// The picture paragraph the selection is exactly (a picture clicked), if it is one: the
+    /// widget shows its corners and its size bar.
+    pub fn selected_picture(&self) -> Option<usize> {
+        let (start, end) = self.sel.range();
+        let one = start.para == end.para && start.offset == 0 && end.offset == 1;
+        (one && self.doc.paragraph(start.para).is_some_and(|p| p.kind.is_image())).then_some(start.para)
+    }
+
+    /// Shows the picture of paragraph `para` `width` pixels wide, its height following its
+    /// proportions; `None`: at its own size. The width is kept narrower than the picture and at
+    /// least [`crate::MIN_PICTURE_WIDTH`]. One undo step (a whole drag of a corner is one call);
+    /// whether anything changed.
+    pub fn set_picture_width(&mut self, para: usize, width: Option<u32>) -> bool {
+        if !self.doc.paragraph(para).is_some_and(|p| p.kind.is_image()) {
+            return false;
+        }
+        let before = self.revision;
+        self.edit(EditKind::Other, |ed| {
+            if let Some(p) = ed.doc.paragraphs.get_mut(para) {
+                p.width = width;
+            }
+        });
+        self.revision != before
+    }
+
     // ---- Fragments, copy and paste ----
 
     /// The selection as a document of its own.
@@ -1199,6 +1225,7 @@ impl Editor {
                         number: None,
                         quote: current.quote,
                         signature: current.signature,
+                        width: None,
                         runs: tail_runs,
                     };
                     out.push(rest);
@@ -1298,8 +1325,11 @@ impl Editor {
             if let Kind::Image(id) = &p.kind {
                 assert_eq!(p.len(), 1, "picture {i}");
                 assert!(self.doc.image(id).is_some(), "picture {i} without its image");
+                let fits = p.width.is_none_or(|w| self.doc.image(id).and_then(|im| im.fit_width(w)) == Some(w));
+                assert!(fits, "picture {i} at a width it cannot take: {:?}", p.width);
             } else {
                 assert!(!p.text().contains(crate::model::OBJECT), "object character in text {i}");
+                assert!(p.width.is_none(), "a width off a picture in {i}");
             }
             assert!(p.kind.is_list() || p.continued || p.level == 0);
             assert!(!(p.kind.is_list() && p.continued), "a list item continued in {i}");

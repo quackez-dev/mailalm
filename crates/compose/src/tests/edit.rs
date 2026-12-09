@@ -406,6 +406,152 @@ fn a_message_holds_a_limited_number_of_pictures() {
     ed.check();
 }
 
+/// A picture's width is kept narrower than the picture itself (its own width otherwise) and no
+/// narrower than the minimum; its height follows its proportions.
+#[test]
+fn a_pictures_width_stays_within_its_own_and_the_minimum() {
+    let p = InlineImage::new(png(640, 360)).unwrap();
+    assert_eq!(p.fit_width(320), Some(320));
+    assert_eq!(p.fit_width(639), Some(639));
+    assert_eq!(p.fit_width(640), None, "its own width");
+    assert_eq!(p.fit_width(10_000), None);
+    assert_eq!(p.fit_width(0), None);
+    assert_eq!(p.fit_width(3), Some(MIN_PICTURE_WIDTH));
+    assert_eq!(p.height_at(320), 180);
+    assert_eq!(p.height_at(MIN_PICTURE_WIDTH), 9);
+    assert_eq!(p.height_at(100), 56, "rounded");
+    let tiny = InlineImage::new(png(12, 12)).unwrap();
+    assert_eq!(tiny.fit_width(6), None, "too narrow to be made narrower");
+    let thin = InlineImage::new(png(3000, 1)).unwrap();
+    assert_eq!(thin.height_at(MIN_PICTURE_WIDTH), 1, "never 0 high");
+
+    // The document keeps only widths a picture can take, and only on pictures.
+    let mut wide = Paragraph::image("p@x");
+    wide.width = Some(99_999);
+    let mut narrow = Paragraph::image("p@x");
+    narrow.width = Some(1);
+    let mut text = Paragraph::new(vec![Run::plain("a")]);
+    text.width = Some(10);
+    let d = Document::from_parts(vec![wide, narrow, text], vec![InlineImage::with_content_id(png(640, 360), "p@x").unwrap()]);
+    let widths: Vec<Option<u32>> = d.paragraphs.iter().map(|p| p.width).collect();
+    assert_eq!(widths, [None, Some(MIN_PICTURE_WIDTH), None]);
+}
+
+/// A picture clicked is selected alone; its width changes as one undo step, and stays with it
+/// when it is copied.
+#[test]
+fn a_picture_is_resized_as_one_undo_step() {
+    let mut ed = editor(&["ab"]);
+    ed.move_to_end(false);
+    ed.insert_image(InlineImage::with_content_id(png(400, 200), "pic@x").unwrap()).unwrap();
+    assert_eq!(texts(&ed), ["ab", "\u{fffc}", ""]);
+    assert_eq!(ed.selected_picture(), None, "a caret is not a picture selected");
+    ed.set_selection(Selection::new(at(1, 0), at(1, 1)));
+    assert_eq!(ed.selected_picture(), Some(1));
+    ed.set_selection(Selection::new(at(1, 1), at(1, 0)));
+    assert_eq!(ed.selected_picture(), Some(1), "either way");
+
+    assert!(ed.set_picture_width(1, Some(200)));
+    assert_eq!(ed.document().paragraphs[1].width, Some(200));
+    assert_eq!(ed.selected_picture(), Some(1), "it stays selected");
+    assert!(!ed.set_picture_width(1, Some(200)), "the same width is no step");
+    ed.check();
+    assert!(ed.undo());
+    assert_eq!(ed.document().paragraphs[1].width, None);
+    assert!(ed.redo());
+    assert_eq!(ed.document().paragraphs[1].width, Some(200));
+
+    // Never wider than itself (its own width), never narrower than the minimum.
+    assert!(ed.set_picture_width(1, Some(5000)));
+    assert_eq!(ed.document().paragraphs[1].width, None);
+    assert!(ed.set_picture_width(1, Some(3)));
+    assert_eq!(ed.document().paragraphs[1].width, Some(MIN_PICTURE_WIDTH));
+    // Only a picture has a width.
+    assert!(!ed.set_picture_width(0, Some(10)));
+    assert!(!ed.set_picture_width(9, Some(10)));
+    assert_eq!(ed.document().paragraphs[0].width, None);
+    ed.check();
+
+    // Copied and pasted, it keeps its width.
+    ed.set_selection(Selection::new(at(1, 0), at(1, 1)));
+    let copied = ed.copy().unwrap();
+    ed.move_to_end(false);
+    ed.paste_text(&copied);
+    let widths: Vec<Option<u32>> = ed.document().paragraphs.iter().filter(|p| p.kind.is_image()).map(|p| p.width).collect();
+    assert_eq!(widths, [Some(MIN_PICTURE_WIDTH), Some(MIN_PICTURE_WIDTH)]);
+    // Typing over a picture selected replaces it.
+    ed.set_selection(Selection::new(at(1, 0), at(1, 1)));
+    ed.insert_text("x");
+    assert_eq!(ed.document().paragraphs[1].kind, Kind::Normal);
+    assert_eq!(ed.document().paragraphs[1].width, None);
+    ed.check();
+}
+
+/// Pseudo-random bytes (a picture that compresses badly, as a photo does).
+fn noise(n: usize) -> Vec<u8> {
+    let mut x: u32 = 0x1234_5678;
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// What is sent: a picture made smaller goes resampled to its width, in its own format, lighter
+/// and under the same content id; a draft keeps it whole; a GIF, or a picture shown somewhere at
+/// its own width, goes as it is.
+#[test]
+fn a_picture_made_smaller_is_sent_resampled() {
+    let png = InlineImage::from_pixels(200, 100, &noise(200 * 100 * 4)).unwrap();
+    let scaled = png.scaled_to(50).unwrap();
+    assert_eq!((scaled.content_type, scaled.width, scaled.height), ("image/png", 50, 25));
+    assert_eq!(scaled.content_id, png.content_id);
+    assert!(scaled.bytes.len() < png.bytes.len());
+    assert!(png.scaled_to(200).is_none(), "not narrower: as it is");
+
+    let mut jpeg_bytes = Vec::new();
+    ::image::ImageEncoder::write_image(
+        ::image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, 95),
+        &noise(200 * 100 * 3),
+        200,
+        100,
+        ::image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
+    let jpeg = InlineImage::with_content_id(jpeg_bytes, "photo@x").unwrap();
+    let small = jpeg.scaled_to(80).unwrap();
+    assert_eq!((small.content_type, small.width, small.height, small.content_id.as_str()), ("image/jpeg", 80, 40, "photo@x"));
+    assert!(small.bytes.len() < jpeg.bytes.len());
+
+    let anim = InlineImage::with_content_id(gif(200, 100), "anim@x").unwrap();
+    assert!(anim.scaled_to(50).is_none(), "a GIF keeps its frames");
+
+    let mut half = Paragraph::image(&png.content_id);
+    half.width = Some(100);
+    let mut gif_small = Paragraph::image("anim@x");
+    gif_small.width = Some(50);
+    let d = Document::from_parts(vec![half.clone(), Paragraph::new(vec![Run::plain("text")]), gif_small], vec![png.clone(), anim.clone()]);
+    let draft = html_body(&d);
+    assert_eq!(draft.images[0].bytes, png.bytes.to_vec(), "a draft keeps it whole");
+    let sent = html_body_to_send(&d);
+    assert_eq!(sent.html, draft.html);
+    assert_eq!(sent.images.len(), 2);
+    let back = InlineImage::with_content_id(sent.images[0].bytes.clone(), &sent.images[0].content_id).unwrap();
+    assert_eq!((back.content_type, back.width, back.height), ("image/png", 100, 50));
+    assert_eq!(sent.images[1].bytes, anim.bytes.to_vec(), "a GIF goes as it is");
+
+    // Shown twice: the wider wins; at its own width once, it goes whole.
+    let mut quarter = Paragraph::image(&png.content_id);
+    quarter.width = Some(50);
+    let twice = Document::from_parts(vec![quarter.clone(), half.clone()], vec![png.clone()]);
+    let sent = html_body_to_send(&twice);
+    assert_eq!(sent.images.len(), 1);
+    assert_eq!(InlineImage::with_content_id(sent.images[0].bytes.clone(), "x@x").unwrap().width, 100);
+    let whole = Document::from_parts(vec![quarter, Paragraph::image(&png.content_id)], vec![png.clone()]);
+    assert_eq!(html_body_to_send(&whole).images[0].bytes, png.bytes.to_vec());
+}
+
 #[test]
 fn copy_and_paste_keep_the_formatting_inside_the_editor() {
     let mut ed = editor(&["plain bold"]);
