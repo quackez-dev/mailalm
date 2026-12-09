@@ -375,7 +375,8 @@ clic.
     (copie seulement) ;
   - un fichier dangereux ne se glisse pas : son nom le dit avant tout décodage, son contenu après. Il passe par
     Enregistrer dans un dossier et sa confirmation ;
-  - c'est le seul code `unsafe` de l'application (`apps/mailalm/src/drag.rs`, Windows seulement).
+  - c'est un des deux modules `unsafe` de MailALM (`apps/mailalm/src/drag.rs`, Windows seulement) ; l'autre est
+    `crates/net/src/dns.rs`, l'appel à `DnsQuery_W` des images des expéditeurs (relu le 2026-12-09, sain).
 
 ### 10.2 Lecture des messages
 
