@@ -4,9 +4,10 @@
 //!   `senders/logos/d-<domain>.pic` for an organization's logo, `senders/gravatar/<hash>.pic` for
 //!   an address's Gravatar picture, `senders/sites/d-<domain>.pic` for a website's icon (both by
 //!   organizational domain), `<account>/photos/<hash>.pic` for a contact's photo (removed with
-//!   the account's cache). A picture is looked for again after [`KEEP`]; a failure after
-//!   [`RETRY`]; an entry not looked up again for [`PURGE_AFTER`] is deleted ([`purge`]), and so
-//!   is one of an older version (`MAGIC`);
+//!   the account's cache). A picture is looked for again after [`KEEP`]; a failure sooner,
+//!   later each time it fails again ([`retry_after`]: 10 minutes, an hour, then [`RETRY`]), the
+//!   failures in a row kept with the entry; an entry not looked up again for [`PURGE_AFTER`] is
+//!   deleted ([`purge`]), and so is one of an older version (`MAGIC`);
 //! - the organizational domains whose mail passed DMARC, with the last date
 //!   (`senders/dmarc.json`): only they are ever looked up. Forgotten after [`KEEP_PASS`] without
 //!   a message passing again.
@@ -18,8 +19,13 @@ use super::SIDE;
 
 /// A picture, or that there is none, is kept 7 days.
 pub(crate) const KEEP: i64 = 7 * 86_400;
-/// A failed lookup is tried again after a day.
+/// The longest a failed lookup waits before it is tried again: a day ([`retry_after`]).
 pub(crate) const RETRY: i64 = 86_400;
+/// A lookup that failed once is tried again after 10 minutes (a first sync sharing the network
+/// with several lookups can make one fail), twice after an hour, more after [`RETRY`].
+const RETRY_FIRST: i64 = 10 * 60;
+/// A lookup that failed twice in a row is tried again after an hour.
+const RETRY_SECOND: i64 = 3_600;
 /// An entry not looked up again for 30 days is deleted: its sender is no longer shown.
 pub(crate) const PURGE_AFTER: i64 = 30 * 86_400;
 /// A domain that passed DMARC is remembered 180 days.
@@ -32,8 +38,12 @@ const SKEW: i64 = 3_600;
 const MAX_TAG: usize = 512;
 /// The first bytes of an entry, its format's version with them. `MALMPIC1` held pictures drawn
 /// over white (a logo's or an icon's transparency filled): its entries are not read (looked up
-/// again once, then written over) and [`purge`] deletes those left.
-const MAGIC: &[u8; 8] = b"MALMPIC2";
+/// again once, then written over) and [`purge`] deletes those left. `MALMPIC3` added the
+/// failures in a row (one byte after the kind).
+const MAGIC: &[u8; 8] = b"MALMPIC3";
+/// The version before, without the failures in a row: still read (its pictures are good), a
+/// failure as one failure, anything else as none ([`decode`]); written over at its next lookup.
+const MAGIC_V2: &[u8; 8] = b"MALMPIC2";
 
 /// What a lookup found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,33 +55,48 @@ pub(crate) enum Kind {
     Failed,
 }
 
-/// Whether what was found at `at` still holds at `now`.
-pub(crate) fn fresh(kind: Kind, at: i64, now: i64) -> bool {
-    if at > now + SKEW {
-        return false;
+/// How long a lookup that has now failed `tries` times in a row waits before it is tried again:
+/// 10 minutes after the first failure, an hour after the second, then [`RETRY`] (a day).
+pub(crate) fn retry_after(tries: u8) -> i64 {
+    match tries {
+        0 | 1 => RETRY_FIRST,
+        2 => RETRY_SECOND,
+        _ => RETRY,
     }
-    let keep = match kind {
-        Kind::Failed => RETRY,
+}
+
+/// How long what an entry says holds: a picture, or that there is none, [`KEEP`]; a failure,
+/// by the failures in a row ([`retry_after`]).
+pub(crate) fn lasts(kind: Kind, tries: u8) -> i64 {
+    match kind {
+        Kind::Failed => retry_after(tries),
         Kind::Picture | Kind::None => KEEP,
-    };
-    now - at < keep
+    }
+}
+
+/// Whether what an entry says still holds at `now`.
+pub(crate) fn fresh(e: &Entry, now: i64) -> bool {
+    e.at <= now + SKEW && now - e.at < lasts(e.kind, e.tries)
 }
 
 /// One picture's entry: what was found and when, the tag it was found for (a contact's version:
-/// another means the contact changed), and the pixels ([`SIDE`]², RGBA) of a picture.
+/// another means the contact changed), the pixels ([`SIDE`]², RGBA) of a picture, and how many
+/// lookups in a row have failed (0 after one that found a picture or that there is none; a
+/// picture found before and kept through failed refreshes counts them too).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) kind: Kind,
     pub(crate) at: i64,
     pub(crate) tag: String,
     pub(crate) pixels: Vec<u8>,
+    pub(crate) tries: u8,
 }
 
 const PIXELS: usize = (SIDE * SIDE * 4) as usize;
 
 pub(crate) fn encode(e: &Entry) -> Vec<u8> {
     let tag = e.tag.as_bytes().get(..e.tag.len().min(MAX_TAG)).unwrap_or(&[]);
-    let mut out = Vec::with_capacity(MAGIC.len() + 8 + 1 + 2 + tag.len() + PIXELS);
+    let mut out = Vec::with_capacity(MAGIC.len() + 8 + 1 + 1 + 2 + tag.len() + PIXELS);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&e.at.to_le_bytes());
     out.push(match e.kind {
@@ -79,6 +104,7 @@ pub(crate) fn encode(e: &Entry) -> Vec<u8> {
         Kind::None => 2,
         Kind::Failed => 3,
     });
+    out.push(e.tries);
     out.extend_from_slice(&(tag.len() as u16).to_le_bytes());
     out.extend_from_slice(tag);
     if e.kind == Kind::Picture {
@@ -87,9 +113,14 @@ pub(crate) fn encode(e: &Entry) -> Vec<u8> {
     out
 }
 
-/// An entry read back; `None` when it is not one (another version, damaged, cut short).
+/// An entry read back; `None` when it is not one (another version, damaged, cut short). One of
+/// the version before (`MALMPIC2`, without the failures in a row) is read too: a failure as one
+/// failure, a picture or a none as no failure.
 pub(crate) fn decode(bytes: &[u8]) -> Option<Entry> {
-    let rest = bytes.strip_prefix(MAGIC.as_slice())?;
+    let (rest, current) = match bytes.strip_prefix(MAGIC.as_slice()) {
+        Some(rest) => (rest, true),
+        None => (bytes.strip_prefix(MAGIC_V2.as_slice())?, false),
+    };
     let at = i64::from_le_bytes(rest.get(..8)?.try_into().ok()?);
     let kind = match rest.get(8)? {
         1 => Kind::Picture,
@@ -97,24 +128,29 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Entry> {
         3 => Kind::Failed,
         _ => return None,
     };
-    let len = usize::from(u16::from_le_bytes(rest.get(9..11)?.try_into().ok()?));
+    let (tries, rest) = if current {
+        (*rest.get(9)?, rest.get(10..)?)
+    } else {
+        (u8::from(kind == Kind::Failed), rest.get(9..)?)
+    };
+    let len = usize::from(u16::from_le_bytes(rest.get(..2)?.try_into().ok()?));
     if len > MAX_TAG {
         return None;
     }
-    let tag = String::from_utf8(rest.get(11..11 + len)?.to_vec()).ok()?;
-    let pixels = rest.get(11 + len..)?;
+    let tag = String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()?;
+    let pixels = rest.get(2 + len..)?;
     let pixels = match kind {
         Kind::Picture if pixels.len() == PIXELS => pixels.to_vec(),
         Kind::None | Kind::Failed if pixels.is_empty() => Vec::new(),
         _ => return None,
     };
-    Some(Entry { kind, at, tag, pixels })
+    Some(Entry { kind, at, tag, pixels, tries })
 }
 
 /// The entry of a file, when there is a good one.
 pub(crate) fn read(path: &Path) -> Option<Entry> {
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > (MAGIC.len() + 11 + MAX_TAG + PIXELS) as u64 {
+    if meta.len() > (MAGIC.len() + 12 + MAX_TAG + PIXELS) as u64 {
         return None;
     }
     decode(&std::fs::read(path).ok()?)
@@ -171,12 +207,13 @@ pub(crate) fn picture_dirs(cache: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// When an entry was written (its date, read from its first bytes); `None` when it is not one.
+/// When an entry was written (its date, read from its first bytes); `None` when it is not one
+/// (of this version or the one before).
 fn written_at(path: &Path) -> Option<i64> {
     use std::io::Read;
     let mut head = [0u8; 16];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
-    let at = head.as_slice().strip_prefix(MAGIC.as_slice())?;
+    let at = head.as_slice().strip_prefix(MAGIC.as_slice()).or_else(|| head.as_slice().strip_prefix(MAGIC_V2.as_slice()))?;
     Some(i64::from_le_bytes(at.try_into().ok()?))
 }
 

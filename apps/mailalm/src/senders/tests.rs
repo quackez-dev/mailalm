@@ -133,26 +133,79 @@ fn a_dns_failure_is_an_error_not_a_none() {
 
 // ---- the cache ----
 
+/// An entry of `kind` found at `at`, after `tries` failures in a row.
+fn entry(kind: Kind, at: i64, tries: u8) -> Entry {
+    let pixels = if kind == Kind::Picture { vec![7; (SIDE * SIDE * 4) as usize] } else { Vec::new() };
+    Entry { kind, at, tag: String::new(), pixels, tries }
+}
+
 #[test]
-fn what_is_found_is_kept_a_week_a_failure_a_day() {
+fn what_is_found_is_kept_a_week_a_failure_less_long() {
     let now = 1_800_000_000;
     let day = 86_400;
-    assert!(cache::fresh(Kind::Picture, now - 6 * day, now));
-    assert!(!cache::fresh(Kind::Picture, now - 7 * day, now));
-    assert!(cache::fresh(Kind::None, now - 6 * day, now));
-    assert!(!cache::fresh(Kind::None, now - 8 * day, now));
-    assert!(cache::fresh(Kind::Failed, now - 23 * 3_600, now));
-    assert!(!cache::fresh(Kind::Failed, now - 25 * 3_600, now));
-    assert!(!cache::fresh(Kind::Picture, now + 2 * day, now), "a date ahead: the clock was changed");
-    assert!(cache::fresh(Kind::Picture, now + 60, now));
+    let fresh = |kind, at, tries| cache::fresh(&entry(kind, at, tries), now);
+    assert!(fresh(Kind::Picture, now - 6 * day, 0));
+    assert!(!fresh(Kind::Picture, now - 7 * day, 0));
+    assert!(fresh(Kind::None, now - 6 * day, 0));
+    assert!(!fresh(Kind::None, now - 8 * day, 0));
+    // A failure: 10 minutes after the first, an hour after the second, a day after more.
+    assert!(fresh(Kind::Failed, now - 9 * 60, 1));
+    assert!(!fresh(Kind::Failed, now - 10 * 60, 1));
+    assert!(fresh(Kind::Failed, now - 59 * 60, 2));
+    assert!(!fresh(Kind::Failed, now - 60 * 60, 2));
+    assert!(fresh(Kind::Failed, now - 23 * 3_600, 3));
+    assert!(!fresh(Kind::Failed, now - 25 * 3_600, 3));
+    assert!(fresh(Kind::Failed, now - 23 * 3_600, u8::MAX), "never longer than a day");
+    assert!(!fresh(Kind::Failed, now - 25 * 3_600, u8::MAX));
+    assert!(!fresh(Kind::Picture, now + 2 * day, 0), "a date ahead: the clock was changed");
+    assert!(fresh(Kind::Picture, now + 60, 0));
+}
+
+#[test]
+fn a_failure_waits_longer_each_time_up_to_a_day() {
+    assert_eq!(cache::retry_after(1), 600);
+    assert_eq!(cache::retry_after(2), 3_600);
+    assert_eq!(cache::retry_after(3), 86_400);
+    assert_eq!(cache::retry_after(u8::MAX), cache::RETRY);
+    let now = 1_800_000_000;
+    let failed = |at| Entry { kind: Kind::Failed, at, tag: "t".to_owned(), pixels: Vec::new(), tries: 0 };
+    // Failures in a row, each counted from the one before.
+    let first = settled(Some(Entry { kind: Kind::None, tag: "t".to_owned(), ..entry(Kind::None, now - 8 * 86_400, 0) }), failed(now), now);
+    assert_eq!((first.kind, first.tries), (Kind::Failed, 1));
+    assert!(matches!(from_entry(first.clone()), Got::Nothing(at) if at == now + 600), "tried again in 10 minutes");
+    let later = now + 600;
+    let second = settled(Some(first), failed(later), later);
+    assert_eq!(second.tries, 2);
+    assert!(matches!(from_entry(second.clone()), Got::Nothing(at) if at == later + 3_600), "then in an hour");
+    let third = settled(Some(second), failed(later + 3_600), later + 3_600);
+    assert_eq!(third.tries, 3);
+    assert!(matches!(from_entry(third.clone()), Got::Nothing(at) if at == later + 3_600 + 86_400), "then in a day");
+    let fourth = settled(Some(third.clone()), failed(later), later);
+    assert_eq!((fourth.tries, cache::lasts(fourth.kind, fourth.tries)), (4, 86_400), "a day at most");
+    assert_eq!(settled(Some(Entry { tries: u8::MAX, ..third.clone() }), failed(later), later).tries, u8::MAX, "counted without overflowing");
+    // A picture found, or that there is none: back to no failure.
+    let found = settled(Some(third.clone()), Entry { tag: "t".to_owned(), ..entry(Kind::Picture, later, 0) }, later);
+    assert_eq!((found.kind, found.tries), (Kind::Picture, 0));
+    let none = settled(Some(third.clone()), Entry { tag: "t".to_owned(), ..entry(Kind::None, later, 9) }, later);
+    assert_eq!((none.kind, none.tries), (Kind::None, 0));
+    // Another tag (the contact changed): its failures start over.
+    assert_eq!(settled(Some(Entry { tag: "u".to_owned(), ..third }), failed(later), later).tries, 1);
+    // The failures in a row are kept on disk.
+    let dir = scratch("tries");
+    let path = cache::site_path(&dir, "example.com");
+    cache::write(&path, &dir, &fourth).expect("written");
+    assert_eq!(cache::read(&path).map(|e| e.tries), Some(4));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn an_entry_is_read_back_as_written() {
-    let picture = Entry { kind: Kind::Picture, at: 1_800_000_000, tag: "ck-42".to_owned(), pixels: vec![7; (SIDE * SIDE * 4) as usize] };
+    let picture = Entry { kind: Kind::Picture, at: 1_800_000_000, tag: "ck-42".to_owned(), pixels: vec![7; (SIDE * SIDE * 4) as usize], tries: 2 };
     assert_eq!(cache::decode(&cache::encode(&picture)), Some(picture.clone()));
-    let none = Entry { kind: Kind::None, at: 5, tag: String::new(), pixels: Vec::new() };
+    let none = Entry { kind: Kind::None, at: 5, tag: String::new(), pixels: Vec::new(), tries: 0 };
     assert_eq!(cache::decode(&cache::encode(&none)), Some(none));
+    let failed = Entry { kind: Kind::Failed, at: 5, tag: "3".to_owned(), pixels: Vec::new(), tries: 7 };
+    assert_eq!(cache::decode(&cache::encode(&failed)), Some(failed));
     let bytes = cache::encode(&picture);
     assert_eq!(cache::decode(&bytes[..bytes.len() - 1]), None, "cut short");
     assert_eq!(cache::decode(b"MALMPIC2"), None);
@@ -166,17 +219,62 @@ fn an_entry_is_read_back_as_written() {
     assert_eq!(cache::decode(&other), None, "an unknown kind");
 }
 
+/// An entry as the version before wrote it (`MALMPIC2`: no failures in a row).
+fn entry_v2(kind: u8, at: i64, tag: &str, pixels: &[u8]) -> Vec<u8> {
+    let mut out = b"MALMPIC2".to_vec();
+    out.extend_from_slice(&at.to_le_bytes());
+    out.push(kind);
+    out.extend_from_slice(&(tag.len() as u16).to_le_bytes());
+    out.extend_from_slice(tag.as_bytes());
+    out.extend_from_slice(pixels);
+    out
+}
+
+/// The entries of the version before are still read: their pictures aren't fetched again.
 #[test]
-fn a_failed_refresh_keeps_the_picture_found_before_a_day_more() {
+fn an_entry_of_the_version_before_is_still_read() {
+    let pixels = vec![5; (SIDE * SIDE * 4) as usize];
+    let picture = cache::decode(&entry_v2(1, 1_800_000_000, "ck-42", &pixels)).expect("a picture of the version before");
+    assert_eq!(picture, Entry { kind: Kind::Picture, at: 1_800_000_000, tag: "ck-42".to_owned(), pixels, tries: 0 });
+    let none = cache::decode(&entry_v2(2, 5, "", &[])).expect("a none");
+    assert_eq!((none.kind, none.tries), (Kind::None, 0));
+    // A failure: one failure, tried again in 10 minutes.
+    let failed = cache::decode(&entry_v2(3, 1_800_000_000, "3", &[])).expect("a failure");
+    assert_eq!((failed.kind, failed.tries, failed.tag.as_str()), (Kind::Failed, 1, "3"));
+    assert!(cache::fresh(&failed, 1_800_000_000 + 599) && !cache::fresh(&failed, 1_800_000_000 + 600));
+    // Damaged as before: not read.
+    assert_eq!(cache::decode(&entry_v2(1, 5, "", &[1, 2, 3])), None, "a picture cut short");
+    assert_eq!(cache::decode(&entry_v2(9, 5, "", &[])), None, "an unknown kind");
+    // Read from a file too.
+    let dir = scratch("v2");
+    let path = cache::gravatar_path(&dir, "zoe@example.com");
+    std::fs::create_dir_all(path.parent().expect("its folder")).expect("a folder");
+    std::fs::write(&path, entry_v2(1, 1_800_000_000, "", &picture.pixels)).expect("written");
+    assert_eq!(cache::read(&path).map(|e| e.kind), Some(Kind::Picture));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_picture_found_before_until_tried_again() {
     let now = 1_800_000_000;
-    let old = Entry { kind: Kind::Picture, at: now - 8 * 86_400, tag: "t".to_owned(), pixels: vec![1; (SIDE * SIDE * 4) as usize] };
-    let failed = Entry { kind: Kind::Failed, at: now, tag: "t".to_owned(), pixels: Vec::new() };
+    let old = Entry { kind: Kind::Picture, at: now - 8 * 86_400, tag: "t".to_owned(), pixels: vec![1; (SIDE * SIDE * 4) as usize], tries: 0 };
+    let failed = Entry { kind: Kind::Failed, at: now, tag: "t".to_owned(), pixels: Vec::new(), tries: 0 };
     let kept = settled(Some(old.clone()), failed.clone(), now);
-    assert_eq!((kept.kind, &kept.pixels), (Kind::Picture, &old.pixels));
-    assert!(cache::fresh(kept.kind, kept.at, now));
-    assert!(!cache::fresh(kept.kind, kept.at, now + cache::RETRY));
+    assert_eq!((kept.kind, &kept.pixels, kept.tries), (Kind::Picture, &old.pixels, 1));
+    assert!(cache::fresh(&kept, now));
+    assert!(cache::fresh(&kept, now + 599));
+    assert!(!cache::fresh(&kept, now + 600), "tried again in 10 minutes, as a failure");
+    assert!(matches!(from_entry(kept.clone()), Got::Picture(_, at) if at == now + 600));
+    // Failing again: kept, tried again later each time.
+    let later = now + 600;
+    let again = settled(Some(kept), Entry { at: later, ..failed.clone() }, later);
+    assert_eq!((again.kind, again.tries), (Kind::Picture, 2));
+    assert!(cache::fresh(&again, later + 3_599) && !cache::fresh(&again, later + 3_600));
+    // Found again: back to a week.
+    let found = settled(Some(again), Entry { kind: Kind::Picture, at: later, pixels: vec![2; (SIDE * SIDE * 4) as usize], ..failed.clone() }, later);
+    assert_eq!((found.tries, found.at), (0, later));
     // Another tag (the contact changed), or a real none: what the lookup found.
-    assert_eq!(settled(Some(Entry { tag: "u".to_owned(), ..old.clone() }), failed.clone(), now), failed);
+    assert_eq!(settled(Some(Entry { tag: "u".to_owned(), ..old.clone() }), failed.clone(), now), Entry { tries: 1, ..failed.clone() });
     let none = Entry { kind: Kind::None, ..failed };
     assert_eq!(settled(Some(old), none.clone(), now), none);
 }
@@ -231,7 +329,7 @@ fn passed_domains_are_remembered_and_forgotten() {
 fn entries_no_longer_looked_up_are_deleted() {
     let dir = scratch("purge");
     let now = 1_800_000_000;
-    let entry = |at: i64| Entry { kind: Kind::None, at, tag: String::new(), pixels: Vec::new() };
+    let entry = |at: i64| Entry { kind: Kind::None, at, tag: String::new(), pixels: Vec::new(), tries: 0 };
     let fresh = cache::logo_path(&dir, "example.com");
     let old = cache::logo_path(&dir, "old.example");
     let ahead = cache::site_path(&dir, "ahead.example");
@@ -252,8 +350,12 @@ fn entries_no_longer_looked_up_are_deleted() {
     bytes[..8].copy_from_slice(b"MALMPIC1");
     std::fs::create_dir_all(before.parent().expect("its folder")).expect("a folder");
     std::fs::write(&before, &bytes).expect("written");
+    // A recent entry of the version just before (no failures in a row): still read, kept.
+    let v2 = cache::site_path(&dir, "v2.example");
+    std::fs::write(&v2, entry_v2(2, now - 60, "", &[])).expect("written");
     assert_eq!(cache::purge(&dir, now), 5);
     assert!(fresh.is_file(), "still looked up");
+    assert!(v2.is_file(), "the version before is still read");
     assert!(!old.exists() && !ahead.exists() && !photo.exists() && !damaged.exists());
     assert!(!before.exists(), "an older version");
     assert!(writing.is_file(), "a file being written is left alone");
@@ -396,7 +498,7 @@ fn the_sources_come_in_order_each_with_its_switch() {
     // "Other contacts" last.
     assert_eq!(keys(&s, "zoe@example.com", true), [own.clone(), dir.clone(), gravatar.clone(), logo.clone(), site.clone(), other.clone()]);
     assert_eq!(keys(&s, "zoe@example.com", false), [own.clone(), dir.clone(), other.clone()], "the internet not allowed");
-    assert_eq!(s.sources("zoe@example.com", true, now)[4].1, "3", "a website icon looked up the new way");
+    assert_eq!(s.sources("zoe@example.com", true, now)[4].1, "4", "a website icon looked up the new way");
     assert_eq!(s.sources("zoe@example.com", true, now)[0].1, "t-own", "a contact's tag");
     // Each switch leaves its source out.
     s.set_choice(SenderPictures { contacts: false, gravatar: false, ..SenderPictures::default() });
@@ -430,8 +532,8 @@ fn public_mail_services_keep_their_initials() {
 fn forgetting_all_pictures_deletes_them_only() {
     let dir = scratch("forget");
     let mut s = Senders::new(dir.clone(), SenderPictures::default());
-    let picture = Entry { kind: Kind::Picture, at: 1_800_000_000, tag: String::new(), pixels: vec![9; (SIDE * SIDE * 4) as usize] };
-    let none = Entry { kind: Kind::None, at: 1_800_000_000, tag: String::new(), pixels: Vec::new() };
+    let picture = Entry { kind: Kind::Picture, at: 1_800_000_000, tag: String::new(), pixels: vec![9; (SIDE * SIDE * 4) as usize], tries: 0 };
+    let none = Entry { kind: Kind::None, at: 1_800_000_000, tag: String::new(), pixels: Vec::new(), tries: 0 };
     cache::write(&cache::logo_path(&dir, "example.com"), &dir, &picture).expect("written");
     cache::write(&cache::gravatar_path(&dir, "zoe@example.com"), &dir, &picture).expect("written");
     cache::write(&cache::site_path(&dir, "example.com"), &dir, &none).expect("written");
@@ -569,11 +671,25 @@ fn a_transparent_edge_keeps_its_colour_when_scaled() {
     assert!(edge > 0, "its edge, partly transparent");
 }
 
-/// A picture of one colour, `w` by `h`, as a file of `format`.
-fn plain(w: u32, h: u32, colour: [u8; 4], format: image::ImageFormat) -> Vec<u8> {
+/// A picture, as a file of `format`.
+fn file(picture: image::RgbaImage, format: image::ImageFormat) -> Vec<u8> {
     let mut out = Vec::new();
-    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(w, h, image::Rgba(colour))).write_to(&mut Cursor::new(&mut out), format).expect("a picture");
+    image::DynamicImage::ImageRgba8(picture).write_to(&mut Cursor::new(&mut out), format).expect("a picture");
     out
+}
+
+/// A picture of one colour, `w` by `h`, as a file of `format`.
+fn one_colour(w: u32, h: u32, colour: [u8; 4], format: image::ImageFormat) -> Vec<u8> {
+    file(image::RgbaImage::from_pixel(w, h, image::Rgba(colour)), format)
+}
+
+/// A picture of one colour with a black mark (a sixteenth of its middle square, in that square's
+/// lower right quarter, away from its middle), `w` by `h`, as a file of `format`: an icon.
+fn marked(w: u32, h: u32, colour: [u8; 4], format: image::ImageFormat) -> Vec<u8> {
+    let s = w.min(h);
+    let (x0, y0) = (w / 2 + s / 4, h / 2 + s / 4);
+    let mark = |x: u32, y: u32| (x0..x0 + s / 4).contains(&x) && (y0..y0 + s / 4).contains(&y);
+    file(image::RgbaImage::from_fn(w, h, |x, y| image::Rgba(if mark(x, y) { [0, 0, 0, 255] } else { colour })), format)
 }
 
 #[test]
@@ -583,32 +699,190 @@ fn a_website_icon_is_drawn_on_transparency_in_its_disc() {
         [px[i], px[i + 1], px[i + 2], px[i + 3]]
     };
     // A small icon: twice its size in the middle, transparent around it.
-    let px = icon_pixels(&plain(16, 16, [255, 0, 0, 255], image::ImageFormat::Png)).expect("an icon");
+    let px = icon_pixels(&marked(16, 16, [255, 0, 0, 255], image::ImageFormat::Png)).expect("an icon");
     assert_eq!(px.len(), (SIDE * SIDE * 4) as usize);
     assert_eq!(at(&px, SIDE / 2, SIDE / 2), [255, 0, 0, 255]);
     assert_eq!(at(&px, SIDE / 2, 20)[3], 0, "transparent around it");
     assert_eq!(at(&px, 0, 0)[3], 0, "cut to a disc");
     // A favicon.ico.
-    let px = icon_pixels(&plain(32, 32, [0, 128, 0, 255], image::ImageFormat::Ico)).expect("an ICO");
+    let px = icon_pixels(&marked(32, 32, [0, 128, 0, 255], image::ImageFormat::Ico)).expect("an ICO");
     assert_eq!(at(&px, SIDE / 2, SIDE / 2), [0, 128, 0, 255]);
     // A large one fills the disc, its middle square kept.
-    let px = icon_pixels(&plain(200, 100, [0, 0, 255, 255], image::ImageFormat::Png)).expect("a large icon");
+    let px = icon_pixels(&marked(200, 100, [0, 0, 255, 255], image::ImageFormat::Png)).expect("a large icon");
     assert_eq!(at(&px, SIDE / 2, 4), [0, 0, 255, 255]);
     // Too small, not a picture MailALM takes, not a picture.
-    assert!(icon_pixels(&plain(4, 4, [0, 0, 0, 255], image::ImageFormat::Png)).is_none());
-    assert!(icon_pixels(&plain(16, 16, [0, 0, 0, 255], image::ImageFormat::Bmp)).is_none(), "no BMP");
+    assert!(icon_pixels(&marked(4, 4, [255, 0, 0, 255], image::ImageFormat::Png)).is_none());
+    assert!(icon_pixels(&marked(16, 16, [255, 0, 0, 255], image::ImageFormat::Bmp)).is_none(), "no BMP");
     assert!(icon_pixels(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none(), "an SVG that draws nothing");
     // An SVG served as an icon (as a maker's `/favicon`): drawn by the BIMI logos' reader, filling the disc.
     let maker = br##"<?xml version="1.0" encoding="utf-8"?><!-- Generator: Adobe Illustrator -->
 <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144" xml:space="preserve">
 <style type="text/css">.st0{fill-rule:evenodd;clip-rule:evenodd;fill:#27348B;}</style>
-<path class="st0" d="M0,0v144h144V0H0z M100,40h20v20h-20z"/></svg>"##;
+<path class="st0" d="M0,0v144h144V0H0z M40,40h64v64h-64z"/></svg>"##;
     let px = icon_pixels(maker).expect("an SVG icon");
     assert_eq!(at(&px, 20, SIDE / 2), [0x27, 0x34, 0x8b, 255], "its colour from the style sheet");
-    assert_eq!(at(&px, SIDE * 110 / 144, SIDE * 50 / 144)[3], 0, "the hole of the even-odd rule, transparent");
+    assert_eq!(at(&px, SIDE / 2, SIDE / 2)[3], 0, "the hole of the even-odd rule, transparent");
     assert_eq!(at(&px, 0, 0)[3], 0, "cut to a disc");
     assert!(icon_pixels(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><script>alert(1)</script></svg>").is_none(), "a script draws nothing");
     assert!(icon_pixels(b"<html></html>").is_none());
+}
+
+/// A website icon of a single colour filling its square says nothing of the sender: none.
+#[test]
+fn a_plain_square_is_no_icon() {
+    let white = [255, 255, 255, 255];
+    // The site seen: a 32-pixel favicon, all white, drawn at twice its size.
+    assert!(icon_pixels(&one_colour(32, 32, white, image::ImageFormat::Ico)).is_none(), "a white favicon.ico");
+    assert!(icon_pixels(&one_colour(64, 64, white, image::ImageFormat::Png)).is_none(), "a white square");
+    assert!(icon_pixels(&one_colour(180, 180, [0, 51, 153, 255], image::ImageFormat::Png)).is_none(), "an apple-touch-icon of one colour");
+    assert!(icon_pixels(&one_colour(48, 48, white, image::ImageFormat::Jpeg)).is_none(), "a JPEG, its noise within the tolerance");
+    // Nearly one colour: a gradient too faint to see, a speck of another colour.
+    let faint = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba([240 + ((x + y) % 16) as u8, 240, 240, 255]));
+    assert!(icon_pixels(&file(faint, image::ImageFormat::Png)).is_none(), "a faint gradient");
+    let speck = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba(if x < 4 && y < 4 { [255, 0, 0, 255] } else { white }));
+    assert!(icon_pixels(&file(speck, image::ImageFormat::Png)).is_none(), "a speck of 0.4 %");
+    // A square of one colour with its corners rounded, transparent around them.
+    let rounded = image::RgbaImage::from_fn(64, 64, |x, y| {
+        let (dx, dy) = (x.min(63 - x), y.min(63 - y));
+        let corner = dx < 8 && dy < 8 && (8 - dx) * (8 - dx) + (8 - dy) * (8 - dy) > 64;
+        image::Rgba(if corner { [0, 0, 0, 0] } else { white })
+    });
+    assert!(icon_pixels(&file(rounded, image::ImageFormat::Png)).is_none(), "rounded corners");
+    // Nothing to see.
+    assert!(icon_pixels(&one_colour(32, 32, [255, 0, 0, 0], image::ImageFormat::Png)).is_none(), "all transparent");
+    // An SVG that fills its square with one colour, but for a hole of 2 %.
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 144"><path fill-rule="evenodd" fill="#27348B" d="M0,0v144h144V0H0z M100,40h20v20h-20z"/></svg>"##;
+    assert!(icon_pixels(svg).is_none(), "an SVG square of one colour");
+    // Only a website's icon is judged so: a BIMI logo, a contact's photo or a Gravatar picture
+    // of one colour is kept.
+    assert!(logo_pixels(svg).is_some(), "a BIMI logo");
+    assert!(photo_pixels(&one_colour(64, 64, white, image::ImageFormat::Png)).is_some(), "a photo");
+}
+
+/// A shape of one colour on transparency is an icon (a monochrome logo, a letter); so is a square
+/// with a mark of another colour, or with a glyph cut out of it.
+#[test]
+fn a_shape_or_a_square_with_a_mark_is_an_icon() {
+    let at = |px: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * SIDE + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    // A black ring on transparency (a monochrome logo).
+    let ring = image::RgbaImage::from_fn(64, 64, |x, y| {
+        let (dx, dy) = (x as i32 - 32, y as i32 - 32);
+        let d = dx * dx + dy * dy;
+        image::Rgba(if (14 * 14..=28 * 28).contains(&d) { [0, 0, 0, 255] } else { [0, 0, 0, 0] })
+    });
+    let px = icon_pixels(&file(ring, image::ImageFormat::Png)).expect("a ring");
+    assert_eq!(at(&px, SIDE / 2, SIDE / 2)[3], 0, "its middle transparent");
+    // A white letter on transparency: white as the square seen, but a shape.
+    let letter = image::RgbaImage::from_fn(32, 32, |x, y| image::Rgba(if (4..10).contains(&x) || (22..28).contains(&x) || (14..18).contains(&y) { [255, 255, 255, 255] } else { [0, 0, 0, 0] }));
+    assert!(icon_pixels(&file(letter, image::ImageFormat::Png)).is_some(), "a white H");
+    // A colour square with a glyph cut out of it (a fifth of it transparent).
+    let cut = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba(if (18..46).contains(&x) && (18..46).contains(&y) { [0, 0, 0, 0] } else { [0, 51, 153, 255] }));
+    assert!(icon_pixels(&file(cut, image::ImageFormat::Png)).is_some(), "a cut-out glyph");
+    // A white square with a small coloured logo (3 % of it).
+    let logo = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba(if (28..39).contains(&x) && (28..39).contains(&y) { [200, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    let px = icon_pixels(&file(logo, image::ImageFormat::Png)).expect("a logo on white");
+    assert_eq!(at(&px, SIDE / 2, SIDE / 2), [200, 0, 0, 255]);
+    // Two colours, half and half.
+    let halves = image::RgbaImage::from_fn(16, 16, |x, _| image::Rgba(if x < 8 { [255, 255, 255, 255] } else { [0, 128, 0, 255] }));
+    assert!(icon_pixels(&file(halves, image::ImageFormat::Png)).is_some(), "two colours");
+}
+
+/// What a fake website answers, by `host` and `path` (`/` for its home page), and what was asked.
+struct FakeSite {
+    answers: HashMap<(String, String), Result<Option<Vec<u8>>, ()>>,
+    asked: Vec<String>,
+}
+
+impl FakeSite {
+    fn new(answers: Vec<(&str, &str, Result<Option<Vec<u8>>, ()>)>) -> FakeSite {
+        FakeSite { answers: answers.into_iter().map(|(h, p, a)| ((h.to_owned(), p.to_owned()), a)).collect(), asked: Vec::new() }
+    }
+
+    /// What `host` answers for `path`: a 404 for what it doesn't have; `Err`, a network failure.
+    fn answer(&mut self, host: &str, path: &str) -> Result<Option<Vec<u8>>, NetError> {
+        self.asked.push(format!("{host}{path}"));
+        match self.answers.get(&(host.to_owned(), path.to_owned())) {
+            Some(Ok(a)) => Ok(a.clone()),
+            Some(Err(())) => Err(NetError::Io("timed out".to_owned())),
+            None => Ok(None),
+        }
+    }
+
+    /// The site's icon looked up with `time` for each name.
+    fn look_up(&mut self, time: Duration) -> (Kind, Vec<u8>) {
+        let site = std::cell::RefCell::new(self);
+        site_icon(
+            "example.com",
+            time,
+            |host: &str, path: &str| site.borrow_mut().answer(host, path),
+            |host: &str| site.borrow_mut().answer(host, "/"),
+        )
+    }
+}
+
+/// A plain icon is passed over: the next path, the `www.` name, the home page's icons; only
+/// when every one is plain, none (the initials).
+#[test]
+fn a_plain_icon_is_passed_over_for_the_next() {
+    let white = one_colour(32, 32, [255, 255, 255, 255], image::ImageFormat::Ico);
+    let colour = marked(32, 32, [0, 51, 153, 255], image::ImageFormat::Png);
+    let page = br#"<html><head><link rel="icon" href="/brand.png"></head>"#.to_vec();
+    // The favicon.ico white, the icon the home page declares in colour (as eM Client shows it).
+    let mut site = FakeSite::new(vec![
+        ("example.com", "/favicon.ico", Ok(Some(white.clone()))),
+        ("example.com", "/", Ok(Some(page.clone()))),
+        ("example.com", "/brand.png", Ok(Some(colour.clone()))),
+    ]);
+    let (kind, px) = site.look_up(NAME_TIME);
+    assert_eq!(kind, Kind::Picture);
+    assert_eq!(px, icon_pixels(&colour).expect("the colour icon"));
+    assert_eq!(site.asked, ["example.com/apple-touch-icon.png", "example.com/favicon.ico", "example.com/", "example.com/brand.png"]);
+    // White at the site, in colour at its `www.` name.
+    let mut site = FakeSite::new(vec![
+        ("example.com", "/apple-touch-icon.png", Ok(Some(white.clone()))),
+        ("example.com", "/favicon.ico", Ok(Some(white.clone()))),
+        ("www.example.com", "/apple-touch-icon.png", Ok(Some(colour.clone()))),
+    ]);
+    assert_eq!(site.look_up(NAME_TIME).0, Kind::Picture);
+    assert_eq!(site.asked.last().map(String::as_str), Some("www.example.com/apple-touch-icon.png"));
+    // Every one plain: none, after every candidate was asked.
+    let mut site = FakeSite::new(vec![
+        ("example.com", "/favicon.ico", Ok(Some(white.clone()))),
+        ("example.com", "/", Ok(Some(page.clone()))),
+        ("example.com", "/brand.png", Ok(Some(white.clone()))),
+        ("www.example.com", "/favicon.ico", Ok(Some(white.clone()))),
+    ]);
+    assert_eq!(site.look_up(NAME_TIME), (Kind::None, Vec::new()));
+    assert_eq!(site.asked.len(), 7, "{:?}", site.asked);
+}
+
+/// Each name has its own time; a lookup that ran out of it on a name, or that no name answered,
+/// failed (tried again in 10 minutes), rather than found none.
+#[test]
+fn a_site_lookup_out_of_time_failed_rather_than_found_none() {
+    // No time at all: nothing asked, failed.
+    let mut site = FakeSite::new(Vec::new());
+    assert_eq!(site.look_up(Duration::ZERO).0, Kind::Failed);
+    assert!(site.asked.is_empty());
+    // Every candidate answered without a picture: none.
+    let mut site = FakeSite::new(Vec::new());
+    assert_eq!(site.look_up(NAME_TIME).0, Kind::None);
+    assert_eq!(site.asked.len(), 6, "two icons and the home page, on each name");
+    // The site doesn't answer, its `www.` name has nothing: none, as before.
+    let mut site = FakeSite::new(vec![
+        ("example.com", "/apple-touch-icon.png", Err(())),
+        ("example.com", "/favicon.ico", Err(())),
+        ("example.com", "/", Err(())),
+    ]);
+    assert_eq!(site.look_up(NAME_TIME).0, Kind::None);
+    // Neither answers: failed.
+    type Answer = (&'static str, &'static str, Result<Option<Vec<u8>>, ()>);
+    let down = |host: &'static str| -> [Answer; 3] { [(host, "/apple-touch-icon.png", Err(())), (host, "/favicon.ico", Err(())), (host, "/", Err(()))] };
+    let mut site = FakeSite::new(down("example.com").into_iter().chain(down("www.example.com")).collect());
+    assert_eq!(site.look_up(NAME_TIME).0, Kind::Failed);
 }
 
 #[test]

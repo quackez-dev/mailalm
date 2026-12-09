@@ -460,15 +460,18 @@ clic.
     résolveur de Windows (`DnsQuery_W`) ; logo SVG `https://` de 32 Ko au plus, sans cookie ni `Referer`, lu par le
     lecteur SVG de MailALM (sous-ensemble plafonné : ni script, ni texte, ni image, ni référence externe ; coût de
     dessin plafonné pour tout le logo, au-delà le logo est refusé).
-  - Délais : 15 s par téléchargement (redirections comprises, vérifié à chaque lecture et écriture), 40 s par
-    recherche ; deux files, 3 recherches Internet et 2 lectures locales (photos de contacts) à la fois. Couper une
-    source abandonne ses recherches en attente ; « Oublier » et l'interrupteur général empêchent une recherche en
-    cours d'écrire.
+  - Délais : 15 s par téléchargement (redirections comprises, vérifié à chaque lecture et écriture), 90 s par
+    nom demandé (le site, puis `www.` ; le domaine d'un logo), et non plus 40 s pour toute la recherche ; deux
+    files, 3 recherches Internet et 2 lectures locales (photos de contacts) à la fois. Couper une source
+    abandonne ses recherches en attente ; « Oublier » et l'interrupteur général empêchent une recherche en cours
+    d'écrire.
   - **Recherche de personnes** (destinataires tapés) : seulement les images déjà dans le cache ; rien n'est demandé
     à Internet pendant la frappe (décision du 2026-12-09).
-  - Cache sur le PC : 7 jours, 1 jour après un échec ; les fichiers de plus de 30 jours, datés dans le futur ou
-    illisibles sont effacés au démarrage. « Oublier toutes les images » l'efface. Désactivable dans Réglages,
-    Sécurité (activé par défaut) : rien n'est alors cherché, affiché ni écrit.
+  - Cache sur le PC : 7 jours ; après un échec, 10 minutes, puis 1 heure, puis 1 jour (échecs de suite gardés
+    dans l'entrée) ; une icône de site d'une seule couleur qui remplit son carré compte pour aucune ; les
+    fichiers de plus de 30 jours, datés dans le futur ou illisibles sont effacés au démarrage. « Oublier toutes
+    les images » l'efface. Désactivable dans Réglages, Sécurité (activé par défaut) : rien n'est alors cherché,
+    affiché ni écrit.
 - **Désabonnement en un clic** (S4) : par `List-Unsubscribe-Post` (RFC 8058) ou par courriel, après
   confirmation. Un lien de désabonnement web n'est jamais suivi automatiquement : il s'ouvre dans le navigateur,
   après confirmation, comme tout lien. La confirmation d'un désabonnement par courriel montre l'expéditeur, le

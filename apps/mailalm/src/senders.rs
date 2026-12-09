@@ -19,7 +19,8 @@
 //!    (`<link rel="icon">`, read from the page's first 512 KB, never shown nor run), only on the
 //!    same site, never on another domain; PNG, JPEG, GIF or ICO, or an SVG read and drawn by the
 //!    same capped reader as a BIMI logo (the user's choice of 2026-12-08), on a transparent
-//!    background;
+//!    background; an icon of a single colour filling its square (a white square: [`plain`])
+//!    counts as none, and the next is tried (the user's choice of 2026-12-09);
 //!    never for a public mail service (gmail.com, outlook.com, videotron.ca…), whose senders keep
 //!    their initials;
 //! 5. the photo of the sender in Gmail's "Other contacts" (people the user wrote to), asked as 1.
@@ -51,12 +52,15 @@
 //!
 //! Every picture is cut to a disc of [`SIDE`] pixels (what it leaves transparent stays so: the
 //! line behind shows through, as in eM Client, the user's choice of 2026-12-09), kept on disk
-//! with its date (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed;
-//! deleted once a session when not looked up again for 30 days. "Forget all pictures" deletes
-//! them. The lookups run on threads of their own, in two lanes: the internet's, [`MAX_RUNNING`]
-//! at a time, each lookup ending within [`LOOKUP_TIME`] (and each request within its own 15 s);
-//! the user's accounts' and the disk's, [`MAX_RUNNING_LOCAL`] at a time, which slow websites
-//! can't hold up. The window is woken when one ends.
+//! with its date (`senders/cache.rs`): looked for again after 7 days; when the lookup failed,
+//! after 10 minutes, then an hour, then a day (the failures in a row kept with the entry, the
+//! user's choice of 2026-12-09); deleted once a session when not looked up again for 30 days.
+//! "Forget all pictures" deletes them. The lookups run on threads of their own, in two lanes:
+//! the internet's, [`MAX_RUNNING`] at a time, each request within its own 15 s and each name a
+//! lookup asks (a website's, its `www.` name's; a logo's domain) within [`NAME_TIME`], so a
+//! lookup ends within minutes whatever the sites do; the user's accounts' and the disk's,
+//! [`MAX_RUNNING_LOCAL`] at a time, which slow websites can't hold up. The window is woken when
+//! one ends.
 
 mod bimi;
 mod cache;
@@ -93,9 +97,14 @@ const MAX_RUNNING: usize = 3;
 /// The lookups of the user's accounts and of the disk running at once (a contact's photo, a
 /// picture kept): a lane of their own, which slow websites can't hold up.
 const MAX_RUNNING_LOCAL: usize = 2;
-/// How long one lookup from the internet may go on: no request starts after it (one under way
-/// ends within its own time, 15 s).
-const LOOKUP_TIME: Duration = Duration::from_secs(40);
+/// How long the requests to one name may go on in a lookup from the internet, from its first:
+/// a website's name (its two icons, its home page, the icons the page declares: at most six
+/// requests of 15 s each), or a logo's domain (its DNS questions, then its logo). No request to
+/// that name starts after it (one under way ends within its own 15 s). Each name has its own:
+/// a slow first sync sharing the network no longer makes a website's lookup fail because its
+/// whole chain took longer than one budget, yet a lookup can't go on for good nor hold the
+/// internet's lane ([`MAX_RUNNING`]): a website's ends within about 2 × (90 + 15) s.
+const NAME_TIME: Duration = Duration::from_secs(90);
 /// The largest contact photo taken.
 const MAX_PHOTO_BYTES: usize = 4 << 20;
 /// The largest picture decoded, in pixels on a side.
@@ -112,8 +121,20 @@ const MIN_ICON: u32 = 8;
 /// What is asked of a sender's website, in this order (then the icons its home page declares).
 const SITE_ICONS: [&str; 2] = ["/apple-touch-icon.png", "/favicon.ico"];
 /// The tag of a website's icon in the cache: a lookup made before `www.`, the home page's
-/// icons and SVG icons were tried (no tag, or an older one) is made again.
-const SITE_LOOKUP: &str = "3";
+/// icons and SVG icons were tried, or before an icon of one colour was passed over ([`plain`]),
+/// (no tag, or an older one) is made again.
+const SITE_LOOKUP: &str = "4";
+/// An icon is of one colour ([`plain`]) when at least this share of its solid pixels, in
+/// percent, are within [`PLAIN_NEAR`] of its main colour (a mark of a few pixels doesn't make it
+/// an icon)…
+const PLAIN_SHARE: usize = 98;
+/// …each of red, green and blue at most this far from it (a JPEG's noise, a gradient too faint
+/// to see)…
+const PLAIN_NEAR: u8 = 24;
+/// …and those solid pixels cover at least this share of its square, in percent: a shape of one
+/// colour on transparency (a monochrome logo, a letter) is an icon; a square of one colour,
+/// whole or with its corners rounded, isn't.
+const PLAIN_COVER: usize = 90;
 /// How often the pictures kept on disk are counted again while Settings shows them.
 const KEPT_EVERY: Duration = Duration::from_secs(5);
 
@@ -836,7 +857,7 @@ fn run(job: Job, now: i64, gate: &Gate, epoch: u64) -> (Key, Got) {
     match job {
         Job::Cached { key, path, tag } => {
             let got = match cache::read(&path) {
-                Some(e) if e.tag == tag && cache::fresh(e.kind, e.at, now) => from_entry(e),
+                Some(e) if e.tag == tag && cache::fresh(&e, now) => from_entry(e),
                 _ => Got::Ask,
             };
             (key, got)
@@ -848,44 +869,50 @@ fn run(job: Job, now: i64, gate: &Gate, epoch: u64) -> (Key, Got) {
                 Err(_) => (Kind::Failed, Vec::new()),
             };
             let old = cache::read(&path);
-            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now), gate, epoch))
+            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels, tries: 0 }, now), gate, epoch))
         }
         Job::Kept { key, path, tag } => {
             let got = match cache::read(&path) {
-                Some(e) if e.tag == tag && cache::fresh(e.kind, e.at, now) => from_entry(e),
+                Some(e) if e.tag == tag && cache::fresh(&e, now) => from_entry(e),
                 _ => Got::Nothing(now),
             };
             (key, got)
         }
         Job::Web { key, path, within, tag } => {
             let old = cache::read(&path).filter(|e| e.tag == tag);
-            if let Some(e) = old.clone().filter(|e| cache::fresh(e.kind, e.at, now)) {
+            if let Some(e) = old.clone().filter(|e| cache::fresh(e, now)) {
                 return (key, from_entry(e));
             }
-            let until = Instant::now().checked_add(LOOKUP_TIME).unwrap_or_else(Instant::now);
             let (kind, pixels) = match &key {
-                Key::Domain(domain) => look_up_logo(domain, until),
+                Key::Domain(domain) => look_up_logo(domain, Instant::now().checked_add(NAME_TIME).unwrap_or_else(Instant::now)),
                 Key::Gravatar(address) => look_up_gravatar(address),
-                Key::Site(domain) => look_up_site(domain, until),
+                Key::Site(domain) => look_up_site(domain),
                 Key::Contact(..) => (Kind::None, Vec::new()),
             };
-            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now), gate, epoch))
+            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels, tries: 0 }, now), gate, epoch))
         }
     }
 }
 
-/// What is kept after a lookup: what it found; but when it failed, the picture found before (for
-/// the same tag) rather than nothing, looked for again in a day.
+/// What is kept after a lookup: what it found, the failures in a row back to none when it found
+/// a picture or that there is none. When it failed, one failure more ([`cache::retry_after`]:
+/// tried again after 10 minutes, then an hour, then a day); and the picture found before (for
+/// the same tag) rather than nothing, kept until then.
 pub(crate) fn settled(old: Option<Entry>, new: Entry, now: i64) -> Entry {
+    if new.kind != Kind::Failed {
+        return Entry { tries: 0, ..new };
+    }
+    let old = old.filter(|o| o.tag == new.tag);
+    let tries = old.as_ref().map_or(0, |o| o.tries).saturating_add(1);
     match old {
-        Some(o) if new.kind == Kind::Failed && o.kind == Kind::Picture && o.tag == new.tag => Entry { at: now - cache::KEEP + cache::RETRY, ..o },
-        _ => new,
+        Some(o) if o.kind == Kind::Picture => Entry { at: now - cache::KEEP + cache::retry_after(tries), tries, ..o },
+        _ => Entry { tries, ..new },
     }
 }
 
 /// What an entry gives: its picture or none, and when to look again.
 fn from_entry(e: Entry) -> Got {
-    let again_at = e.at + if e.kind == Kind::Failed { cache::RETRY } else { cache::KEEP };
+    let again_at = e.at + cache::lasts(e.kind, e.tries);
     match e.kind {
         Kind::Picture => Got::Picture(e.pixels, again_at),
         Kind::None | Kind::Failed => Got::Nothing(again_at),
@@ -940,11 +967,32 @@ fn look_up_gravatar(address: &str) -> (Kind, Vec<u8>) {
 
 /// A website's icon, on the site itself, then on its `www.` name: [`SITE_ICONS`] asked in turn,
 /// then the icons its home page declares on the same site ([`site::declared_icons`]); the first
-/// that is a picture MailALM takes is kept. None when none is; failed (tried again sooner) when
-/// neither name answered, or when `until` came before a picture did (no request starts after it).
-fn look_up_site(domain: &str, until: Instant) -> (Kind, Vec<u8>) {
-    let late = || Instant::now() >= until;
+/// that is a picture MailALM takes ([`icon_pixels`]: one of a single colour is passed over) is
+/// kept. Each name within its own [`NAME_TIME`].
+fn look_up_site(domain: &str) -> (Kind, Vec<u8>) {
+    site_icon(
+        domain,
+        NAME_TIME,
+        |host: &str, path: &str| mailalm_net::fetch_site_icon_on(domain, host, path),
+        |host: &str| mailalm_net::fetch_site_page(domain, host),
+    )
+}
+
+/// [`look_up_site`], asking `icon(host, path)` for an icon and `page(host)` for a home page.
+/// Each name (the site, then its `www.` name) has `time` from its first request: no request to
+/// it starts after that (one under way ends within its own time), and the next name is asked.
+/// None when every candidate answered without a picture MailALM takes; failed (tried again
+/// sooner) when neither name answered, or when a name ran out of its time before a picture came
+/// (not everything was asked: nothing found isn't a none).
+fn site_icon(
+    domain: &str,
+    time: Duration,
+    mut icon: impl FnMut(&str, &str) -> Result<Option<Vec<u8>>, NetError>,
+    mut page: impl FnMut(&str) -> Result<Option<Vec<u8>>, NetError>,
+) -> (Kind, Vec<u8>) {
     let mut answered = false;
+    // A name ran out of its time: some candidate wasn't asked.
+    let mut cut = false;
     // What one answer says: a picture, or whether the site answered at all.
     let mut take = |got: Result<Option<Vec<u8>>, NetError>| -> Option<Vec<u8>> {
         match got {
@@ -959,46 +1007,56 @@ fn look_up_site(domain: &str, until: Instant) -> (Kind, Vec<u8>) {
             Err(_) => None,
         }
     };
-    for host in [domain.to_owned(), format!("www.{domain}")] {
+    'names: for host in [domain.to_owned(), format!("www.{domain}")] {
+        let until = Instant::now().checked_add(time).unwrap_or_else(Instant::now);
+        let late = || Instant::now() >= until;
         for path in SITE_ICONS {
             if late() {
-                return (Kind::Failed, Vec::new());
+                cut = true;
+                continue 'names;
             }
-            if let Some(p) = take(mailalm_net::fetch_site_icon_on(domain, &host, path)) {
+            if let Some(p) = take(icon(host.as_str(), path)) {
                 return (Kind::Picture, p);
             }
         }
         if late() {
-            return (Kind::Failed, Vec::new());
+            cut = true;
+            continue;
         }
-        let page = match mailalm_net::fetch_site_page(domain, &host) {
-            Ok(Some(page)) => {
+        let home = match page(host.as_str()) {
+            Ok(Some(home)) => {
                 let _ = take(Ok(None));
-                page
+                home
             }
             other => {
                 let _ = take(other.map(|_| None));
                 continue;
             }
         };
-        for icon in site::declared_icons(&page, domain, &host) {
+        for declared in site::declared_icons(&home, domain, &host) {
             if late() {
-                return (Kind::Failed, Vec::new());
+                cut = true;
+                continue 'names;
             }
-            if let Some(p) = take(mailalm_net::fetch_site_icon_on(domain, &icon.host, &icon.path)) {
+            if let Some(p) = take(icon(declared.host.as_str(), declared.path.as_str())) {
                 return (Kind::Picture, p);
             }
         }
     }
-    if answered { (Kind::None, Vec::new()) } else { (Kind::Failed, Vec::new()) }
+    if answered && !cut { (Kind::None, Vec::new()) } else { (Kind::Failed, Vec::new()) }
+}
+
+/// An SVG read and drawn on [`SIDE`] pixels, transparent where it draws nothing (not cut yet).
+fn drawn_svg(svg: &[u8]) -> Option<Vec<u8>> {
+    let logo = crate::svg::parse(svg).ok()?;
+    let drawn = crate::svg::render(&logo, SIDE)?;
+    (drawn.len() == (SIDE * SIDE * 4) as usize).then_some(drawn)
 }
 
 /// A BIMI logo's pixels: the SVG read and drawn on [`SIDE`] pixels, transparent where it draws
-/// nothing, cut to a disc.
+/// nothing, cut to a disc. A logo of one colour is kept (BIMI's own checks stand behind it).
 pub(crate) fn logo_pixels(svg: &[u8]) -> Option<Vec<u8>> {
-    let logo = crate::svg::parse(svg).ok()?;
-    let drawn = crate::svg::render(&logo, SIDE)?;
-    (drawn.len() == (SIDE * SIDE * 4) as usize).then(|| disc(drawn))
+    drawn_svg(svg).map(disc)
 }
 
 /// `picture` scaled to `w` × `h` pixels, RGBA with straight alpha. A picture with transparency
@@ -1062,29 +1120,72 @@ pub(crate) fn photo_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
 /// A raster one of [`SIDE`] pixels or more (an `apple-touch-icon`, made to fill a rounded square) fills the disc, its middle square scaled
 /// down; a smaller one (a `favicon.ico`, often 16 or 32 pixels) is drawn at most twice its size,
 /// in the middle, within [`INNER`] pixels (the square the disc holds whole), rather than blown up
-/// into a blur. Smaller than [`MIN_ICON`] pixels: none.
+/// into a blur. Smaller than [`MIN_ICON`] pixels: none. Of a single colour filling its square
+/// ([`plain`], what is shown of it: a white square, a 32-pixel favicon of one colour): none, so
+/// that the next candidate is tried (the user's choice of 2026-12-09; a Gravatar picture, a
+/// contact's photo and a BIMI logo are never judged so).
 pub(crate) fn icon_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
     let formats = [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::Gif, image::ImageFormat::Ico];
-    let Some(icon) = decoded(bytes, &formats) else { return logo_pixels(bytes) };
+    let Some(icon) = decoded(bytes, &formats) else {
+        return drawn_svg(bytes).filter(|drawn| !plain(drawn)).map(disc);
+    };
     let (w, h) = (icon.width(), icon.height());
     if w.min(h) < MIN_ICON {
         return None;
     }
-    // Transparent around it, and where it is transparent itself: the line behind shows.
-    let mut canvas = image::RgbaImage::new(SIDE, SIDE);
-    if w.min(h) >= SIDE {
+    // What is shown of it, and where.
+    let (shown, x, y) = if w.min(h) >= SIDE {
         let s = w.min(h);
-        let square = scaled(&icon.crop_imm((w - s) / 2, (h - s) / 2, s, s), SIDE, SIDE);
-        image::imageops::replace(&mut canvas, &square, 0, 0);
+        (scaled(&icon.crop_imm((w - s) / 2, (h - s) / 2, s, s), SIDE, SIDE), 0, 0)
     } else {
         let long = w.max(h);
         let target = (long * 2).min(INNER);
         let (nw, nh) = ((w * target / long).max(1), (h * target / long).max(1));
-        let small = scaled(&icon, nw, nh);
-        image::imageops::replace(&mut canvas, &small, i64::from((SIDE - nw) / 2), i64::from((SIDE - nh) / 2));
+        (scaled(&icon, nw, nh), i64::from((SIDE - nw) / 2), i64::from((SIDE - nh) / 2))
+    };
+    if plain(shown.as_raw()) {
+        return None;
     }
+    // Transparent around it, and where it is transparent itself: the line behind shows.
+    let mut canvas = image::RgbaImage::new(SIDE, SIDE);
+    image::imageops::replace(&mut canvas, &shown, x, y);
     let pixels = canvas.into_raw();
     (pixels.len() == (SIDE * SIDE * 4) as usize).then(|| disc(pixels))
+}
+
+/// Whether an icon (`rgba`: its pixels as shown, before the disc, RGBA with straight alpha) is a
+/// plain square rather than a picture: nothing solid in it (no pixel at least half opaque), or
+/// solid pixels covering at least [`PLAIN_COVER`] % of it of which at least [`PLAIN_SHARE`] % are
+/// within [`PLAIN_NEAR`] of its main colour (the most common one, by 16 levels a channel, then
+/// those pixels' mean). A shape of one colour on transparency (a monochrome logo, a letter)
+/// covers less: it is a picture; so is a square with a mark of another colour on it.
+pub(crate) fn plain(rgba: &[u8]) -> bool {
+    let solid = |p: &&[u8]| p[3] >= 128;
+    let bin = |p: &[u8]| (usize::from(p[0] >> 4) << 8) | (usize::from(p[1] >> 4) << 4) | usize::from(p[2] >> 4);
+    let area = rgba.len() / 4;
+    let mut bins = vec![0usize; 1 << 12];
+    let mut count = 0usize;
+    for p in rgba.chunks_exact(4).filter(solid) {
+        bins[bin(p)] += 1;
+        count += 1;
+    }
+    if count == 0 {
+        return true;
+    }
+    if count * 100 < area * PLAIN_COVER {
+        return false;
+    }
+    let main = bins.iter().enumerate().max_by_key(|(_, n)| **n).map_or(0, |(i, _)| i);
+    let (mut sum, mut n) = ([0usize; 3], 0usize);
+    for p in rgba.chunks_exact(4).filter(solid).filter(|p| bin(*p) == main) {
+        for (s, c) in sum.iter_mut().zip(p) {
+            *s += usize::from(*c);
+        }
+        n += 1;
+    }
+    let mean = sum.map(|s| (s / n.max(1)) as u8);
+    let near = rgba.chunks_exact(4).filter(solid).filter(|p| p.iter().zip(mean).all(|(c, m)| c.abs_diff(m) <= PLAIN_NEAR)).count();
+    near * 100 >= count * PLAIN_SHARE
 }
 
 /// Pixels ([`SIDE`]², RGBA) cut to the disc that fills them, its edge smoothed.
