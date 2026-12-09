@@ -384,3 +384,23 @@ fn loops_wait_for_the_first_timer_due() {
     assert_eq!(wait_until_due(start, &[(start, secs(3600))]), MAX_WAIT);
     assert_eq!(wait_until_due(start, &[]), MAX_WAIT);
 }
+
+/// A worker stopping answers what it will not do, the oldest first: the message to send comes
+/// back whole, the draft's window and a tracked rule change hear of it; a sync needs no answer.
+#[test]
+fn a_stopping_worker_answers_what_it_will_not_do() {
+    let w = Fake::new("stopping");
+    let (tx, rx) = mpsc::channel::<Command>();
+    let message = mailalm_mime::Outgoing { from: Person { name: String::new(), address: "alex@example.com".into() }, subject: "Plan".into(), ..Default::default() };
+    // Queued behind a sync: the newest first, as the workers queue them.
+    let queued = vec![Command::SaveDraft { compose: 4, message: Box::new(message.clone()), replace: None }, Command::SyncAll, Command::Send(Box::new(message.clone()))];
+    tx.send(Command::Rules(RuleCommand::Tracked { ticket: 9, command: Box::new(RuleCommand::List) })).expect("send");
+    tx.send(Command::View("INBOX".into())).expect("send");
+    answer_unserved(&w, queued, &rx);
+    let told = w.told();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(matches!(&told[0], Event::SendFailed { message: m, text, .. } if **m == message && text.contains("not sent")));
+    assert!(matches!(&told[1], Event::Draft { compose: 4, result: Err(_), .. }));
+    assert!(matches!(&told[2], Event::RuleDone { ticket: 9, result: Err(_), .. }));
+    assert!(not_done(AccountId(1), Command::Open { folder: "INBOX".into(), uid: 1 }).is_none());
+}

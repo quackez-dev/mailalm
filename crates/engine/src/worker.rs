@@ -17,6 +17,7 @@ use mailalm_net::{IdleEnd, ImapSession, Mailbox, NetError};
 use mailalm_store::{FolderState, Store};
 
 use crate::local::{self, sort_newest_first};
+use crate::mail_worker::{self, MailWorker};
 use crate::{Command, Event, Link, drafts, Start, Wake, Zones, find, later, rules, secrets, unsubscribe};
 
 mod features;
@@ -76,6 +77,8 @@ pub fn run(account: Account, start: Start) {
         stop: false,
         flushing: false,
         queued: Vec::new(),
+        serving: false,
+        stale: Vec::new(),
     };
     w.show_cache();
     w.pim_show_cache();
@@ -84,6 +87,16 @@ pub fn run(account: Account, start: Start) {
     later::tick(&mut w, &commands);
     let mut clock = Clock::new(Instant::now());
     while !w.stop {
+        // The folders a message sent or a draft saved during the sync changed.
+        while let Some(path) = w.stale.pop() {
+            MailWorker::refresh(&mut w, &path, &commands);
+            if w.stop {
+                break;
+            }
+        }
+        if w.stop {
+            break;
+        }
         let got = match w.queued.pop() {
             Some(c) => Got::Command(c),
             None => w.wait(&commands, &mut clock),
@@ -99,6 +112,9 @@ pub fn run(account: Account, start: Start) {
             later::tick(&mut w, &commands);
         }
     }
+    // What was asked and will not be done is answered: a message to send comes back.
+    let queued = std::mem::take(&mut w.queued);
+    mail_worker::answer_unserved(&w, queued, &commands);
     if let Some(s) = w.session.take() {
         s.logout();
     }
@@ -220,6 +236,11 @@ struct Worker {
     /// Commands taken from the channel during a long sync, to run after it (the oldest last,
     /// taken first).
     queued: Vec<Command>,
+    /// A sync is serving the user ([`Worker::serve_waiting`]): a folder to sync again waits in
+    /// `stale` for the end of the sync.
+    serving: bool,
+    /// Folders to sync once the sync under way is over ([`mail_worker::sync_after`]).
+    stale: Vec<String>,
 }
 
 /// An error as the user reads it. Never contains a password: the network layer never puts one in.
@@ -297,12 +318,14 @@ impl Worker {
     }
 
     /// During a long sync: answers what the user is waiting for right away. Opening a message and
-    /// searching are done now; a change is made in the cache now and sent to the server after the
-    /// sync; the rest waits for the end of the sync. The sync selects its folder again by itself
-    /// (`in_folder`).
+    /// searching are done now; a message is sent and a draft saved or deleted now (never minutes
+    /// behind a first sync), the Sent or Drafts folder synced after the sync; a change is made in
+    /// the cache now and sent to the server after the sync; the rest waits for the end of the
+    /// sync. The sync selects its folder again by itself (`in_folder`).
     /// Returns whether anything was done (the sync then catches up with it).
     fn serve_waiting(&mut self, commands: &Receiver<Command>) -> bool {
         let mut served = false;
+        self.serving = true;
         while let Ok(c) = commands.try_recv() {
             served = true;
             match c {
@@ -312,13 +335,17 @@ impl Worker {
                 Command::Apply(change) => self.apply_local(change),
                 // The calendar and tasks are this computer's: done now.
                 Command::Pim(p) => self.pim(p),
+                Command::Send(message) => self.send_message(*message, commands),
+                Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
+                Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 Command::Stop => {
                     self.stop = true;
-                    return served;
+                    break;
                 }
                 other => self.queued.insert(0, other),
             }
         }
+        self.serving = false;
         served
     }
 
@@ -991,7 +1018,7 @@ impl Worker {
                 None => Err("offline".to_owned()),
             };
             match kept {
-                Ok(()) => self.sync_folder(&sent, commands),
+                Ok(()) => MailWorker::refresh(self, &sent.path, commands),
                 Err(e) => self.error(format!("The message was sent, but no copy could be kept in {}: {e}", sent.name())),
             }
         }

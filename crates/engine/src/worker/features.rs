@@ -13,7 +13,7 @@ use mailalm_net::NetError;
 use mailalm_store::Store;
 
 use super::Worker;
-use crate::mail_worker::{MAX_SERVER_FOLDERS, MAX_SERVER_HITS, MailWorker};
+use crate::mail_worker::{self, MAX_SERVER_FOLDERS, MAX_SERVER_HITS, MailWorker};
 use crate::{Command, Event};
 
 /// The name `MailALM/Snoozed` takes on this server: with its delimiter, under the Inbox when
@@ -84,6 +84,11 @@ impl MailWorker for Worker {
     }
 
     fn refresh(&mut self, path: &str, commands: &Receiver<Command>) {
+        // Asked while a sync serves the user: once it is over, not in the middle of it.
+        if self.serving {
+            mail_worker::sync_after(&mut self.stale, path);
+            return;
+        }
         if let Some(f) = self.folder(path) {
             self.sync_folder(&f, commands);
             self.activity(None);

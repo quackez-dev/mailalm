@@ -72,6 +72,8 @@ pub fn run(account: Account, start: Start) {
         stop: false,
         flushing: false,
         queued: Vec::new(),
+        serving: false,
+        stale: Vec::new(),
         pim: Memo::default(),
     };
     w.show_cache();
@@ -85,6 +87,16 @@ pub fn run(account: Account, start: Start) {
     let mut last_pim = Instant::now();
     let mut last_later = Instant::now();
     while !w.stop {
+        // The folders a message sent or a draft saved during the sync changed.
+        while let Some(path) = w.stale.pop() {
+            crate::mail_worker::MailWorker::refresh(&mut w, &path, &commands);
+            if w.stop {
+                break;
+            }
+        }
+        if w.stop {
+            break;
+        }
         let cmd = match w.queued.pop() {
             Some(c) => Ok(c),
             None => {
@@ -120,6 +132,9 @@ pub fn run(account: Account, start: Start) {
             later::tick(&mut w, &commands);
         }
     }
+    // What was asked and will not be done is answered: a message to send comes back.
+    let queued = std::mem::take(&mut w.queued);
+    crate::mail_worker::answer_unserved(&w, queued, &commands);
 }
 
 struct Outlook {
@@ -141,6 +156,11 @@ struct Outlook {
     stop: bool,
     flushing: bool,
     queued: Vec<Command>,
+    /// A sync is serving the user (`serve_waiting`, `serve_reads`): a folder to sync again waits
+    /// in `stale` for the end of the sync.
+    serving: bool,
+    /// Folders to sync once the sync under way is over ([`crate::mail_worker::sync_after`]).
+    stale: Vec<String>,
     /// The calendars' and tasks' sync (`pim_sync`).
     pim: Memo,
 }
@@ -229,9 +249,14 @@ impl Outlook {
     /// During a long sync: what the user is waiting for is done now (see the IMAP worker).
     fn serve_waiting(&mut self, commands: &Receiver<Command>) -> bool {
         let mut served = false;
+        self.serving = true;
         while let Ok(c) = commands.try_recv() {
             served = true;
             match c {
+                // Sent, or the draft saved or deleted, now: never minutes behind a first sync.
+                Command::Send(message) => self.send_message(*message, commands),
+                Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
+                Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 // A calendar or task change goes into the cache now, to the server after.
                 Command::Pim(p) => {
                     if let Some(later) = pim_sync::take_local(self, p) {
@@ -247,11 +272,12 @@ impl Outlook {
                 Command::Apply(change) => self.apply_local(change),
                 Command::Stop => {
                     self.stop = true;
-                    return served;
+                    break;
                 }
                 other => self.queued.insert(0, other),
             }
         }
+        self.serving = false;
         served
     }
 
@@ -260,8 +286,13 @@ impl Outlook {
     /// or task change waits for the sync's end, so that it never meets the sync halfway. `true`
     /// when MailALM is closing.
     fn serve_reads(&mut self, commands: &Receiver<Command>) -> bool {
+        self.serving = true;
         while let Ok(c) = commands.try_recv() {
             match c {
+                // Mail, not the calendar: sent, or the draft saved or deleted, now.
+                Command::Send(message) => self.send_message(*message, commands),
+                Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
+                Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 Command::Open { folder, uid } => self.open(&folder, uid),
                 // A sender's photo: a read too.
                 Command::Pim(p @ crate::PimCommand::ContactPhoto { .. }) => pim_sync::handle(self, p),
@@ -273,11 +304,12 @@ impl Outlook {
                 Command::Apply(change) => self.apply_local(change),
                 Command::Stop => {
                     self.stop = true;
-                    return true;
+                    break;
                 }
                 other => self.queued.insert(0, other),
             }
         }
+        self.serving = false;
         self.stop
     }
 
@@ -866,7 +898,7 @@ impl Outlook {
         self.emit(Event::Sent { account: self.id, subject: message.subject.clone() });
         // Outlook keeps the copy in Sent Items itself.
         if let Some(sent) = self.folder_with_role(FolderRole::Sent) {
-            self.sync_folder(&sent, commands);
+            crate::mail_worker::MailWorker::refresh(self, &sent.path, commands);
         }
         self.activity(None);
     }

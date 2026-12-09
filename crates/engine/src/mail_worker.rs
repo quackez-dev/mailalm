@@ -9,7 +9,7 @@ use mailalm_model::rules::{Host, Rule};
 use mailalm_model::{AccountId, Change, Folder, FolderRole, Query, Summary};
 use mailalm_store::Store;
 
-use crate::{Command, Event};
+use crate::{Command, Event, LaterCommand, PimCommand, RuleCommand, SenderCommand};
 
 /// The most messages one server search gives (per account).
 pub(crate) const MAX_SERVER_HITS: usize = 200;
@@ -64,6 +64,58 @@ pub(crate) trait MailWorker {
 /// The folder of a role, among the worker's.
 pub(crate) fn folder_with_role<W: MailWorker + ?Sized>(w: &W, role: FolderRole) -> Option<Folder> {
     w.mail_folders().into_iter().find(|f| f.role == role)
+}
+
+/// Keeps `path` to be synced once the sync under way is over (`stale`, each folder once): a
+/// message sent or a draft saved while a sync served the user changed it, and a sync in the
+/// middle of another is not started.
+pub(crate) fn sync_after(stale: &mut Vec<String>, path: &str) {
+    if !stale.iter().any(|p| p == path) {
+        stale.push(path.to_owned());
+    }
+}
+
+/// When a worker stops: every command it will not do is answered, the oldest first (`queued`
+/// keeps the oldest last, as the workers queue them behind a sync; then those still in the
+/// channel). Nothing typed is lost: a message to send comes back ([`Event::SendFailed`]) for the
+/// interface to open again.
+pub(crate) fn answer_unserved<W: MailWorker>(w: &W, queued: Vec<Command>, commands: &Receiver<Command>) {
+    for c in queued.into_iter().rev().chain(commands.try_iter()) {
+        if let Some(e) = not_done(w.who(), c) {
+            w.tell(e);
+        }
+    }
+}
+
+/// What tells the interface that a command was not done because its worker stopped (the
+/// account's settings were changed or it was removed, or MailALM is closing); `None` for what
+/// needs no answer (a sync, a read).
+pub(crate) fn not_done(account: AccountId, c: Command) -> Option<Event> {
+    const STOPPED: &str = "the account stopped before it could be done (its settings were changed, or MailALM was closing).";
+    let error = |what: &str| Some(Event::Error { account, text: format!("{what} was not done: {STOPPED}") });
+    match c {
+        Command::Send(message) => Some(Event::SendFailed { account, text: format!("The message was not sent: {STOPPED}"), message }),
+        Command::SaveDraft { compose, .. } => Some(Event::Draft { account, compose, result: Err(format!("The draft was not saved on the server: {STOPPED}")) }),
+        Command::DeleteDraft(_) => error("Deleting a saved draft"),
+        Command::Unsubscribe { .. } => error("Leaving a mailing list"),
+        Command::Apply(_) => error("A change to messages"),
+        Command::Find { id, server: true, .. } => Some(Event::ServerResults { account, id, result: Err(format!("The server was not searched: {STOPPED}")) }),
+        Command::Senders(SenderCommand::Block(_) | SenderCommand::Allow(_) | SenderCommand::Remove(_)) => error("A change to the blocked senders"),
+        Command::Rules(RuleCommand::Tracked { ticket, .. }) => Some(Event::RuleDone { account, ticket, result: Err(format!("The rules were not changed: {STOPPED}")) }),
+        Command::Rules(RuleCommand::Save(_) | RuleCommand::Delete { .. }) => error("A change to the rules"),
+        Command::Later(LaterCommand::Snooze { .. } | LaterCommand::Wake(_) | LaterCommand::FollowUp { .. } | LaterCommand::Dismiss(_)) => {
+            error("A change to the snoozed messages or follow-ups")
+        }
+        Command::Pim(
+            PimCommand::SaveEvent { .. }
+            | PimCommand::DeleteEvent { .. }
+            | PimCommand::Respond { .. }
+            | PimCommand::ApplyInvitation { .. }
+            | PimCommand::SaveTask(_)
+            | PimCommand::DeleteTask(_),
+        ) => error("A change to the calendar or the tasks"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
