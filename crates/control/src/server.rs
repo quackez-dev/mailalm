@@ -1,17 +1,19 @@
 // Adapted from WordCraft (https://github.com/storytold/wordcraft), commit ca7f262a597c75da4a157b730c68aa2db8d12734, apps/wordcraft/src/control_server.rs (accept thread, Admission, Timed, serve) and crates/ui-egui/src/control.rs (ControlRequest with its waiter). MIT OR Apache-2.0.
-// Changed: no egui (a wake callback instead of request_repaint); the port is picked by the system and written to a file; one request per connection, so no `auth` method and no idle connections; every connection counts against one limit; peers other than 127.0.0.1 are refused; a request is checked against the tool catalog before it reaches the app; a request the app has taken (a confirmation dialog) waits longer than one still queued, and the app cannot start running it once the connection has given up; the accept loop polls a stop flag, and stopping removes the key and port files.
+// Changed: no egui (a wake callback instead of request_repaint); the port is picked by the system and written to a file with the key; a challenge-response instead of the key on the wire; one request per connection, so no `auth` method and no idle connections; every connection counts against one limit; peers other than 127.0.0.1 are refused; a request is checked against the tool catalog before it reaches the app; a request the app has taken (a confirmation dialog) waits longer than one still queued, and the app cannot start running it once the connection has given up; the accept loop polls a stop flag, and stopping removes the control file.
 
 //! The server side, embedded in MailALM: [`ControlServer::start`] listens on `127.0.0.1` while
 //! the MCP is turned on.
 //!
 //! * The listener binds `127.0.0.1` on a port the system picks; the port and a new key go to the
-//!   files ([`crate::key`]). Stopping (or dropping) the server removes them.
+//!   control file ([`crate::key`]). Stopping (or dropping) the server removes it.
 //! * Each connection gets its own thread, at most [`MAX_CONNECTIONS`] at once; a peer whose address
 //!   is not `127.0.0.1` is closed at once and counted.
-//! * A connection sends one request line within [`FIRST_LINE`] (one deadline for the whole line,
-//!   so a slow drip of bytes does not extend it), gets one answer line, and is closed.
-//! * The key is checked first, in constant time; a wrong key is answered `unauthorized`, logged
-//!   and counted. Then the JSON shape and the tool name; nothing else reaches the app.
+//! * A connection says hello with a nonce, gets MailALM's nonce and proof, then sends one request
+//!   line, all within [`FIRST_LINE`] (one deadline, so a slow drip of bytes does not extend it);
+//!   it gets one answer line, and is closed.
+//! * The client's proof is checked first, in constant time; a wrong one is answered
+//!   `unauthorized`, logged and counted. Then the JSON shape and the tool name; nothing else
+//!   reaches the app.
 //! * The request goes to the app as an [`Incoming`] through a channel, and the app's wake
 //!   callback runs (`egui::Context::request_repaint`). The connection waits for the answer:
 //!   [`QUEUE_WAIT`] for the app to take it, then [`RUN_WAIT`] in all for it to be done (a
@@ -29,12 +31,12 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::catalog::Tool;
-use crate::key::{self, ControlError, Key};
-use crate::wire::{Answer, ErrorCode, Line, MAX_ANSWER_LINE, MAX_REQUEST_LINE, RequestIn, ToolError, read_line, skip_line};
+use crate::key::{self, ControlError, Key, Nonce, Side};
+use crate::wire::{Answer, ClientHello, ErrorCode, Line, MAX_ANSWER_LINE, MAX_HELLO_LINE, MAX_REQUEST_LINE, PROTOCOL, RequestIn, ServerHello, ToolError, read_line, skip_line};
 
 /// Connections served at once; more are closed at once.
 pub const MAX_CONNECTIONS: usize = 8;
-/// Time for a connection to send its whole request line.
+/// Time for a connection to send its hello and its whole request line.
 pub const FIRST_LINE: Duration = Duration::from_secs(10);
 /// Time for the app to take a request; after it, the request is never run.
 pub const QUEUE_WAIT: Duration = Duration::from_secs(30);
@@ -210,7 +212,7 @@ struct Shared {
     limits: Limits,
 }
 
-/// A running control server. Dropping it stops it and removes the key and port files.
+/// A running control server. Dropping it stops it and removes the control file.
 pub struct ControlServer {
     calls: Receiver<Incoming>,
     port: u16,
@@ -228,9 +230,10 @@ impl std::fmt::Debug for ControlServer {
 }
 
 impl ControlServer {
-    /// Listen on `127.0.0.1` (a port the system picks), write a new key and the port to `dir`
-    /// (normally [`crate::profile_dir`]), and serve on a thread of its own. `wake` runs whenever a
-    /// request is waiting for the app.
+    /// Listen on `127.0.0.1` (a port the system picks), write the port and a new key to `dir`'s
+    /// control file (normally in [`crate::profile_dir`]), and serve on a thread of its own. `wake`
+    /// runs whenever a request is waiting for the app. The files older versions left are
+    /// removed.
     pub fn start(dir: &Path, wake: impl Fn() + Send + Sync + 'static) -> Result<ControlServer, ControlError> {
         Self::start_with(dir, Arc::new(wake), Limits::DEFAULT)
     }
@@ -239,11 +242,8 @@ impl ControlServer {
         let listener = TcpListener::bind(SocketAddr::new(LOOPBACK, 0)).map_err(ControlError::Bind)?;
         let port = listener.local_addr().map_err(ControlError::Bind)?.port();
         listener.set_nonblocking(true).map_err(ControlError::Bind)?;
-        let key = key::write_key(dir)?;
-        if let Err(e) = key::write_port(dir, port) {
-            key::remove_files(dir, &key);
-            return Err(e);
-        }
+        key::purge_legacy(dir);
+        let key = key::write_channel(dir, port)?;
         let (tx, calls) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let refused = Arc::new(AtomicU64::new(0));
@@ -260,11 +260,11 @@ impl ControlServer {
         let accept = match accept {
             Ok(handle) => handle,
             Err(e) => {
-                key::remove_files(dir, &key);
+                key::remove_channel(dir, &key);
                 return Err(ControlError::Thread(e));
             }
         };
-        log::info!("MCP control: listening on 127.0.0.1:{port}, key in {}", dir.join(key::KEY_FILE).display());
+        log::info!("MCP control: listening on 127.0.0.1:{port}, key in {}", dir.join(key::CHANNEL_FILE).display());
         Ok(ControlServer { calls, port, dir: dir.to_path_buf(), key, stop, refused, accept: Some(accept) })
     }
 
@@ -273,7 +273,7 @@ impl ControlServer {
         self.port
     }
 
-    /// The folder of the key and port files.
+    /// The folder of the control file.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -288,20 +288,20 @@ impl ControlServer {
         self.calls.recv_timeout(wait).ok()
     }
 
-    /// Connections refused so far: wrong or missing key, or a peer other than 127.0.0.1.
+    /// Connections refused so far: wrong or missing proof, or a peer other than 127.0.0.1.
     pub fn refused(&self) -> u64 {
         self.refused.load(Ordering::SeqCst)
     }
 
-    /// Stop listening and remove the key and port files. Requests still waiting are answered
-    /// that MailALM closed them; one already running ends as it does.
+    /// Stop listening and remove the control file. Requests still waiting are answered that
+    /// MailALM closed them; one already running ends as it does.
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        key::remove_files(&self.dir, &self.key);
+        key::remove_channel(&self.dir, &self.key);
         if let Some(t) = self.accept.take() {
             let _ = t.join();
             log::info!("MCP control: stopped");
@@ -388,6 +388,25 @@ fn serve(stream: TcpStream, shared: &Shared, _slot: Slot) {
     let Ok(read) = stream.try_clone() else { return };
     let mut out = stream;
     let mut reader = BufReader::new(Deadline { stream: read, until: Instant::now() + shared.limits.first_line });
+    // The client's hello: its nonce. Anything else (a web page's request…) is refused.
+    let client = match read_line(&mut reader, MAX_HELLO_LINE) {
+        Err(_) | Ok(Line::Eof) => return,
+        Ok(Line::Text(line)) => serde_json::from_str::<ClientHello>(&line).ok().filter(|h| h.hello == PROTOCOL).and_then(|h| Nonce::parse(&h.nonce)),
+        Ok(Line::TooLong | Line::NotUtf8) => None,
+    };
+    let Some(client) = client else {
+        send(&mut out, &Answer::error(0, ToolError::new(ErrorCode::BadRequest, format!("not a MailALM control hello ({PROTOCOL})"))));
+        return;
+    };
+    // Ours: a nonce for this connection, and the proof that this MailALM holds the key. The
+    // client sends nothing more until it has checked it.
+    let Ok(server) = Nonce::generate() else { return };
+    let hello = ServerHello { nonce: server.to_hex(), proof: shared.key.proof(Side::Server, &client, &server) };
+    let Ok(mut hello) = serde_json::to_string(&hello) else { return };
+    hello.push('\n');
+    if out.write_all(hello.as_bytes()).and_then(|()| out.flush()).is_err() {
+        return;
+    }
     let answer = match read_line(&mut reader, MAX_REQUEST_LINE) {
         // Closed, or nothing in time: nothing to answer.
         Err(_) | Ok(Line::Eof) => return,
@@ -401,7 +420,7 @@ fn serve(stream: TcpStream, shared: &Shared, _slot: Slot) {
             return;
         }
         Ok(Line::NotUtf8) => Answer::error(0, ToolError::new(ErrorCode::BadRequest, "the request is not UTF-8")),
-        Ok(Line::Text(line)) => answer_line(&line, shared),
+        Ok(Line::Text(line)) => answer_line(&line, shared, &client, &server),
     };
     send(&mut out, &answer);
 }
@@ -417,17 +436,17 @@ fn send(out: &mut TcpStream, answer: &Answer) {
     let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
 }
 
-/// The answer to one request line.
-fn answer_line(line: &str, shared: &Shared) -> Answer {
-    // Not JSON (an HTTP request from a web page, say): refused before anything else.
+/// The answer to one request line, on the connection whose nonces are `client` and `server`.
+fn answer_line(line: &str, shared: &Shared, client: &Nonce, server: &Nonce) -> Answer {
+    // Not JSON: refused before anything else.
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return Answer::error(0, ToolError::new(ErrorCode::BadRequest, "not a JSON request"));
     };
     let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
-    let given = value.get("key").and_then(Value::as_str).unwrap_or("");
-    if !shared.key.matches(given) {
+    let given = value.get("proof").and_then(Value::as_str).unwrap_or("");
+    if !shared.key.verify(Side::Client, client, server, given) {
         shared.refused.fetch_add(1, Ordering::SeqCst);
-        log::warn!("MCP control: a request without the right key was refused");
+        log::warn!("MCP control: a request without the proof of the key was refused");
         return Answer::error(id, ToolError::new(ErrorCode::Unauthorized, "unauthorized"));
     }
     let request: RequestIn = match serde_json::from_value(value) {

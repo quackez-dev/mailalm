@@ -4,9 +4,12 @@
 //! * **Channel**: TCP on `127.0.0.1` only, one JSON line per request and one per answer, one
 //!   request per connection ([`wire`]). MailALM listens only while the MCP is turned on in its
 //!   settings (off by default), on a port the system picks.
-//! * **Key**: at every start, MailALM writes 32 fresh random bytes (64 hexadecimal characters) to
-//!   `%LOCALAPPDATA%\MailALM\control-key` and the port to `control-port` ([`key`]). Every request
-//!   carries the key; it is compared in constant time, and a wrong one is refused and logged.
+//! * **Key**: at every start, MailALM writes the port and 32 fresh random bytes (64 hexadecimal
+//!   characters) to one file, `%LOCALAPPDATA%\MailALM\control-channel` ([`key`]). The key never
+//!   goes on the wire: each connection starts with a challenge-response (both sides send a nonce;
+//!   MailALM proves it holds the key before the client sends anything, then the client's request
+//!   carries its own proof, an HMAC-SHA256 of both nonces). Proofs are checked in constant time,
+//!   and a wrong one is refused and logged.
 //!   Only peers whose address is `127.0.0.1` are served.
 //! * **Server** ([`ControlServer`]): its own threads; each authenticated request goes to the app
 //!   through a channel ([`Incoming`]), and the connection waits for the app's answer with a

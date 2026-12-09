@@ -1,5 +1,5 @@
 // Partly adapted from WordCraft (https://github.com/storytold/wordcraft), commit ca7f262a597c75da4a157b730c68aa2db8d12734, the tests of apps/wordcraft/src/control_server.rs. MIT OR Apache-2.0.
-// Changed: MailALM's server, client and request format; one request per connection; the key and port files; the confirmation timeouts.
+// Changed: MailALM's server, client and request format; one request per connection; the control file and the handshake; the confirmation timeouts.
 
 use super::*;
 use crate::client::{Client, ClientError};
@@ -70,65 +70,133 @@ fn echo(i: Incoming) {
     i.answer(Ok(json!({"tool": name})));
 }
 
-/// One raw connection: send `bytes`, read the answer line (`None` if the server closed without
-/// one).
+/// One raw connection: send `bytes` in place of a hello, read the answer line (`None` if the
+/// server closed without one).
 fn raw(port: u16, bytes: &[u8]) -> Option<Value> {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     s.write_all(bytes).unwrap();
-    // The request is complete: the server reads no more after it.
+    // Nothing more comes: the server reads no more after it.
     let _ = s.shutdown(std::net::Shutdown::Write);
     let mut line = String::new();
     BufReader::new(&s).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
 }
 
-fn key_of(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join(key::KEY_FILE)).unwrap()
+/// A connection that says hello as `mailalm-mcp` does and checks MailALM's proof with `key`,
+/// then sends what `request` makes of the client's proof (made with `key`), and reads the answer
+/// line.
+fn signed_bytes(port: u16, key: &Key, request: impl FnOnce(String) -> Vec<u8>) -> Option<Value> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let client = Nonce::generate().unwrap();
+    s.write_all(format!("{}\n", json!({"hello": crate::wire::PROTOCOL, "nonce": client.to_hex()})).as_bytes()).unwrap();
+    let mut reader = BufReader::new(s.try_clone().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let hello: Value = serde_json::from_str(&line).unwrap();
+    let server = Nonce::parse(hello["nonce"].as_str().unwrap()).unwrap();
+    assert!(key.verify(Side::Server, &client, &server, hello["proof"].as_str().unwrap()), "MailALM proves it holds the key");
+    s.write_all(&request(key.proof(Side::Client, &client, &server))).unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// [`signed_bytes`] with a JSON request, its `proof` added.
+fn signed(port: u16, key: &Key, request: Value) -> Option<Value> {
+    signed_bytes(port, key, |proof| {
+        let mut request = request;
+        request["proof"] = json!(proof);
+        format!("{request}\n").into_bytes()
+    })
+}
+
+fn key_of(dir: &Path) -> Key {
+    key::read_channel(dir).unwrap().1
 }
 
 #[test]
 fn a_request_with_the_key_reaches_the_app_and_gets_its_answer() {
     let (server, dir) = boot("good", Limits::DEFAULT);
     let port = server.port();
-    assert_eq!(key::read_port(&dir).unwrap(), port);
-    assert_eq!(key_of(&dir).len(), 64);
+    assert_eq!(key::read_channel(&dir).unwrap().0, port);
     let app = App::run(server, echo);
     let mut client = Client::new(dir.clone());
     assert_eq!(client.call(Tool::ListAccounts, &json!({})).unwrap(), json!({"tool": "list_accounts"}));
     assert_eq!(client.call(Tool::Search, &json!({"query": "x"})).unwrap(), json!({"tool": "search"}));
     assert_eq!(app.seen(), 2);
-    // A raw request: the answer carries the request's id.
-    let line = format!("{}\n", json!({"key": key_of(&dir), "id": 42, "tool": "list_folders", "args": {"account": 1}}));
-    assert_eq!(raw(port, line.as_bytes()).unwrap(), json!({"id": 42, "ok": {"tool": "list_folders"}}));
+    // A request of our own: the answer carries the request's id.
+    let request = json!({"id": 42, "tool": "list_folders", "args": {"account": 1}});
+    assert_eq!(signed(port, &key_of(&dir), request).unwrap(), json!({"id": 42, "ok": {"tool": "list_folders"}}));
     assert_eq!(app.refused.load(Ordering::SeqCst), 0);
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn a_wrong_or_missing_key_is_refused_and_counted() {
+fn a_wrong_or_missing_proof_is_refused_and_counted() {
     let (server, dir) = boot("wrong", Limits::DEFAULT);
     let port = server.port();
     let app = App::run(server, echo);
     let good = key_of(&dir);
-    let mut other = good.clone().into_bytes();
-    other[0] = if other[0] == b'0' { b'1' } else { b'0' };
-    let other = String::from_utf8(other).unwrap();
-    for key in [json!(other), json!(good.to_uppercase()), json!(&good[..63]), json!(""), json!(7), Value::Null] {
-        let line = format!("{}\n", json!({"key": key, "id": 5, "tool": "list_accounts", "args": {}}));
-        let answer = raw(port, line.as_bytes()).unwrap();
-        assert_eq!(answer["error"]["code"], "unauthorized", "{key}");
-        assert_eq!(answer["id"], 5);
+    let request = |proof: Value| json!({"proof": proof, "id": 5, "tool": "list_accounts", "args": {}});
+    // Another key's proof, MailALM's own proof given back, the key itself, no proof.
+    let other = Key::generate().unwrap();
+    let mine = Nonce::generate().unwrap();
+    let answer = signed_bytes(port, &good, |_| format!("{}\n", request(json!(other.proof(Side::Client, &mine, &mine)))).into_bytes()).unwrap();
+    assert_eq!((answer["error"]["code"].as_str(), answer["id"].as_u64()), (Some("unauthorized"), Some(5)));
+    for proof in [json!(good.to_hex()), json!(""), json!(7), Value::Null] {
+        let answer = signed_bytes(port, &good, |_| format!("{}\n", request(proof.clone())).into_bytes()).unwrap();
+        assert_eq!(answer["error"]["code"], "unauthorized", "{proof}");
     }
-    let answer = raw(port, b"{\"id\":6,\"tool\":\"list_accounts\"}\n").unwrap();
-    assert_eq!(answer["error"]["code"], "unauthorized");
-    // The key in the arguments does not count.
-    let line = format!("{}\n", json!({"id": 7, "tool": "list_accounts", "args": {"key": good}}));
-    assert_eq!(raw(port, line.as_bytes()).unwrap()["error"]["code"], "unauthorized");
-    assert_eq!(app.seen(), 0, "nothing reached the app");
-    assert_eq!(app.refused.load(Ordering::SeqCst), 8);
+    let answer = signed_bytes(port, &good, |p| format!("{}\n", json!({"id": 6, "tool": "list_accounts", "args": {"proof": p}})).into_bytes()).unwrap();
+    assert_eq!(answer["error"]["code"], "unauthorized", "the proof in the arguments does not count");
+    // A proof is worth one connection: given again on the next, it is refused.
+    let mut kept = String::new();
+    assert!(signed_bytes(port, &good, |p| {
+        kept = p.clone();
+        format!("{}\n", request(json!(p))).into_bytes()
+    })
+    .is_some_and(|a| a["ok"].is_object()));
+    let answer = signed_bytes(port, &good, |_| format!("{}\n", request(json!(kept))).into_bytes()).unwrap();
+    assert_eq!(answer["error"]["code"], "unauthorized", "replayed");
+    assert_eq!(app.seen(), 1, "only the right proof reached the app");
+    assert_eq!(app.refused.load(Ordering::SeqCst), 7);
     drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_program_on_a_stale_port_learns_nothing() {
+    let dir = temp_dir("stale");
+    std::fs::create_dir_all(&dir).unwrap();
+    // A program listens on the port of a control file left by a MailALM that stopped.
+    let squatter = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = squatter.local_addr().unwrap().port();
+    let key = key::write_channel(&dir, 1).unwrap();
+    std::fs::write(dir.join(key::CHANNEL_FILE), format!("{port}\n{}", key.to_hex())).unwrap();
+    let heard = std::thread::spawn(move || {
+        let (mut s, _) = squatter.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(s.try_clone().unwrap());
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        // It answers as MailALM would, without the key.
+        let fake = Key::generate().unwrap();
+        let (client, server) = (Nonce::generate().unwrap(), Nonce::generate().unwrap());
+        let _ = s.write_all(format!("{}\n", json!({"nonce": server.to_hex(), "proof": fake.proof(Side::Server, &client, &server)})).as_bytes());
+        let mut rest = Vec::new();
+        let _ = reader.read_to_end(&mut rest);
+        (hello, rest)
+    });
+    let mut client = Client::new(dir.clone());
+    let e = client.call(Tool::SendMessage, &json!({"account": 1, "to": ["a@b.example"], "body": "the secret text"})).unwrap_err();
+    assert!(matches!(e, ClientError::NotRunning(_)), "{e:?}");
+    assert!(e.to_string().contains("nothing was sent"), "{e}");
+    let (hello, rest) = heard.join().unwrap();
+    assert!(hello.contains("nonce") && !hello.contains(&key.to_hex()), "{hello}");
+    assert!(rest.is_empty(), "nothing after the hello: {}", String::from_utf8_lossy(&rest));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -137,10 +205,13 @@ fn an_oversize_line_is_refused() {
     let (server, dir) = boot("oversize", Limits::DEFAULT);
     let port = server.port();
     let app = App::run(server, echo);
-    let mut big = format!(r#"{{"key":"{}","id":1,"tool":"search","args":{{"query":""#, key_of(&dir)).into_bytes();
-    big.resize(MAX_REQUEST_LINE + 10, b'x');
-    big.extend_from_slice(b"\"}}\n");
-    let answer = raw(port, &big).unwrap();
+    let answer = signed_bytes(port, &key_of(&dir), |proof| {
+        let mut big = format!(r#"{{"proof":"{proof}","id":1,"tool":"search","args":{{"query":""#).into_bytes();
+        big.resize(MAX_REQUEST_LINE + 10, b'x');
+        big.extend_from_slice(b"\"}}\n");
+        big
+    })
+    .unwrap();
     assert_eq!(answer["error"]["code"], "line_too_long");
     assert_eq!(app.seen(), 0);
     drop(app);
@@ -172,22 +243,25 @@ fn malformed_requests_are_refused() {
     let port = server.port();
     let app = App::run(server, echo);
     let key = key_of(&dir);
+    // Not a hello.
     assert_eq!(raw(port, b"not json\n").unwrap()["error"]["code"], "bad_request");
     assert_eq!(raw(port, b"\xff\xfe\n").unwrap()["error"]["code"], "bad_request");
-    // What a web page's fetch() to this port sends, even with the key in the body.
-    let body = format!("{}\n", json!({"key": key, "id": 1, "tool": "send_message", "args": {}}));
+    let nonce = Nonce::generate().unwrap().to_hex();
+    for hello in [json!({"hello": "mailalm-control/0", "nonce": nonce}), json!({"hello": crate::wire::PROTOCOL, "nonce": "short"}), json!({"nonce": nonce})] {
+        assert_eq!(raw(port, format!("{hello}\n").as_bytes()).unwrap()["error"]["code"], "bad_request", "{hello}");
+    }
+    // What a web page's fetch() to this port sends.
+    let body = format!("{}\n", json!({"hello": crate::wire::PROTOCOL, "nonce": nonce}));
     let http = format!("POST / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     // The server closes after the first line: the error may be lost in the reset.
     if let Some(answer) = raw(port, http.as_bytes()) {
         assert_eq!(answer["error"]["code"], "bad_request");
     }
-    // With the key: a missing field, an unknown field, an unknown tool.
-    let line = format!("{}\n", json!({"key": key, "id": 2, "args": {}}));
-    assert_eq!(raw(port, line.as_bytes()).unwrap()["error"]["code"], "bad_request");
-    let line = format!("{}\n", json!({"key": key, "id": 3, "tool": "search", "args": {}, "extra": 1}));
-    assert_eq!(raw(port, line.as_bytes()).unwrap()["error"]["code"], "bad_request");
-    let line = format!("{}\n", json!({"key": key, "id": 4, "tool": "run_program", "args": {}}));
-    let answer = raw(port, line.as_bytes()).unwrap();
+    // After the handshake: not JSON, a missing field, an unknown field, an unknown tool.
+    assert_eq!(signed_bytes(port, &key, |_| b"not json\n".to_vec()).unwrap()["error"]["code"], "bad_request");
+    assert_eq!(signed(port, &key, json!({"id": 2, "args": {}})).unwrap()["error"]["code"], "bad_request");
+    assert_eq!(signed(port, &key, json!({"id": 3, "tool": "search", "args": {}, "extra": 1})).unwrap()["error"]["code"], "bad_request");
+    let answer = signed(port, &key, json!({"id": 4, "tool": "run_program", "args": {}})).unwrap();
     assert_eq!((answer["id"].clone(), answer["error"]["code"].clone()), (json!(4), json!("unknown_tool")));
     // A connection that closes without a line gets nothing, and harms nothing.
     assert_eq!(raw(port, b""), None);
@@ -269,7 +343,7 @@ fn stopping_removes_the_files_and_the_client_says_mailalm_is_not_running() {
     let (server, dir) = boot("stop", Limits::DEFAULT);
     let port = server.port();
     server.stop();
-    assert!(!dir.join(key::KEY_FILE).exists() && !dir.join(key::PORT_FILE).exists());
+    assert!(!dir.join(key::CHANNEL_FILE).exists());
     assert!(TcpStream::connect_timeout(&SocketAddr::new(LOOPBACK, port), Duration::from_millis(500)).is_err(), "still listening");
     let mut client = Client::new(dir.clone());
     let e = client.call(Tool::ListAccounts, &json!({})).unwrap_err();
@@ -285,12 +359,11 @@ fn each_start_writes_a_new_key() {
     let second = ControlServer::start_with(&dir, Arc::new(|| {}), Limits::DEFAULT).unwrap();
     let new = key_of(&dir);
     assert_ne!(old, new);
-    // The first server stops without removing the second one's files.
+    // The first server stops without removing the second one's file.
     drop(first);
-    assert_eq!(key_of(&dir), new);
-    assert_eq!(key::read_port(&dir).unwrap(), second.port());
+    assert_eq!(key::read_channel(&dir).unwrap(), (second.port(), new));
     drop(second);
-    assert!(!dir.join(key::KEY_FILE).exists());
+    assert!(!dir.join(key::CHANNEL_FILE).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

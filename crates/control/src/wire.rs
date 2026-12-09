@@ -1,22 +1,33 @@
 // Adapted from WordCraft (https://github.com/storytold/wordcraft), commit ca7f262a597c75da4a157b730c68aa2db8d12734, crates/mcp/src/server.rs (read_bounded_line) and apps/wordcraft/src/control_server.rs (discard_rest_of_line). MIT OR Apache-2.0.
-// Changed: the request and answer formats are MailALM's (`key`, `id`, `tool`, `args`; `ok` or a coded `error`); a line over the cap is reported without being skipped, and skipping is bounded by the caller; a line that is not UTF-8 is a value, not an I/O error.
+// Changed: the formats are MailALM's (a handshake of two hellos, then `proof`, `id`, `tool`, `args`; `ok` or a coded `error`); a line over the cap is reported without being skipped, and skipping is bounded by the caller; a line that is not UTF-8 is a value, not an I/O error.
 
-//! The wire format: one JSON object per line, one request per connection.
+//! The wire format: one JSON object per line, one request per connection, after a handshake in
+//! which the key never travels ([`crate::key`]).
 //!
-//! A request (client to MailALM):
+//! The client's hello, with a nonce of its own, and MailALM's, with its nonce and the proof that
+//! it holds the key:
 //!
 //! ```json
-//! {"key": "<64 hex>", "id": 1, "tool": "search", "args": {"query": "invoice"}}
+//! {"hello": "mailalm-control/1", "nonce": "<64 hex>"}
+//! {"nonce": "<64 hex>", "proof": "<64 hex>"}
 //! ```
 //!
-//! Its answer (MailALM to client), `ok` with the tool's answer, or `error`:
+//! Then the request (client to MailALM), with the client's proof:
+//!
+//! ```json
+//! {"proof": "<64 hex>", "id": 1, "tool": "search", "args": {"query": "invoice"}}
+//! ```
+//!
+//! Its answer (MailALM to client), `ok` with the tool's answer, or `error` (also what a bad
+//! hello gets):
 //!
 //! ```json
 //! {"id": 1, "ok": {"external_content": {"notice": "…", "data": []}, "truncated": false}}
 //! {"id": 1, "error": {"code": "account_hidden", "message": "…"}}
 //! ```
 //!
-//! A request line is at most [`MAX_REQUEST_LINE`] bytes, an answer line [`MAX_ANSWER_LINE`].
+//! A hello is at most [`MAX_HELLO_LINE`] bytes, a request line [`MAX_REQUEST_LINE`], an answer
+//! line [`MAX_ANSWER_LINE`].
 
 use std::fmt;
 use std::io::{self, BufRead, Read};
@@ -28,22 +39,42 @@ use serde_json::Value;
 pub const MAX_REQUEST_LINE: usize = 4 << 20;
 /// Longest answer line the client reads (a thread's text).
 pub const MAX_ANSWER_LINE: usize = 16 << 20;
+/// Longest hello read, by either side.
+pub const MAX_HELLO_LINE: usize = 1024;
+/// The protocol a client's hello names.
+pub const PROTOCOL: &str = "mailalm-control/1";
+
+/// The client's hello.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClientHello {
+    pub hello: String,
+    pub nonce: String,
+}
+
+/// MailALM's hello: its nonce, and the proof that it holds the key.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServerHello {
+    pub nonce: String,
+    pub proof: String,
+}
 
 /// A request as the client writes it.
 #[derive(Serialize)]
 pub(crate) struct RequestOut<'a> {
-    pub key: &'a str,
+    pub proof: &'a str,
     pub id: u64,
     pub tool: &'a str,
     pub args: &'a Value,
 }
 
-/// A request as MailALM reads it, once the key has matched.
+/// A request as MailALM reads it, once its proof has matched.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RequestIn {
     #[allow(dead_code, reason = "checked before this is read; kept so that deny_unknown_fields accepts it")]
-    pub key: String,
+    pub proof: String,
     pub id: u64,
     pub tool: String,
     #[serde(default)]
@@ -54,9 +85,9 @@ pub(crate) struct RequestIn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
-    /// No key, or not the key of the running MailALM.
+    /// No proof, or not the proof of the key of the running MailALM.
     Unauthorized,
-    /// Not a request (not JSON, missing fields, not UTF-8).
+    /// Not a hello or not a request (not JSON, missing fields, not UTF-8).
     BadRequest,
     /// The request line is longer than [`MAX_REQUEST_LINE`].
     LineTooLong,
