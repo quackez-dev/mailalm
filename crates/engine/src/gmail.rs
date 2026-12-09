@@ -8,8 +8,9 @@
 //!
 //! A folder is synced by listing its message ids (newest first, at most [`MAX_LISTED`]), with
 //! its unread and starred ones: what is no longer listed is gone, marks follow the lists, and only
-//! messages new to the folder are read in detail. The mailbox's history id gates it: a folder
-//! synced at the history id Gmail still reports has nothing new, and is not listed again. Between
+//! messages new to the folder are read in detail (their header fields, 50 messages per batch
+//! request). The mailbox's history id gates it: a folder synced at the history id Gmail still
+//! reports has nothing new, and is not listed again. Between
 //! two full syncs, a folder synced at an older history id is listed again only if Gmail's
 //! history since then touched it; the full sync lists it whenever the mailbox moved.
 
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use mailalm_mime::{Outgoing, Verifier};
 use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole, SenderDmarc, Summary};
 use mailalm_net::NetError;
-use mailalm_net::gmail::{FilterAction, GmailClient, History, HistoryChange, HistoryKind, LabelKind};
+use mailalm_net::gmail::{Batched, FilterAction, GmailClient, GmailMessage, History, HistoryChange, HistoryKind, LabelKind};
 use mailalm_net::google::GoogleClient;
 use mailalm_net::oauth::{self, Provider, Tokens};
 use mailalm_store::{FolderState, Store};
@@ -54,6 +55,11 @@ const MAX_LISTED: usize = 5_000;
 const MAX_FETCH: usize = 1_000;
 /// Messages read in detail between two saves of the folder.
 const SAVE_EVERY: usize = 100;
+/// Messages whose header fields one batch request reads (Gmail advises 50 at most: each still
+/// counts against the quota, 5 units, against 250 per second per user).
+const METADATA_BATCH: usize = 50;
+/// The most DMARC results kept by message id during one catch-up ([`CatchUp`]).
+const MAX_CHECKED: usize = 100_000;
 /// Message details kept in memory, so a message with several labels is read once.
 const MAX_DETAILS: usize = 20_000;
 /// All Mail is no label: its wire name is empty, and listing it names no label.
@@ -103,6 +109,7 @@ pub fn run(account: Account, start: Start) {
         serving: false,
         stale: Vec::new(),
         details: HashMap::new(),
+        singly: false,
         pim: Memo::default(),
         since: None,
     };
@@ -196,6 +203,9 @@ struct Gmail {
     /// The details of the messages read lately, by Gmail id: a message in several folders (the
     /// Inbox, its category, All Mail) is read once.
     details: HashMap<String, Summary>,
+    /// Gmail refused a batch request, or answered one in a way MailALM can't read: header fields
+    /// are read one message at a time until the next full sync.
+    singly: bool,
     /// The calendars' and tasks' sync (`pim_sync`).
     pim: Memo,
     /// The history read last, for the other folders with the same mark.
@@ -209,6 +219,66 @@ struct Since {
     start: u64,
     now: u64,
     history: Option<History>,
+}
+
+/// The DMARC results read during one catch-up ([`Gmail::read_dmarc`]), by message id: a message
+/// with several labels is in several folders (the Inbox, a category, All Mail, the user's
+/// labels), and read once.
+#[derive(Default)]
+struct CatchUp {
+    checked: HashMap<String, SenderDmarc>,
+}
+
+impl CatchUp {
+    fn get(&self, id: &str) -> Option<SenderDmarc> {
+        self.checked.get(id).copied()
+    }
+
+    fn keep(&mut self, id: &str, dmarc: SenderDmarc) {
+        if dmarc != SenderDmarc::Unchecked && (self.checked.len() < MAX_CHECKED || self.checked.contains_key(id)) {
+            self.checked.insert(id.to_owned(), dmarc);
+        }
+    }
+
+    /// Every result a folder has now (its messages' ids from `ids`).
+    fn note(&mut self, summaries: &[Summary], ids: &Ids) {
+        for s in summaries {
+            if let Some(id) = ids.by_uid.get(&s.uid) {
+                self.keep(id, s.dmarc);
+            }
+        }
+    }
+}
+
+/// What reading a message's header fields came to ([`Gmail::metadata_of`]).
+enum Got {
+    Found(GmailMessage),
+    Gone,
+    /// Not read this time (Gmail refused it): left for the next sync.
+    Missed,
+}
+
+/// Whether a folder holds the user's own mail (Sent, Drafts): its senders' DMARC results serve
+/// nothing (the sender is the user), and none is asked of Gmail for it.
+fn own_mail(role: FolderRole) -> bool {
+    matches!(role, FolderRole::Sent | FolderRole::Drafts)
+}
+
+/// The DMARC results of the user's own mail ([`own_mail`]), without a request: those the cache's
+/// message gives, or another folder that read the same message (`catch_up`: one sent to oneself
+/// is in the Inbox too); the others unknown, as the senders' pictures take any message without a
+/// pass (the initials).
+fn settle_own(store: &Store, path: &str, summaries: &mut [Summary], ids: &Ids, catch_up: &CatchUp) {
+    local::dmarc_from_cache(store, path, summaries, &Verifier::Gmail);
+    for s in summaries.iter_mut().filter(|s| s.dmarc == SenderDmarc::Unchecked) {
+        s.dmarc = ids.by_uid.get(&s.uid).and_then(|id| catch_up.get(id)).unwrap_or(SenderDmarc::Unknown);
+    }
+}
+
+fn set_dmarc(summaries: &mut [Summary], uid: u32, dmarc: SenderDmarc) {
+    if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
+        s.dmarc = dmarc;
+    }
 }
 
 /// Whether one of the mailbox's `changes` may have touched the folder of the label `wire` (empty
@@ -618,6 +688,8 @@ impl Gmail {
         if self.connect().is_none() {
             return;
         }
+        // Gmail's batch is tried again at each full sync.
+        self.singly = false;
         let history = self.history();
         if !self.read_folder_list() {
             return;
@@ -635,8 +707,13 @@ impl Gmail {
             self.sync_folder(f, history, true, commands);
         }
         // Once every folder is up to date: the DMARC results a cache written before MailALM read
-        // them lacks, folder by folder (once).
-        for f in &order {
+        // them (or with older rules) lacks, folder by folder (once). A message in several
+        // folders is read once; the user's own mail (Sent, Drafts) asks nothing of Gmail, and
+        // comes last, to take what the other folders read.
+        let mut catch_up = CatchUp::default();
+        let mut dmarc_order = order.clone();
+        dmarc_order.sort_by_key(|f| own_mail(f.role));
+        for f in &dmarc_order {
             if self.stop || !self.online() {
                 break;
             }
@@ -654,7 +731,14 @@ impl Gmail {
                 state.dmarc_read = false;
                 let _ = self.store.save_folder_state(&state);
             }
-            let done = self.read_dmarc(f, &mut summaries, &mut ids, commands);
+            let done = if own_mail(f.role) {
+                settle_own(&self.store, &path, &mut summaries, &ids, &catch_up);
+                true
+            } else {
+                let done = self.read_dmarc(f, &mut summaries, &mut ids, &mut catch_up, commands);
+                catch_up.note(&summaries, &ids);
+                done
+            };
             self.save_folder(&path, &mut summaries, &mut ids);
             if done {
                 // Read again: a sync served meanwhile may have moved it on.
@@ -789,41 +873,49 @@ impl Gmail {
         }
         let new: Vec<String> = listed.iter().filter(|id| ids.by_id.get(id.as_str()).is_none_or(|u| !have.contains(u))).cloned().collect();
         let mut complete = true;
-        let mut fetched = 0usize;
+        let mut to_read: Vec<String> = Vec::new();
         for id in &new {
-            // A save after every SAVE_EVERY messages read from Gmail.
-            let mut save = false;
-            let summary = match self.details.get(id.as_str()).cloned() {
-                Some(known) => Some(known),
-                None => {
-                    if fetched >= MAX_FETCH {
-                        // The rest comes at the next sync.
-                        complete = false;
-                        break;
-                    }
-                    fetched += 1;
-                    save = fetched % SAVE_EVERY == 0;
-                    match self.call(|c| c.metadata(id)) {
-                        Ok(Some(m)) => {
-                            self.remember(id, &m.summary);
-                            Some(m.summary)
-                        }
-                        Ok(None) => None,
-                        Err(e) => {
-                            if self.online() {
-                                self.error(format!("{} could not be synced: {}", folder.name(), describe(&e)));
-                            }
-                            complete = false;
-                            break;
-                        }
-                    }
+            match self.details.get(id.as_str()) {
+                Some(known) => {
+                    let mut s = known.clone();
+                    s.uid = ids.number(id);
+                    summaries.push(s);
                 }
-            };
-            if let Some(mut s) = summary {
-                s.uid = ids.number(id);
-                summaries.push(s);
+                None => to_read.push(id.clone()),
             }
-            if save {
+        }
+        if to_read.len() > MAX_FETCH {
+            // The rest comes at the next sync.
+            to_read.truncate(MAX_FETCH);
+            complete = false;
+        }
+        let mut fetched = 0usize;
+        let mut next_save = SAVE_EVERY;
+        for chunk in to_read.chunks(METADATA_BATCH) {
+            let (got, failed) = self.metadata_of(chunk);
+            for (id, got) in chunk.iter().zip(got) {
+                match got {
+                    Got::Found(m) => {
+                        self.remember(id, &m.summary);
+                        let mut s = m.summary;
+                        s.uid = ids.number(id);
+                        summaries.push(s);
+                    }
+                    Got::Gone => {}
+                    Got::Missed => complete = false,
+                }
+            }
+            if let Some(e) = failed {
+                if self.online() {
+                    self.error(format!("{} could not be synced: {}", folder.name(), describe(&e)));
+                }
+                complete = false;
+                break;
+            }
+            // A save after every SAVE_EVERY messages read from Gmail.
+            fetched += chunk.len();
+            if fetched >= next_save {
+                next_save += SAVE_EVERY;
                 self.activity(Some(format!("Syncing {}… {} messages", folder.name(), summaries.len())));
                 self.save_folder(&path, &mut summaries, &mut ids);
             }
@@ -863,47 +955,54 @@ impl Gmail {
         }
     }
 
-    /// Gives the summaries made before MailALM read the DMARC result theirs, newest first: from
-    /// the cache when the message is in it, else from Gmail (its header fields read again), what
-    /// the user asks for served after every read. Whether none is left without it.
-    fn read_dmarc(&mut self, folder: &Folder, summaries: &mut Vec<Summary>, ids: &mut Ids, commands: &Receiver<Command>) -> bool {
+    /// Gives the summaries made before MailALM read the DMARC result (or with older rules)
+    /// theirs, newest first: from the cache when the message is in it, from another folder that
+    /// read the same message (`catch_up`, `details`), else from Gmail, the header fields of
+    /// [`METADATA_BATCH`] messages read again per request (Gmail's own `Authentication-Results`,
+    /// as when the summary is made), what the user asks for served after every request. Whether
+    /// none is left without it.
+    fn read_dmarc(&mut self, folder: &Folder, summaries: &mut Vec<Summary>, ids: &mut Ids, catch_up: &mut CatchUp, commands: &Receiver<Command>) -> bool {
         let path = folder.path.clone();
         local::dmarc_from_cache(&self.store, &path, summaries, &Verifier::Gmail);
-        let wanted = local::dmarc_unchecked(summaries);
-        if wanted.is_empty() {
-            return true;
-        }
-        let total = wanted.len();
-        let mut fetched = 0usize;
-        for (n, uid) in wanted.into_iter().enumerate() {
+        let mut wanted: Vec<(u32, String)> = Vec::new();
+        for uid in local::dmarc_unchecked(summaries) {
             let Some(id) = ids.by_uid.get(&uid).cloned() else { continue };
-            let known = self.details.get(id.as_str()).map(|d| d.dmarc).filter(|d| *d != SenderDmarc::Unchecked);
-            let fresh = known.is_none();
-            let dmarc = match known {
-                Some(d) => d,
-                None => {
-                    fetched += 1;
-                    match self.call(|c| c.metadata(&id)) {
-                        Ok(Some(m)) => {
-                            self.remember(&id, &m.summary);
-                            m.summary.dmarc
-                        }
-                        // Gone: it leaves the folder at the next sync.
-                        Ok(None) => SenderDmarc::Unknown,
-                        Err(_) => return false,
+            let known = catch_up.get(&id).or_else(|| self.details.get(id.as_str()).map(|d| d.dmarc).filter(|d| *d != SenderDmarc::Unchecked));
+            match known {
+                Some(d) => set_dmarc(summaries, uid, d),
+                None => wanted.push((uid, id)),
+            }
+        }
+        let mut complete = true;
+        let mut fetched = 0usize;
+        let mut next_save = SAVE_EVERY;
+        for (n, chunk) in wanted.chunks(METADATA_BATCH).enumerate() {
+            self.activity(Some(format!("Checking the senders of {}… {} left", folder.name(), wanted.len() - n * METADATA_BATCH)));
+            let chunk_ids: Vec<String> = chunk.iter().map(|(_, id)| id.clone()).collect();
+            let (got, failed) = self.metadata_of(&chunk_ids);
+            for ((uid, id), got) in chunk.iter().zip(got) {
+                let dmarc = match got {
+                    Got::Found(m) => {
+                        self.remember(id, &m.summary);
+                        m.summary.dmarc
                     }
-                }
-            };
-            if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
-                s.dmarc = dmarc;
+                    // Gone: it leaves the folder at the next sync.
+                    Got::Gone => SenderDmarc::Unknown,
+                    // Left without it: looked at again at the next sync.
+                    Got::Missed => {
+                        complete = false;
+                        continue;
+                    }
+                };
+                set_dmarc(summaries, *uid, dmarc);
+                catch_up.keep(id, dmarc);
             }
-            if !fresh {
-                continue;
+            if failed.is_some() {
+                return false;
             }
-            if fetched % SAVE_EVERY == 1 {
-                self.activity(Some(format!("Checking the senders of {}… {} left", folder.name(), total - n)));
-            }
-            if fetched % SAVE_EVERY == 0 {
+            fetched += chunk.len();
+            if fetched >= next_save {
+                next_save += SAVE_EVERY;
                 self.save_folder(&path, summaries, ids);
             }
             if self.serve_waiting(commands) {
@@ -913,7 +1012,47 @@ impl Gmail {
                 return false;
             }
         }
-        true
+        complete
+    }
+
+    /// Reads the header fields of these messages (at most [`METADATA_BATCH`]): several in one
+    /// batch request, else (one message, or Gmail refused a batch: `singly`) one by one.
+    /// A message Gmail turned away in the batch is asked again alone, with the waits a single
+    /// request makes. What each came to, in order, as far as it got; and the error that stopped
+    /// it (offline, the sign-in refused, a request failing), if one did.
+    fn metadata_of(&mut self, wanted: &[String]) -> (Vec<Got>, Option<NetError>) {
+        let mut answers: Vec<Batched> = Vec::new();
+        if wanted.len() > 1 && !self.singly {
+            match self.call(|c| c.metadata_batch(wanted)) {
+                Ok(a) => answers = a,
+                // Gmail refused the batch, or answered it in a way MailALM can't read: one by
+                // one until the next full sync.
+                Err(e @ (NetError::Server(_) | NetError::Protocol(_) | NetError::TooLarge(_))) => {
+                    log::warn!("Gmail's batch request failed ({e}): messages are read one by one");
+                    self.singly = true;
+                }
+                Err(e) => return (Vec::new(), Some(e)),
+            }
+        }
+        let mut answers = answers.into_iter();
+        let mut out = Vec::with_capacity(wanted.len());
+        for id in wanted {
+            let got = match answers.next() {
+                Some(Batched::Found(m)) => Got::Found(m),
+                Some(Batched::Gone) => Got::Gone,
+                Some(Batched::Failed(why)) => {
+                    log::debug!("Gmail didn't give a message's header fields: {why}");
+                    Got::Missed
+                }
+                Some(Batched::Busy) | None => match self.call(|c| c.metadata(id)) {
+                    Ok(Some(m)) => Got::Found(m),
+                    Ok(None) => Got::Gone,
+                    Err(e) => return (out, Some(e)),
+                },
+            };
+            out.push(got);
+        }
+        (out, None)
     }
 
     /// Keeps a message's details for the other folders it is in.
@@ -1348,6 +1487,34 @@ mod tests {
         // One change among others is enough.
         let both = [sent[0].clone(), new[0].clone()];
         assert!(touches(&both, "INBOX", none));
+    }
+
+    /// The user's own mail asks nothing of Gmail: what the cache's message or another folder gave
+    /// is taken, the rest is unknown. A result is kept once per message, never one not read.
+    #[test]
+    fn own_mail_is_settled_without_a_request() {
+        assert!(own_mail(FolderRole::Sent) && own_mail(FolderRole::Drafts));
+        assert!(!own_mail(FolderRole::Inbox) && !own_mail(FolderRole::Archive) && !own_mail(FolderRole::Junk) && !own_mail(FolderRole::Other));
+        let dir = std::env::temp_dir().join(format!("mailalm-gmail-own-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir, AccountId(3)).expect("store");
+        let raw = b"Authentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\nFrom: zoe@example.com\r\nSubject: hi\r\n\r\nbody\r\n";
+        store.save_message("Sent", 1, raw, "body").expect("message");
+        store.save_ids("Sent", &[(1, "a1".into()), (2, "a2".into()), (3, "a3".into())]).expect("ids");
+        let ids = Ids::load(&store, "Sent", 4);
+        let mut summaries: Vec<Summary> = (1..=3).map(|uid| Summary { uid, ..Summary::default() }).collect();
+        let mut catch_up = CatchUp::default();
+        catch_up.keep("a2", SenderDmarc::Failed);
+        catch_up.keep("a3", SenderDmarc::Unchecked);
+        assert_eq!(catch_up.get("a3"), None, "nothing read: nothing kept");
+        settle_own(&store, "Sent", &mut summaries, &ids, &catch_up);
+        let got: Vec<SenderDmarc> = summaries.iter().map(|s| s.dmarc).collect();
+        assert_eq!(got, [SenderDmarc::Passed, SenderDmarc::Failed, SenderDmarc::Unknown]);
+        // A folder's results go to the catch-up, for the folders after it.
+        let mut next = CatchUp::default();
+        next.note(&summaries, &ids);
+        assert_eq!((next.get("a1"), next.get("a2"), next.get("a9")), (Some(SenderDmarc::Passed), Some(SenderDmarc::Failed), None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
