@@ -192,10 +192,34 @@ impl Pim {
             let existing = stored.as_ref().map(|s| as_stored(s, &ev));
             let i_organize = ev.organizer.as_ref().is_some_and(|o| o.is(&me));
             // Whether it may change the calendar; refused, its buttons are off (R-2).
-            // `verdict.warnings` (a sender who isn't the organizer) is for the interface to say.
+            // The bands at the top of the card say why, and warn of a sender who isn't the
+            // organizer the message names (`verdict.warnings`).
             let verdict = trust::check(method, &ev, stored.as_ref(), Some(sender.as_str()));
             let allowed = verdict.allowed();
             let may_answer = verdict.answer_refusal().is_none();
+            // Why its buttons are off, and who sent it when not the organizer it names: the
+            // meeting named as the calendar has it, when it has it.
+            let bands = {
+                let title = existing.as_ref().map_or(ev.title.as_str(), |e| e.title.as_str());
+                let title = if title.is_empty() { tr("(no title)") } else { title };
+                let organizer = stored.as_ref().and_then(|s| s.organizer.as_ref()).map(|o| if o.name.trim().is_empty() { o.email.as_str() } else { o.name.as_str() }).filter(|o| !o.trim().is_empty());
+                let named = ev.organizer.as_ref().map(|o| o.email.as_str()).filter(|o| !o.trim().is_empty());
+                let from = Sender { address: sender.as_str(), is_me: !me.is_empty() && sender.trim().eq_ignore_ascii_case(me.trim()) };
+                trust_bands(method, &verdict, title, organizer, named, &from)
+            };
+            for (n, b) in bands.iter().enumerate() {
+                let (fill, color, icon) = match b.tone {
+                    Tone::Danger => (t::danger_bg(), t::danger(), Icon::Shield),
+                    Tone::Warn => (t::warn_bg(), t::warn(), Icon::Alert),
+                    Tone::Neutral => (t::raised(), t::muted(), Icon::Info),
+                };
+                top_band(ui, n == 0, fill, |ui| notice_line(ui, icon, &b.text, color, false));
+                if let Some(under) = &b.under {
+                    Frame::new().inner_margin(Margin { left: 15, right: 14, top: 8, bottom: 0 }).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(under.as_str()).size(12.0).color(t::muted())).wrap());
+                    });
+                }
+            }
             // A cancellation shows the meeting as the calendar has it, not as the message says.
             let shown = match (method, &existing) {
                 (Method::Cancel, Some(old)) => old.clone(),
@@ -543,6 +567,135 @@ fn notice_line(ui: &mut Ui, icon: Icon, text: &str, color: Color32, strong: bool
     });
 }
 
+/// A band at the top of the card: who sent a meeting message, when the panel must say it (R-2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrustBand {
+    tone: Tone,
+    text: String,
+    /// A small line under the band.
+    under: Option<String>,
+}
+
+/// A trust band's colours: red (someone else's message passed off as the organizer's or the
+/// guest's), amber (a warning), neutral (why the calendar can't take it in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Danger,
+    Warn,
+    Neutral,
+}
+
+/// What a meeting message's sender is, as [`trust_bands`] reads it.
+struct Sender<'a> {
+    /// Its From address.
+    address: &'a str,
+    /// It is the user's own address (a message of theirs, as in Sent).
+    is_me: bool,
+}
+
+/// The bands that say why a meeting message of `method` was refused (`verdict.refusal`: its
+/// buttons are off), and that it was sent by someone other than the organizer it names
+/// (`verdict.warnings`). `title`: the meeting's, as the panel shows it; `organizer`: the
+/// calendar's organizer for it (its name, else its address), when the calendar has the meeting
+/// and the meeting has one; `named`: the organizer the message names (its address).
+fn trust_bands(method: Method, verdict: &trust::Verdict, title: &str, organizer: Option<&str>, named: Option<&str>, sender: &Sender<'_>) -> Vec<TrustBand> {
+    let mut bands = Vec::new();
+    let sent_by = (!sender.address.is_empty()).then(|| trf!("Sent by {sender}.", sender = sender.address));
+    let refused = match verdict.refusal {
+        // The user's own message, as kept in Sent: nothing to warn of.
+        Some(trust::Refusal::YouOrganize | trust::Refusal::NotYourMeeting) if sender.is_me => None,
+        Some(trust::Refusal::NotTheOrganizer) => Some(match (method, organizer) {
+            (Method::Cancel, Some(name)) => TrustBand {
+                tone: Tone::Danger,
+                text: trf!("This cancellation for {title} does not come from its organizer, {name}. Your calendar was not changed.", title = title, name = name),
+                under: (!sender.address.is_empty()).then(|| trf!("Sent by {sender}. If {name} did cancel, ask them to send it again themselves.", sender = sender.address, name = name)),
+            },
+            (Method::Cancel, None) => TrustBand {
+                tone: Tone::Danger,
+                text: trf!("This cancellation for {title} does not come from an organizer: the event in your calendar has none. Your calendar was not changed.", title = title),
+                under: sent_by,
+            },
+            (_, Some(name)) => TrustBand {
+                tone: Tone::Danger,
+                text: trf!("This update for {title} does not come from its organizer, {name}: it can't change your calendar, and it can't be answered.", title = title, name = name),
+                under: (!sender.address.is_empty()).then(|| trf!("Sent by {sender}. If {name} did change it, ask them to send it again themselves.", sender = sender.address, name = name)),
+            },
+            (_, None) => TrustBand {
+                tone: Tone::Danger,
+                text: trf!("This update for {title} does not come from an organizer: the event in your calendar has none. It can't change your calendar, and it can't be answered.", title = title),
+                under: sent_by,
+            },
+        }),
+        Some(trust::Refusal::YouOrganize) => Some(TrustBand {
+            tone: Tone::Neutral,
+            text: match method {
+                Method::Cancel => trf!("You organize {title}: only you can cancel it. Your calendar was not changed.", title = title),
+                _ => trf!("You organize {title}: only you change it. This message can't change your calendar.", title = title),
+            },
+            under: sent_by,
+        }),
+        Some(trust::Refusal::Outdated) => Some(TrustBand {
+            tone: Tone::Neutral,
+            text: match method {
+                Method::Cancel => trf!("This cancellation for {title} is older than the meeting in your calendar. Your calendar was not changed.", title = title),
+                _ => tr("This update is older than the meeting in your calendar: it can't change it. You can still answer.").to_owned(),
+            },
+            under: None,
+        }),
+        Some(trust::Refusal::NotYourMeeting) => Some(TrustBand {
+            tone: Tone::Neutral,
+            text: tr("This answer is about a meeting you don't organize, or one not in your calendar: it can't change your calendar.").to_owned(),
+            under: None,
+        }),
+        Some(trust::Refusal::NotFromTheGuest) => Some(TrustBand {
+            tone: Tone::Danger,
+            text: tr("This answer doesn't come from the guest it answers for: it can't change your calendar.").to_owned(),
+            under: sent_by,
+        }),
+        None => None,
+    };
+    // The sender isn't the organizer the message names: said unless the refusal says more.
+    let warned = verdict.warnings.contains(&trust::Warning::SenderNotOrganizer) && matches!(verdict.refusal, None | Some(trust::Refusal::Outdated));
+    if warned && !sender.address.is_empty() {
+        let text = match (method, named) {
+            (Method::Request, Some(o)) => trf!("Sent by {sender}, not by the organizer it names ({organizer}). Check before you answer: answering tells the organizer.", sender = sender.address, organizer = o),
+            (Method::Request, None) => trf!("Sent by {sender}, and it names no organizer. Check before you answer.", sender = sender.address),
+            (Method::Cancel, Some(o)) => trf!("Sent by {sender}, not by the organizer it names ({organizer}). Check before you remove it from your calendar.", sender = sender.address, organizer = o),
+            (_, Some(o)) => trf!("Sent by {sender}, not by the organizer it names ({organizer}).", sender = sender.address, organizer = o),
+            (_, None) => trf!("Sent by {sender}, and it names no organizer.", sender = sender.address),
+        };
+        bands.push(TrustBand { tone: Tone::Warn, text, under: None });
+    }
+    bands.extend(refused);
+    bands
+}
+
+/// A band across the top of the card, in the card's own top corners when it is the first.
+fn top_band(ui: &mut Ui, first: bool, fill: Color32, add: impl FnOnce(&mut Ui)) {
+    let corners = if first { CornerRadius { nw: 11, ne: 11, sw: 0, se: 0 } } else { CornerRadius::same(0) };
+    Frame::new()
+        .outer_margin(Margin { left: 1, right: 1, top: if first { 1 } else { 0 }, bottom: 0 })
+        .fill(fill)
+        .corner_radius(corners)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui);
+        });
+}
+
+/// The engine's texts for a meeting message it refused ([`mailalm_engine::refusal_text`]), shown
+/// in the status bar: keys here, so that the table translates them (`crate::i18n::tr_text`).
+#[cfg(test)]
+const ENGINE_REFUSALS: [&str; 5] = [
+    crate::i18n::tr_key("This message changes a meeting you organize: only you change it, so nothing was done."),
+    crate::i18n::tr_key("This message doesn't come from the organizer your calendar has for this meeting: nothing was done."),
+    crate::i18n::tr_key("This message is older than the meeting in your calendar: nothing was done."),
+    crate::i18n::tr_key("This answer is about a meeting you don't organize: nothing was done."),
+    crate::i18n::tr_key("This answer doesn't come from the guest it answers for: nothing was done."),
+];
+
 /// The hours around the invitation: its own row (dashed: not in the calendar), then each
 /// account's row with what takes its time then, in the account's colour.
 fn timeline(ui: &mut Ui, cx: &Ctx<'_>, taken: &[(AccountId, Vec<(i64, i64, String)>)], ev: &CalendarEvent, color: Color32) {
@@ -640,5 +793,55 @@ LOCATION:Room 4\nEND:VEVENT\nEND:VCALENDAR\n";
         assert!(c[1].contains("Room 4 → Room 5"));
         assert!(proposal("2026-11-25", "15:00", "14:00").is_none());
         assert!(proposal("2026-11-25", "14:00", "15:00").is_some());
+    }
+
+    #[test]
+    fn the_panel_says_why_a_meeting_message_was_refused() {
+        use mailalm_model::pim::trust::{Refusal, Verdict, Warning};
+        let other = Sender { address: "updates@calendar-mail.example", is_me: false };
+        let refused = |refusal: Refusal| Verdict { refusal: Some(refusal), warnings: Vec::new() };
+        // A cancellation from someone else than the calendar's organizer: red, and who sent it.
+        let bands = trust_bands(Method::Cancel, &refused(Refusal::NotTheOrganizer), "Quarterly planning", Some("Ana Lima"), Some("ana@studio.example"), &other);
+        assert_eq!(bands.len(), 1);
+        assert_eq!(bands[0].tone, Tone::Danger);
+        assert!(bands[0].text.contains("Quarterly planning") && bands[0].text.contains("Ana Lima"));
+        assert!(bands[0].under.as_deref().is_some_and(|u| u.contains("updates@calendar-mail.example")));
+        // Every refusal says something, for every method that can bring it.
+        for (method, refusal) in [
+            (Method::Request, Refusal::NotTheOrganizer),
+            (Method::Request, Refusal::YouOrganize),
+            (Method::Request, Refusal::Outdated),
+            (Method::Cancel, Refusal::YouOrganize),
+            (Method::Cancel, Refusal::Outdated),
+            (Method::Cancel, Refusal::NotTheOrganizer),
+            (Method::Reply, Refusal::NotYourMeeting),
+            (Method::Reply, Refusal::NotFromTheGuest),
+            (Method::Counter, Refusal::NotFromTheGuest),
+        ] {
+            let bands = trust_bands(method, &refused(refusal), "Standup", None, None, &other);
+            assert!(bands.len() == 1 && !bands[0].text.is_empty(), "{method:?} {refusal:?}");
+        }
+        // The user's own answer or meeting, as kept in Sent: nothing to say.
+        let me = Sender { address: "me@mail.example", is_me: true };
+        assert!(trust_bands(Method::Reply, &refused(Refusal::NotYourMeeting), "Standup", None, None, &me).is_empty());
+        assert!(trust_bands(Method::Request, &refused(Refusal::YouOrganize), "Standup", None, None, &me).is_empty());
+        // A sender who isn't the organizer it names: a warning, alone or beside an older update.
+        let warned = |refusal: Option<Refusal>| Verdict { refusal, warnings: vec![Warning::SenderNotOrganizer] };
+        let bands = trust_bands(Method::Request, &warned(None), "Board review", None, Some("ceo@studio.example"), &Sender { address: "events@promo.example", is_me: false });
+        assert_eq!(bands.iter().map(|b| b.tone).collect::<Vec<_>>(), vec![Tone::Warn]);
+        assert!(bands[0].text.contains("events@promo.example") && bands[0].text.contains("ceo@studio.example"));
+        assert_eq!(trust_bands(Method::Request, &warned(Some(Refusal::Outdated)), "Standup", None, Some("ann@studio.example"), &other).len(), 2);
+        // A refusal that says more replaces the warning.
+        assert_eq!(trust_bands(Method::Cancel, &warned(Some(Refusal::NotTheOrganizer)), "Standup", Some("Ann"), Some("ann@studio.example"), &other).len(), 1);
+        // Allowed, from the organizer: nothing.
+        assert!(trust_bands(Method::Request, &Verdict::default(), "Standup", None, Some("ann@studio.example"), &other).is_empty());
+    }
+
+    #[test]
+    fn the_engine_refusals_are_keys_of_the_table() {
+        use mailalm_model::pim::trust::Refusal;
+        for r in [Refusal::YouOrganize, Refusal::NotTheOrganizer, Refusal::Outdated, Refusal::NotYourMeeting, Refusal::NotFromTheGuest] {
+            assert!(ENGINE_REFUSALS.contains(&mailalm_engine::refusal_text(r)), "{r:?}");
+        }
     }
 }

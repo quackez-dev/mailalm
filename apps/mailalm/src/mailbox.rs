@@ -188,7 +188,9 @@ impl Mailboxes {
                 state.activity = text;
                 Outcome::None
             }
-            Event::Error { text, .. } => Outcome::Error(text),
+            // The engine writes in English; the texts the table knows are shown translated (a
+            // meeting message refused: `crate::invitation::ENGINE_REFUSALS`).
+            Event::Error { text, .. } => Outcome::Error(crate::i18n::tr_text(text)),
             Event::Sent { subject, .. } => Outcome::Sent { account, subject },
             Event::SendFailed { text, message, .. } => Outcome::SendFailed { account, text, message },
             Event::SearchResults { id, hits, .. } => Outcome::SearchResults { account, id, hits },

@@ -60,6 +60,7 @@ mod unsubscribe;
 mod worker;
 
 pub use local::is_calendar_part;
+pub use pim_sync::refusal_text;
 pub use signin::{OAuthAccount, google_available, google_sign_in, microsoft_available, microsoft_sign_in};
 
 /// The time zone rules the workers read and write times with (the app's zone database).

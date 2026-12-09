@@ -79,6 +79,18 @@ pub fn tr(english: &'static str) -> &'static str {
     }
 }
 
+/// A text that comes from elsewhere (the engine's), in the language shown: its translation when
+/// the table has it as a key, else as it came.
+pub fn tr_text(text: String) -> String {
+    match language() {
+        Language::English => text,
+        Language::French => match french(&text) {
+            Some(french) => french.to_owned(),
+            None => text,
+        },
+    }
+}
+
 /// An English text kept as it is (in a constant, a list, a value stored), and translated with
 /// [`tr`] where it is shown. It marks the text for the table's test.
 pub const fn tr_key(english: &'static str) -> &'static str {

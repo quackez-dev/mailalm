@@ -141,8 +141,9 @@ pub(crate) fn find_event(store: &Store, e: &CalendarEvent) -> Option<CalendarEve
     None
 }
 
-/// Why a meeting message was not taken in, said to the user (R-2).
-pub(crate) fn refusal_text(why: Refusal) -> &'static str {
+/// Why a meeting message was not taken in, said to the user (R-2). In English: MailALM's
+/// interface translates these texts as its own (`ENGINE_REFUSALS` in its `invitation.rs`).
+pub fn refusal_text(why: Refusal) -> &'static str {
     match why {
         Refusal::YouOrganize => "This message changes a meeting you organize: only you change it, so nothing was done.",
         Refusal::NotTheOrganizer => "This message doesn't come from the organizer your calendar has for this meeting: nothing was done.",
