@@ -510,3 +510,169 @@ fn drafts_are_saved_replaced_and_deleted() {
     assert!(seen[2].starts_with("PUT ") && seen[3].starts_with("POST /upload/gmail/v1/users/me/drafts?uploadType=media "), "{}", seen[3]);
     assert!(seen[5].starts_with("DELETE /gmail/v1/users/me/drafts/r-2 HTTP/1.1\r\n"), "{}", seen[5]);
 }
+
+/// A batch answer: `multipart/mixed` with this boundary (as Gmail names it in `Content-Type`).
+fn batch_answer(content_type: &str, body: &str) -> Vec<u8> {
+    format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+}
+
+/// One part of a batch answer, as Gmail writes it: request `n`'s answer.
+fn batch_part(boundary: &str, n: usize, status: &str, body: &str) -> String {
+    format!(
+        "--{boundary}\r\nContent-Type: application/http\r\nContent-ID: <response-item-{n}>\r\n\r\nHTTP/1.1 {status}\r\nContent-Type: application/json; charset=UTF-8\r\nVary: Origin\r\n\r\n{body}\r\n"
+    )
+}
+
+/// The boundary of a batch answer, quoted or not; nothing else is taken for one.
+#[test]
+fn batch_boundaries() {
+    assert_eq!(batch::boundary_of("multipart/mixed; boundary=batch_Ab-1").as_deref(), Some("batch_Ab-1"));
+    assert_eq!(batch::boundary_of("Multipart/Mixed;charset=utf-8; BOUNDARY=\"==x y==\"").as_deref(), Some("==x y=="));
+    for bad in [
+        "application/json; boundary=x",
+        "multipart/mixed",
+        "multipart/mixed; boundary=",
+        "multipart/mixed; boundary=\"\"",
+        "multipart/mixed; boundary=a\u{7f}b",
+        "multipart/mixed; boundary=\"ends with space \"",
+    ] {
+        assert_eq!(batch::boundary_of(bad), None, "{bad}");
+    }
+    let long = format!("multipart/mixed; boundary={}", "b".repeat(71));
+    assert_eq!(batch::boundary_of(&long), None);
+}
+
+/// The parts of a multipart body: between delimiter lines only (CRLF or LF), the line end before
+/// a delimiter left out, a preamble and an epilogue ignored; a body cut short gives nothing.
+#[test]
+fn batch_parts_are_cut_at_their_delimiters() {
+    let body = b"preamble --b not one\r\n--b\r\nA: 1\r\n\r\none\r\n--bX\r\nstill one\r\n--b  \r\n\r\ntwo\n--b--\r\nepilogue\r\n--b\r\nnot taken";
+    let parts = batch::parts(body, "b").unwrap();
+    assert_eq!(parts, [&b"A: 1\r\n\r\none\r\n--bX\r\nstill one"[..], &b"\r\ntwo"[..]]);
+    // LF only.
+    assert_eq!(batch::parts(b"--b\nx\n--b\ny\n--b--", "b").unwrap(), [&b"x"[..], &b"y"[..]]);
+    // An empty part.
+    assert_eq!(batch::parts(b"--b\r\n\r\n--b--\r\n", "b").unwrap(), [&b""[..]]);
+    // Cut short: no closing delimiter, or a delimiter line without its end.
+    assert_eq!(batch::parts(b"--b\r\nx\r\n--b\r\ny", "b"), None);
+    assert_eq!(batch::parts(b"--b\r\nx\r\n--b", "b"), None);
+    assert_eq!(batch::parts(b"", "b"), None);
+    assert_eq!(batch::parts(b"--b--", "b").unwrap(), Vec::<&[u8]>::new());
+}
+
+/// A part as the answer it holds: the request it answers by its `Content-ID`, the status, the
+/// headers and the body.
+#[test]
+fn batch_answers_inside_parts() {
+    let (n, r) = batch::answer_of(b"Content-Type: application/http\r\ncontent-id: <response-item-7>\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"error\":{}}").unwrap();
+    assert_eq!((n, r.status, r.header("content-type"), r.body.as_slice()), (7, 404, Some("application/json"), &b"{\"error\":{}}"[..]));
+    // LF only, no body.
+    let (n, r) = batch::answer_of(b"Content-ID: <response-item-0>\n\nHTTP/1.1 204 No Content\n").unwrap();
+    assert_eq!((n, r.status, r.body.len()), (0, 204, 0));
+    for bad in [
+        &b"Content-Type: application/http\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{}"[..],
+        b"Content-ID: <item-1>\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{}",
+        b"Content-ID: <response-item-x>\r\n\r\nHTTP/1.1 200 OK\r\n\r\n{}",
+        b"Content-ID: <response-item-1>\r\n\r\nHTTP/1.1 2000 OK\r\n\r\n{}",
+        b"Content-ID: <response-item-1>\r\n\r\nSMTP 200 OK\r\n\r\n{}",
+        b"Content-ID: <response-item-1>\r\n\r\n",
+    ] {
+        assert!(batch::answer_of(bad).is_none(), "{}", String::from_utf8_lossy(bad));
+    }
+}
+
+/// Several messages' metadata in one batch: each answer matched by its `Content-ID`, in any
+/// order; a message gone, turned away, refused, answered for another message or not answered at
+/// all is told as such; the request asks each message as `metadata` does.
+#[test]
+fn metadata_in_a_batch() {
+    let message = |id: &str, subject: &str| {
+        json!({
+            "id": id,
+            "labelIds": ["INBOX", "UNREAD"],
+            "payload": {"headers": [
+                {"name": "From", "value": "Zoe <zoe@studio.example>"},
+                {"name": "Subject", "value": subject},
+                {"name": "Authentication-Results", "value": "mx.google.com; dmarc=pass (p=REJECT) header.from=studio.example"},
+            ]},
+        })
+        .to_string()
+    };
+    let b = "batch_Zx9";
+    let body = [
+        batch_part(b, 2, "404 Not Found", r#"{"error":{"code":404,"message":"Requested entity was not found."}}"#),
+        batch_part(b, 0, "200 OK", &message("18c1", "Plans")),
+        batch_part(b, 3, "429 Too Many Requests", r#"{"error":{"code":429,"message":"Too many concurrent requests for user"}}"#),
+        batch_part(b, 4, "400 Bad Request", r#"{"error":{"code":400,"message":"Invalid id value"}}"#),
+        // Request 5's answer names another message.
+        batch_part(b, 5, "200 OK", &message("18aa", "Other")),
+        batch_part(b, 1, "200 OK", &message("18c0", "Lunch")),
+        // Request 0 answered twice: the first answer is kept.
+        batch_part(b, 0, "200 OK", &message("18c1", "Twice")),
+        // Not one of the batch's.
+        batch_part(b, 40, "200 OK", &message("18c1", "Far")),
+        batch_part(b, 7, "503 Service Unavailable", ""),
+        format!("--{b}--\r\n"),
+    ]
+    .concat();
+    let (base, seen) = serve(vec![batch_answer(&format!("multipart/mixed; boundary={b}"), &body)]);
+    let mut c = client(&base);
+    let ids: Vec<String> = ["18c1", "18c0", "18bf", "18be", "18bd", "18bc", "18bb", "18ba"].iter().map(|s| s.to_string()).collect();
+    let got = c.metadata_batch(&ids).unwrap();
+    assert_eq!(got.len(), 8);
+    let Batched::Found(first) = &got[0] else { panic!("{:?}", got[0]) };
+    assert_eq!((first.id.as_str(), first.summary.subject.as_str(), first.summary.flags.seen), ("18c1", "Plans", false));
+    assert_eq!(first.summary.dmarc, mailalm_model::SenderDmarc::Passed);
+    assert!(matches!(&got[1], Batched::Found(m) if m.id == "18c0" && m.summary.subject == "Lunch"), "{:?}", got[1]);
+    assert_eq!(got[2], Batched::Gone);
+    assert_eq!(got[3], Batched::Busy);
+    assert!(matches!(&got[4], Batched::Failed(m) if m.contains("HTTP 400")), "{:?}", got[4]);
+    assert!(matches!(&got[5], Batched::Failed(m) if m.contains("another message")), "{:?}", got[5]);
+    assert!(matches!(&got[6], Batched::Failed(m) if m.contains("nothing for this message")), "{:?}", got[6]);
+    assert_eq!(got[7], Batched::Busy);
+
+    let seen = seen.join().unwrap();
+    assert_eq!(seen.len(), 1);
+    let req = &seen[0];
+    assert!(req.starts_with("POST /batch/gmail/v1 HTTP/1.1\r\n"), "{req}");
+    assert!(req.contains("Content-Type: multipart/mixed; boundary=\"mailalm.batch.1\"\r\n"), "{req}");
+    assert!(req.contains("Authorization: Bearer tok-secret-xyz\r\n"), "{req}");
+    let fields = "metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References&metadataHeaders=Content-Type&metadataHeaders=Authentication-Results";
+    assert!(
+        req.contains(&format!(
+            "\r\n\r\n--mailalm.batch.1\r\nContent-Type: application/http\r\nContent-ID: <item-0>\r\n\r\nGET /gmail/v1/users/me/messages/18c1?format=metadata&{fields} HTTP/1.1\r\n\r\n--mailalm.batch.1\r\n"
+        )),
+        "{req}"
+    );
+    assert!(req.contains("Content-ID: <item-7>\r\n\r\nGET /gmail/v1/users/me/messages/18ba?format=metadata&"), "{req}");
+    assert!(req.ends_with("--mailalm.batch.1--\r\n"), "{req}");
+}
+
+/// A batch: a refused token in it is the batch's error (token hidden); an answer cut short or not
+/// multipart is an error; nothing is sent for an id that isn't one or for too many.
+#[test]
+fn metadata_batch_failures() {
+    let b = "bb";
+    let refused = [
+        batch_part(b, 0, "401 Unauthorized", r#"{"error":{"code":401,"message":"Invalid Credentials tok-secret-xyz"}}"#),
+        format!("--{b}--\r\n"),
+    ]
+    .concat();
+    let cut = batch_part(b, 0, "200 OK", r#"{"id":"18c1"}"#);
+    let (base, seen) = serve(vec![
+        batch_answer(&format!("multipart/mixed; boundary=\"{b}\""), &refused),
+        batch_answer(&format!("multipart/mixed; boundary={b}"), &cut),
+        answer("200 OK", r#"{"id":"18c1"}"#),
+    ]);
+    let mut c = client(&base);
+    let one = vec!["18c1".to_string()];
+    let e = c.metadata_batch(&one).unwrap_err();
+    assert!(matches!(&e, NetError::Auth(m) if m.contains("***") && !m.contains("tok-secret")), "{e}");
+    assert!(matches!(c.metadata_batch(&one), Err(NetError::Protocol(m)) if m.contains("cut short")));
+    assert!(matches!(c.metadata_batch(&one), Err(NetError::Protocol(m)) if m.contains("multipart")));
+    assert!(c.metadata_batch(&[]).unwrap().is_empty());
+    assert!(matches!(c.metadata_batch(&["18c1".to_string(), "a/b".to_string()]), Err(NetError::Invalid(_))));
+    let many: Vec<String> = (0..=MAX_BATCH).map(|n| format!("18{n:x}")).collect();
+    assert!(matches!(c.metadata_batch(&many), Err(NetError::Invalid(_))));
+    assert_eq!(seen.join().unwrap().len(), 3);
+}

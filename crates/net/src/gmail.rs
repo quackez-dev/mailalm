@@ -1,7 +1,8 @@
 //! Gmail through the Gmail API (v1), over HTTPS with an OAuth bearer token ([`crate::oauth`]):
 //! the mailbox's address, what changed in it since a history id, its labels, the ids of the
-//! messages under labels, a message's header fields or its whole source, label changes, the bin,
-//! sending a MIME message, and the filters MailALM blocks and allows senders with.
+//! messages under labels, a message's header fields (or many messages' in one batch request) or
+//! its whole source, label changes, the bin, sending a MIME message, and the filters MailALM
+//! blocks and allows senders with.
 //!
 //! Gmail has labels rather than folders: a message is in the Inbox because it has the `INBOX`
 //! label, in the spam because it has `SPAM`, and its id never changes. Listings go on by page
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use crate::http::{self, Agent, Request, Response};
 use crate::{NetError, Result, clip};
 
+mod batch;
 mod convert;
 mod rules;
 
@@ -55,6 +57,15 @@ const MAX_FILTERS: usize = 1000;
 const BUSY_ROUNDS: u32 = 4;
 /// Longest single wait in seconds, whatever `Retry-After` says.
 const BUSY_WAIT_CAP: u64 = 20;
+/// Messages one batch request asks for at most (Gmail takes 100 requests in a batch, and advises
+/// 50 at most: each still counts against the quota).
+pub const MAX_BATCH: usize = 100;
+/// Largest batch answer accepted: as for any JSON answer (50 messages' header fields are far
+/// below).
+const MAX_BATCH_ANSWER: usize = MAX_JSON;
+/// The boundary of MailALM's batch requests: `.` is in no message id (`convert::id_ok`), so it
+/// never comes up inside a part.
+const BATCH_BOUNDARY: &str = "mailalm.batch.1";
 
 /// The mailbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +136,20 @@ pub struct GmailMessage {
     pub labels: Vec<String>,
     /// What the message list needs (its `uid` is 0: the engine numbers messages).
     pub summary: Summary,
+}
+
+/// What one message of a batch ([`GmailClient::metadata_batch`]) came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Batched {
+    /// Its labels and header fields, as [`GmailClient::metadata`] gives them.
+    Found(GmailMessage),
+    /// Gone (404).
+    Gone,
+    /// Gmail turned it away (busy, throttled) or failed on the way: to ask again, later or alone.
+    Busy,
+    /// Refused, or an answer that can't be read (or is for another message), or none at all:
+    /// why, the token blanked out.
+    Failed(String),
 }
 
 /// What one of MailALM's filters does with the sender's mail.
@@ -330,20 +355,94 @@ impl GmailClient {
     /// gone (404).
     pub fn metadata(&mut self, id: &str) -> Result<Option<GmailMessage>> {
         check_id(id)?;
-        let fields: String = convert::HEADERS.iter().map(|h| format!("&metadataHeaders={h}")).collect();
-        let url = format!("{}/messages/{}?format=metadata{fields}", self.api(), http::pct(id));
+        let url = format!("{}{}", self.api(), metadata_path(id));
         let resp = self.call(Request::get(&url, MAX_JSON))?;
         if resp.status == 404 {
             return Ok(None);
         }
         self.checked(&resp)?;
-        let v = json_of(&resp)?;
-        if !v.is_object() {
-            return Err(NetError::Protocol("Gmail sent a message that isn't one".into()));
+        message_of(id, &json_of(&resp)?).map(Some)
+    }
+
+    /// The labels and header fields of several messages (at most [`MAX_BATCH`]) in one request:
+    /// Gmail's batch (`POST /batch/gmail/v1`, a `multipart/mixed` body with one request per
+    /// message, each as [`GmailClient::metadata`] asks it), answered with one part per message,
+    /// in any order, matched by its `Content-ID`. What each came to, in the order of `ids`. Every
+    /// id is checked before anything is sent. Each message still counts against Gmail's quota:
+    /// one Gmail turned away is [`Batched::Busy`], to ask again. A refused token, for the batch
+    /// or for one of its messages, is the batch's error ([`NetError::Auth`]): the caller signs in
+    /// again and sends it again.
+    pub fn metadata_batch(&mut self, ids: &[String]) -> Result<Vec<Batched>> {
+        check_ids(ids)?;
+        if ids.len() > MAX_BATCH {
+            return Err(NetError::Invalid(format!("{} messages in one batch (at most {MAX_BATCH})", ids.len())));
         }
-        let labels = convert::labels_of(&v);
-        let summary = convert::summary_of(&v, &labels);
-        Ok(Some(GmailMessage { id: id.to_string(), labels, summary }))
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut body = String::new();
+        for (n, id) in ids.iter().enumerate() {
+            body.push_str(&format!(
+                "--{BATCH_BOUNDARY}\r\nContent-Type: application/http\r\nContent-ID: <item-{n}>\r\n\r\nGET /gmail/v1/users/me{} HTTP/1.1\r\n\r\n",
+                metadata_path(id)
+            ));
+        }
+        body.push_str(&format!("--{BATCH_BOUNDARY}--\r\n"));
+        let url = format!("{}/batch/gmail/v1", self.base);
+        let req = Request::post(&url, &format!("multipart/mixed; boundary=\"{BATCH_BOUNDARY}\""), body.into_bytes(), MAX_BATCH_ANSWER);
+        // A kept connection found closed before any answer: once more on a new one (a batch of
+        // reads may go twice).
+        let resp = match self.exchange(req.clone(), true, true) {
+            Err(f) if f.stale => self.exchange(req, true, true),
+            other => other,
+        }
+        .map_err(|f| self.hide(f.error))?;
+        self.checked(&resp)?;
+        let boundary = resp
+            .header("Content-Type")
+            .and_then(batch::boundary_of)
+            .ok_or_else(|| NetError::Protocol("Gmail's batch answer isn't multipart/mixed".into()))?;
+        let parts = batch::parts(&resp.body, &boundary).ok_or_else(|| NetError::Protocol("Gmail's batch answer was cut short".into()))?;
+        let mut out: Vec<Option<Batched>> = ids.iter().map(|_| None).collect();
+        for part in parts {
+            let Some((n, answer)) = batch::answer_of(part) else { continue };
+            let (Some(slot), Some(id)) = (out.get_mut(n), ids.get(n)) else { continue };
+            // Answered twice: the first answer is kept.
+            if slot.is_some() {
+                continue;
+            }
+            if answer.status == 401 {
+                return Err(self.checked(&answer).err().unwrap_or_else(|| NetError::Auth("Google refused the access token".into())));
+            }
+            *slot = Some(self.batched(id, &answer));
+        }
+        Ok(out.into_iter().map(|b| b.unwrap_or_else(|| Batched::Failed("Gmail's batch answer has nothing for this message".into()))).collect())
+    }
+
+    /// One answer of a batch, for the message `id`.
+    fn batched(&self, id: &str, answer: &Response) -> Batched {
+        if answer.status == 404 {
+            return Batched::Gone;
+        }
+        // Turned away, or failed on the way: a read, asked again.
+        if busy(answer).is_some() {
+            return Batched::Busy;
+        }
+        if let Err(e) = self.checked(answer) {
+            return Batched::Failed(e.to_string());
+        }
+        let v = match json_of(answer) {
+            Ok(v) => v,
+            Err(e) => return Batched::Failed(e.to_string()),
+        };
+        // The answer names its message: one for another is never taken for this one.
+        if v.get("id").and_then(Value::as_str) != Some(id) {
+            return Batched::Failed("Gmail's answer is for another message".into());
+        }
+        match message_of(id, &v) {
+            Ok(m) => Batched::Found(m),
+            Err(e) => Batched::Failed(self.hide(e).to_string()),
+        }
     }
 
     /// The message's source (`format=raw`, base64url decoded); `Ok(None)` when it is gone (404).
@@ -577,6 +676,23 @@ fn check_id(id: &str) -> Result<()> {
 /// Every message id checked before anything is sent.
 fn check_ids(ids: &[String]) -> Result<()> {
     ids.iter().try_for_each(|id| check_id(id))
+}
+
+/// A message's labels and the header fields the message list needs ([`convert::HEADERS`]), as
+/// asked for: the path under the mailbox's (`…/users/me`). `id` is checked already.
+fn metadata_path(id: &str) -> String {
+    let fields: String = convert::HEADERS.iter().map(|h| format!("&metadataHeaders={h}")).collect();
+    format!("/messages/{}?format=metadata{fields}", http::pct(id))
+}
+
+/// A message from its metadata's JSON.
+fn message_of(id: &str, v: &Value) -> Result<GmailMessage> {
+    if !v.is_object() {
+        return Err(NetError::Protocol("Gmail sent a message that isn't one".into()));
+    }
+    let labels = convert::labels_of(v);
+    let summary = convert::summary_of(v, &labels);
+    Ok(GmailMessage { id: id.to_string(), labels, summary })
 }
 
 /// The id in a `drafts.create` or `drafts.update` answer.
