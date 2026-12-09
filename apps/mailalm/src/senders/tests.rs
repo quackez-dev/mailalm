@@ -36,25 +36,32 @@ fn a_bimi_record_without_an_https_logo_gives_none() {
 fn a_dmarc_policy_is_enforced_only_at_quarantine_or_reject_for_all_mail() {
     let d = bimi::parse_dmarc("v=DMARC1; p=reject; rua=mailto:d@example.com").expect("a record");
     assert_eq!(d, Policy { p: "reject".to_owned(), sp: None, pct: 100 });
-    assert!(bimi::enforced(&d, false) && bimi::enforced(&d, true));
+    assert!(bimi::enforced(&d));
+    assert!(bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=Quarantine; sp=reject").expect("a record")));
     let q = bimi::parse_dmarc("v=DMARC1; p=Quarantine; sp=none").expect("a record");
-    assert!(bimi::enforced(&q, false));
-    assert!(!bimi::enforced(&q, true), "sp=none for subdomains");
-    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=none").expect("a record"), false));
-    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=reject; pct=50").expect("a record"), false));
+    assert!(!bimi::enforced(&q), "sp=none: the logo would stand for subdomains' mail too");
+    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=none; sp=reject").expect("a record")));
+    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=reject; pct=50").expect("a record")));
     assert_eq!(bimi::parse_dmarc("v=DMARC1; rua=mailto:d@example.com"), None, "no p=");
     assert_eq!(bimi::parse_dmarc("v=DMARC1; p=reject; pct=lots"), None);
 }
 
 #[test]
-fn the_organizational_domain_is_its_last_labels() {
-    assert_eq!(bimi::org_domain("example.com"), "example.com");
-    assert_eq!(bimi::org_domain("mail.example.com"), "example.com");
-    assert_eq!(bimi::org_domain("a.b.c.example.com"), "example.com");
-    assert_eq!(bimi::org_domain("news.bbc.co.uk"), "bbc.co.uk");
-    assert_eq!(bimi::org_domain("bbc.co.uk"), "bbc.co.uk");
-    assert_eq!(bimi::org_domain("courriel.desjardins.qc.ca"), "desjardins.qc.ca");
-    assert_eq!(bimi::org_domain("x.videotron.ca"), "videotron.ca");
+fn the_organizational_domain_comes_from_the_public_suffix_list() {
+    let org = |d: &str| bimi::org_domain(d);
+    assert_eq!(org("example.com").as_deref(), Some("example.com"));
+    assert_eq!(org("mail.example.com").as_deref(), Some("example.com"));
+    assert_eq!(org("a.b.c.example.com").as_deref(), Some("example.com"));
+    assert_eq!(org("news.example.co.uk").as_deref(), Some("example.co.uk"));
+    assert_eq!(org("courriel.example.qc.ca").as_deref(), Some("example.qc.ca"));
+    // A shared host's customer is its own organization, not the host.
+    assert_eq!(org("support.shop.github.io").as_deref(), Some("shop.github.io"));
+    // A public suffix itself: none (no picture from the internet).
+    for suffix in ["com", "co.uk", "qc.ca", "github.io"] {
+        assert_eq!(org(suffix), None, "{suffix}");
+    }
+    assert_eq!(bimi::org_of("Zoe <zoe@R1234.News.Example.COM>").as_deref(), Some("example.com"));
+    assert_eq!(bimi::org_of("zoe@github.io"), None);
 }
 
 #[test]
@@ -105,25 +112,17 @@ fn a_logo_is_found_only_under_an_enforced_dmarc_policy() {
     assert_eq!(look("example.com", &[("_dmarc.example.com", &["v=DMARC1; p=quarantine"]), ("default._bimi.example.com", two)]).0, Ok(None));
 }
 
+/// Only the organizational domain is asked about: its policy must hold for its subdomains too.
 #[test]
-fn a_subdomain_falls_back_on_its_organizational_domain() {
+fn a_policy_must_be_enforced_for_the_subdomains_too() {
     let (found, asked) = look(
-        "news.example.com",
-        &[("_dmarc.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.example.com", &["v=spf1 -all", "v=BIMI1; l=https://example.com/l.svg"])],
-    );
-    assert_eq!(found, Ok(Some("https://example.com/l.svg".to_owned())));
-    assert_eq!(asked, ["_dmarc.news.example.com", "_dmarc.example.com", "default._bimi.news.example.com", "default._bimi.example.com"]);
-    // The organizational domain's sp=none leaves its subdomains without a logo.
-    let (found, _) = look(
-        "news.example.com",
+        "example.com",
         &[("_dmarc.example.com", &["v=DMARC1; p=reject; sp=none"]), ("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])],
     );
     assert_eq!(found, Ok(None));
-    // The subdomain's own BIMI record wins, even declining.
-    let (found, _) = look(
-        "news.example.com",
-        &[("_dmarc.news.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.news.example.com", &["v=BIMI1; l="]), ("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])],
-    );
+    assert_eq!(asked, ["_dmarc.example.com"]);
+    // A record that declines: none.
+    let (found, _) = look("example.com", &[("_dmarc.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.example.com", &["v=spf1 -all", "v=BIMI1; l="])]);
     assert_eq!(found, Ok(None));
 }
 
@@ -224,6 +223,32 @@ fn passed_domains_are_remembered_and_forgotten() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn entries_no_longer_looked_up_are_deleted() {
+    let dir = scratch("purge");
+    let now = 1_800_000_000;
+    let entry = |at: i64| Entry { kind: Kind::None, at, tag: String::new(), pixels: Vec::new() };
+    let fresh = cache::logo_path(&dir, "example.com");
+    let old = cache::logo_path(&dir, "old.example");
+    let ahead = cache::site_path(&dir, "ahead.example");
+    let photo = cache::photo_path(&dir, 3, "gone");
+    std::fs::create_dir_all(dir.join("3")).expect("an account's cache");
+    cache::write(&fresh, &dir, &entry(now - cache::KEEP)).expect("written");
+    cache::write(&old, &dir, &entry(now - cache::PURGE_AFTER - 1)).expect("written");
+    cache::write(&ahead, &dir, &entry(now + cache::PURGE_AFTER)).expect("written");
+    cache::write(&photo, &dir.join("3"), &entry(now - 2 * cache::PURGE_AFTER)).expect("written");
+    let damaged = dir.join("senders").join("gravatar").join("0000000000000000.pic");
+    std::fs::create_dir_all(damaged.parent().expect("its folder")).expect("a folder");
+    std::fs::write(&damaged, b"MALM").expect("written");
+    let writing = dir.join("senders").join("logos").join("d-new.example.pic.tmp");
+    std::fs::write(&writing, b"MALM").expect("written");
+    assert_eq!(cache::purge(&dir, now), 4);
+    assert!(fresh.is_file(), "still looked up");
+    assert!(!old.exists() && !ahead.exists() && !photo.exists() && !damaged.exists());
+    assert!(writing.is_file(), "a file being written is left alone");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---- the DMARC gate ----
 
 fn auth(header: &str) -> Authentication {
@@ -243,13 +268,32 @@ fn only_a_dmarc_pass_for_the_from_domain_counts() {
 }
 
 #[test]
-fn a_failed_message_or_junk_shows_nothing_an_unverified_one_nothing_from_the_internet() {
-    assert_eq!(allowed(Dmarc::Failed, false), (false, false));
-    assert_eq!(allowed(Dmarc::Unknown, false), (true, false));
-    assert_eq!(allowed(Dmarc::Passed, false), (true, true));
-    assert_eq!(allowed(Dmarc::Passed, true), (false, false), "nothing in Junk");
-    assert_eq!(allowed(Dmarc::Unknown, true), (false, false));
-    assert_eq!(allowed(Dmarc::Unchecked, false), (true, false), "not read yet: as unknown");
+fn only_a_sender_that_passed_shows_a_picture_out_of_junk() {
+    assert!(allowed(Dmarc::Passed, false));
+    assert!(!allowed(Dmarc::Failed, false));
+    assert!(!allowed(Dmarc::Unknown, false), "not checked: the initials, even for a contact");
+    assert!(!allowed(Dmarc::Unchecked, false), "not read yet: as unknown");
+    assert!(!allowed(Dmarc::Passed, true), "nothing in Junk");
+}
+
+/// A contact's photo too shows only for a message whose sender check passed: a contact forged
+/// on a domain without DMARC keeps the initials.
+#[test]
+fn a_contacts_photo_needs_a_sender_that_passed() {
+    let folder = scratch("contact");
+    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    s.contacts.insert(
+        "zoe@example.com".to_owned(),
+        vec![Known { account: AccountId(1), id: "c1".to_owned(), tag: "t".to_owned(), origin: ContactOrigin::Own }],
+    );
+    s.want("zoe@example.com", None, Dmarc::Unknown, false);
+    assert!(s.jobs.is_empty(), "unknown: nothing, not even the contact's photo");
+    s.slots.insert(Key::Contact(AccountId(1), "c1".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    assert_eq!(s.picture("zoe@example.com", None, Dmarc::Unknown, false), None);
+    s.slots.clear();
+    s.want("zoe@example.com", None, Dmarc::Passed, false);
+    assert!(matches!(s.jobs.front(), Some(Job::Cached { key: Key::Contact(AccountId(1), id), .. }) if id == "c1"), "passed: the contact's photo first");
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// An empty folder of its own for a test.
@@ -340,8 +384,13 @@ fn the_sources_come_in_order_each_with_its_switch() {
     // A public mail service's sender: no website icon; a domain that never passed: no logo.
     s.set_choice(SenderPictures::default());
     assert_eq!(keys(&s, "ann@gmail.com", true), [Key::Gravatar("ann@gmail.com".to_owned())]);
-    // A subdomain: the logo of its own name, the icon of its organization's site.
-    assert_eq!(keys(&s, "a@news.example.com", true), [Key::Gravatar("a@news.example.com".to_owned()), Key::Site("example.com".to_owned())]);
+    // A subdomain (one for each recipient, say): its organization's logo and site, never its own
+    // name's; a public suffix: nothing from the internet.
+    assert_eq!(
+        keys(&s, "a@r1234.news.example.com", true),
+        [Key::Gravatar("a@r1234.news.example.com".to_owned()), Key::Domain("example.com".to_owned()), Key::Site("example.com".to_owned())]
+    );
+    assert!(keys(&s, "a@github.io", true).is_empty());
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -381,6 +430,56 @@ fn forgetting_all_pictures_deletes_them_only() {
     // Nothing kept: forgetting again is not an error.
     s.forget_all().expect("forgotten again");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A source turned off has its lookups waiting dropped, their slots freed; turned on again, they
+/// are looked up when wanted.
+#[test]
+fn turning_a_source_off_drops_its_lookups_waiting() {
+    let folder = scratch("switch");
+    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    s.message_read(&key(1), Some("mx; dmarc=pass header.from=example.com"), "zoe@example.com");
+    s.want("zoe@example.com", Some(&key(1)), Dmarc::Unknown, false);
+    assert_eq!(s.jobs.len(), 1, "Gravatar first");
+    s.set_choice(SenderPictures { gravatar: false, ..SenderPictures::default() });
+    assert!(s.jobs.is_empty(), "nothing more goes to Gravatar");
+    let gravatar = Key::Gravatar("zoe@example.com".to_owned());
+    assert!(s.slots.get(&gravatar).is_some_and(|slot| !slot.busy && !slot.done));
+    assert!(!s.source_on(&gravatar) && s.source_on(&Key::Domain("example.com".to_owned())));
+    // The next source is asked instead.
+    s.want("zoe@example.com", Some(&key(1)), Dmarc::Unknown, false);
+    assert_eq!(s.jobs.iter().map(|j| j.key().clone()).collect::<Vec<_>>(), [Key::Domain("example.com".to_owned())]);
+    // A contact unknown (or whose kind is off) is off.
+    assert!(!s.source_on(&Key::Contact(AccountId(1), "nobody".to_owned())));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Once every picture is forgotten, or pictures are turned off, a lookup under way writes nothing
+/// to the cache.
+#[test]
+fn a_lookup_under_way_writes_nothing_once_forgotten_or_off() {
+    let folder = scratch("gate-write");
+    std::fs::create_dir_all(folder.join("3")).expect("an account's cache");
+    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    let photo = |id: &str| Job::Photo {
+        key: Key::Contact(AccountId(3), id.to_owned()),
+        path: cache::photo_path(&folder, 3, id),
+        within: folder.join("3"),
+        tag: "t".to_owned(),
+        result: Ok(None),
+    };
+    let (gate, before) = (s.gate.clone(), s.epoch);
+    let _ = run(photo("a"), 1_800_000_000, &gate, before);
+    assert!(cache::photo_path(&folder, 3, "a").is_file(), "written while current");
+    s.forget_all().expect("forgotten");
+    let _ = run(photo("b"), 1_800_000_000, &gate, before);
+    assert!(!cache::photo_path(&folder, 3, "b").exists(), "nothing written after forgetting");
+    let now = s.epoch;
+    s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
+    let _ = run(photo("c"), 1_800_000_000, &gate, now);
+    assert!(!cache::photo_path(&folder, 3, "c").exists(), "nothing written once off");
+    assert_eq!(s.epoch, 2);
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 // ---- the pictures ----
@@ -503,8 +602,9 @@ fn a_home_page_declares_its_icons_on_its_own_site_only() {
     assert!(declared_icons(br#"<linkx rel="icon" href="/a.png"><link rel="icon" href="/b"#, "example.com", "example.com").len() <= 1);
 }
 
-/// The people search: the internet's pictures only for a domain whose mail passed DMARC, and a
-/// recipient's Gravatar picture only read from the disk, never asked of Gravatar.
+/// The people search: the internet's pictures only for an organization whose mail passed DMARC,
+/// and only read from the disk (kept from a sender's lookup): nothing is asked of the internet
+/// while the user types.
 #[test]
 fn the_people_search_shows_known_pictures_only() {
     let folder = scratch("people");
@@ -513,17 +613,20 @@ fn the_people_search_shows_known_pictures_only() {
     s.want_person("ann@unknown.example");
     assert!(s.jobs.is_empty());
     assert!(s.person_picture("ann@unknown.example").is_none());
-    // A domain that passed: Gravatar from the disk only, then the domain's logo looked up.
+    // A domain that passed: Gravatar, the logo and the site's icon, each from the disk only.
     s.passes.record("example.com", crate::time::now());
     s.want_person("Jo@Example.com");
-    assert_eq!(s.jobs.len(), 2);
+    assert_eq!(s.jobs.len(), 3);
+    assert!(s.jobs.iter().all(|j| matches!(j, Job::Kept { .. })), "no lookup on the internet");
     assert!(matches!(&s.jobs[0], Job::Kept { key: Key::Gravatar(a), .. } if a == "jo@example.com"));
-    assert_eq!(s.jobs[1].key(), &Key::Domain("example.com".to_owned()));
+    assert!(matches!(&s.jobs[1], Job::Kept { key: Key::Domain(d), path, .. } if d == "example.com" && *path == cache::logo_path(&folder, "example.com")));
+    assert_eq!(s.jobs[2].key(), &Key::Site("example.com".to_owned()));
+    assert!(s.person_picture("jo@example.com").is_none(), "not read yet: passed over");
     // Asked again while under way: nothing more.
     s.want_person("jo@example.com");
-    assert_eq!(s.jobs.len(), 2);
+    assert_eq!(s.jobs.len(), 3);
     // Gravatar had nothing kept for this address: looked up at once if this person writes.
-    let (key, got) = run(s.jobs.pop_front().expect("the Gravatar job"), 1_800_000_000);
+    let (key, got) = run(s.jobs.pop_front().expect("the Gravatar job"), 1_800_000_000, &s.gate, s.epoch);
     assert_eq!(key, Key::Gravatar("jo@example.com".to_owned()));
     assert!(matches!(got, Got::Nothing(1_800_000_000)));
     // Off: nothing.

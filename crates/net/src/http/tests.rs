@@ -239,6 +239,20 @@ fn a_kept_connection_is_reused_and_opened_again_once() {
     h.join().unwrap();
     let f = agent.send(&Request::post(&base, "text/plain", b"mail".to_vec(), 100), false).unwrap_err();
     assert!(f.stale, "{:?}", f.error);
+
+    // A request written whole that isn't idempotent (making an event): not sent again, even
+    // where a GET would be; the next request goes on a new connection. Its body is empty, so it
+    // goes in one write, which the closed connection still takes.
+    let (base, h) = serve_sessions(vec![vec![ok("one")], vec![ok("two")]]);
+    let mut agent = Agent::default();
+    assert_eq!(agent.send(&Request::get(&base, 100), true).unwrap().body, b"one");
+    let f = agent.send(&Request::new("POST", &format!("{base}/events"), 100), true).unwrap_err();
+    assert!(f.sent && f.stale, "{:?}", f.error);
+    assert_eq!(agent.send(&Request::get(&format!("{base}/2"), 100), true).unwrap().body, b"two");
+    let seen = h.join().unwrap();
+    assert_eq!(seen.len(), 2, "the POST went once, on the closed connection");
+    assert!(seen[1].starts_with("GET /2 "), "{}", seen[1]);
+    assert!(idempotent("GET") && idempotent("DELETE") && !idempotent("POST") && !idempotent("PATCH"));
 }
 
 /// A request's `Debug` shows no header value and no body: a token never reaches a log.
@@ -262,6 +276,33 @@ fn a_silent_server_is_a_closed_connection() {
     });
     assert!(matches!(get(&base, 10), Err(NetError::Closed(_)) | Err(NetError::Io(_))));
     h.join().unwrap();
+}
+
+/// A server that sends its answer a byte now and then, each well within a read's own timeout,
+/// can't hold a request past its time: the whole of it has a deadline.
+#[test]
+fn a_request_has_a_deadline_for_its_whole_answer() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let h = std::thread::spawn(move || {
+        let mut s = accept_within(&l, TEST_SERVER_WAIT).unwrap();
+        let mut reader = BufReader::new(s.try_clone().unwrap());
+        let _ = read_request(&mut reader);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(50));
+            if s.write_all(b"x").is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let r = send(&Request { time: Duration::from_millis(400), ..Request::get(&base, 1000) });
+    assert!(matches!(r, Err(NetError::Io(_))), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    h.join().unwrap();
+    // A picture and a provider's service have their own times.
+    assert_eq!((PICTURE_TIME, Request::get("https://h/", 1).time), (Duration::from_secs(15), API_TIME));
 }
 
 /// RFC 8058's one-click unsubscription: exactly its body, POSTed once, nothing else sent; a
@@ -326,6 +367,9 @@ fn a_web_picture_is_fetched_plainly() {
     assert!(fetch_picture("cid:abc", 100).is_err());
     assert!(fetch_picture("https://user@x.example/p.png", 100).is_err(), "no credentials in an address");
     assert!(matches!(fetch_picture(&format!("https://x.example/{}", "a".repeat(5000)), 100), Err(NetError::Invalid(_))));
+    // Port 443 only, for a host a message chose: refused before any lookup or connection.
+    assert!(matches!(fetch_picture("https://x.example:8443/p.png", 100), Err(NetError::Invalid(_))));
+    assert!(matches!(one_click_unsubscribe("https://x.example:25/u"), Err(NetError::Invalid(_))));
 }
 
 /// A BIMI logo: one GET asking for SVG, nothing of the user's in it, capped at 32 KB.

@@ -3,7 +3,7 @@ use super::*;
 
 /// The picture of an SVG at `side` pixels.
 fn draw(svg: &str, side: u32) -> Vec<u8> {
-    render(&parse(svg.as_bytes()).expect("a logo"), side)
+    render(&parse(svg.as_bytes()).expect("a logo"), side).expect("drawn")
 }
 
 /// The RGBA of a pixel.
@@ -294,7 +294,52 @@ fn broken_documents_are_refused() {
 #[test]
 fn huge_numbers_and_sides_stay_in_bounds() {
     let logo = parse(br#"<svg viewBox="0 0 10 10"><rect x="-1e300" y="-1e300" width="1e308" height="1e308"/><path d="M0 0 L1e200 5 L-1e200 9 Z" stroke="red" stroke-width="1e300"/></svg>"#).expect("a logo");
-    assert_eq!(render(&logo, 10).len(), 10 * 10 * 4);
-    assert_eq!(render(&logo, 100_000).len(), (MAX_SIDE * MAX_SIDE * 4) as usize);
-    assert_eq!(render(&logo, 0).len(), 4);
+    assert_eq!(render(&logo, 10).map(|p| p.len()), Some(10 * 10 * 4));
+    assert_eq!(render(&logo, 100_000).map(|p| p.len()), Some((MAX_SIDE * MAX_SIDE * 4) as usize));
+    assert_eq!(render(&logo, 0).map(|p| p.len()), Some(4));
+}
+
+/// About 3,000 curves, each blown up to the whole picture: some 90,000 points, as many edges
+/// filled; stroked wide, a hundred thousand polygons more. The work is capped for the whole logo,
+/// not each shape: such a logo is refused, never drawn for minutes.
+#[test]
+fn a_logo_too_costly_to_draw_is_refused() {
+    let curves = " c1 1 -1 1 0 0".repeat(3_000);
+    let filled = format!(r#"<svg viewBox="0 0 1 1"><path d="M0 0{curves}"/></svg>"#);
+    assert!(render(&parse(filled.as_bytes()).expect("read"), 96).is_none(), "too many edges");
+    let stroked = format!(r#"<svg viewBox="0 0 1 1"><path fill="none" stroke="red" stroke-width="0.5" d="M0 0{curves}"/></svg>"#);
+    assert!(render(&parse(stroked.as_bytes()).expect("read"), 96).is_none(), "too many points");
+    // A few curves of the same kind are drawn.
+    let few = format!(r#"<svg viewBox="0 0 1 1"><path fill="none" stroke="red" stroke-width="0.5" d="M0 0{}"/></svg>"#, " c1 1 -1 1 0 0".repeat(3));
+    assert!(render(&parse(few.as_bytes()).expect("read"), 96).is_some());
+}
+
+/// 6,000 edges, each from the top of the picture to its bottom: drawn on 96 pixels (some 9
+/// million crossings with the sub-scanlines), refused on 256 (some 25 million, past the cap).
+#[test]
+fn the_crossings_of_edges_and_scanlines_are_capped() {
+    let points: Vec<String> = (0..6_000).map(|i| format!("{i},{}", if i % 2 == 0 { 0 } else { 10 })).collect();
+    let svg = format!(r#"<svg viewBox="0 0 6000 10" preserveAspectRatio="none"><polygon points="{}"/></svg>"#, points.join(" "));
+    let logo = parse(svg.as_bytes()).expect("read");
+    assert!(render(&logo, 96).is_some());
+    assert!(render(&logo, 256).is_none());
+}
+
+/// A stroke far wider than the picture is drawn as one twice its side: it covers it all.
+#[test]
+fn a_very_wide_stroke_covers_the_picture() {
+    let p = draw(r#"<svg viewBox="0 0 10 10"><line x1="5" y1="5" x2="5.1" y2="5" stroke="red" stroke-width="1e9" stroke-linecap="round"/></svg>"#, 10);
+    assert_eq!(px(&p, 10, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&p, 10, 9, 9), [255, 0, 0, 255]);
+}
+
+/// A style sheet's rules are copied into each element they match up to a cap, not each in full.
+#[test]
+fn the_declarations_a_sheet_gives_an_element_are_capped() {
+    let rule = format!(".a {{ {} }}", "fill: #ff0000; ".repeat(64));
+    let sheet = style::Sheet::parse(&rule.repeat(512));
+    let e = xml::parse(r#"<rect class="a" style="fill: #00ff00"/>"#).expect("read");
+    let declarations = sheet.declarations(&e);
+    assert_eq!(declarations.len(), 128 + 1, "the sheet's first 128, then the style attribute");
+    assert_eq!(declarations.last().map(|(k, v)| (k.as_str(), v.as_str())), Some(("fill", "#00ff00")), "the style attribute still counts last");
 }

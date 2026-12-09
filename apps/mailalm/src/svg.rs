@@ -17,10 +17,12 @@
 //! the reader has no network and no file access.
 //!
 //! Caps hold against hostile input: the size of the text, the elements, their depth, the
-//! attributes, the path commands of the whole logo, the shapes drawn, and the points a shape is
-//! flattened to; the picture drawn is at most [`MAX_SIDE`] pixels on a side. Past a cap, the
-//! logo is refused (or, for path commands, the rest of the path is not read, as SVG does on an
-//! error in a path).
+//! attributes, the path commands of the whole logo, the shapes drawn, the declarations a style
+//! sheet gives one element, and the work of drawing the whole logo (the points its outlines and
+//! strokes are made of, the edges filled and their crossings with the sub-scanlines, a stroke at
+//! most twice the picture's side wide: `raster.rs`); the picture drawn is at most [`MAX_SIDE`]
+//! pixels on a side. Past a cap, the logo is refused (or, for path commands, the rest of the path
+//! is not read, as SVG does on an error in a path), never drawn slowly.
 
 mod path;
 mod raster;
@@ -178,8 +180,9 @@ pub fn parse(bytes: &[u8]) -> Result<Logo, &'static str> {
 }
 
 /// Draws a logo on a square of `side` pixels (at most [`MAX_SIDE`]): its pixels, RGBA with
-/// straight alpha, row by row; transparent where it draws nothing.
-pub fn render(logo: &Logo, side: u32) -> Vec<u8> {
+/// straight alpha, row by row; transparent where it draws nothing. `None`: drawing it would take
+/// more work than a logo may, and it is refused.
+pub fn render(logo: &Logo, side: u32) -> Option<Vec<u8>> {
     raster::render(logo, side.clamp(1, MAX_SIDE))
 }
 

@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/http.rs. MIT OR Apache-2.0.
-// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on; a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused (MailALM's own).
+// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on (written whole and not idempotent); a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused (MailALM's own); a deadline for each request, its connection and its whole answer, and a host a message chose reached only at an address on the internet, on port 443 (MailALM's own).
 
 //! A small blocking HTTP/1.1 client (RFC 9112) for the web services MailALM talks to: Microsoft's
 //! and Google's sign-in services (OAuth), Microsoft Graph and the Gmail API.
@@ -9,11 +9,15 @@
 //! bodies; no redirect is followed (a 3xx is an answer like any other), but for the sender
 //! pictures' Gravatar and website icons (and the home page that declares one), which follow one
 //! within the same site only. Answers are hostile input: the head and the body are capped, every
-//! number is checked.
+//! number is checked, and each request has a deadline for the whole of it (its connection when
+//! it opens one, the TLS handshake, the request and its answer), checked before every read and
+//! write, so a server sending a byte now and then can't hold it: [`API_TIME`] for the providers'
+//! services, [`PICTURE_TIME`] for a picture.
 
 use std::io::{self, ErrorKind, Read, Write};
+use std::time::{Duration, Instant};
 
-use crate::stream::{self, Stream};
+use crate::stream::{self, ReadTimeout, Stream};
 use crate::{NetError, Result};
 
 mod body;
@@ -24,6 +28,14 @@ const MAX_HEAD: usize = 64 << 10;
 const MAX_HEADERS: usize = 200;
 /// Most interim (1xx) answers skipped before the real one.
 const MAX_INTERIM: usize = 5;
+/// The most a request to a provider's service (sign-in, Graph, Gmail, Google) may take, as an
+/// IMAP command may: a large message or attachment over a slow line.
+pub(crate) const API_TIME: Duration = Duration::from_secs(15 * 60);
+/// The most a request for a picture may take (a message's, a sender's, a contact's photo; a
+/// website's home page), its redirects included.
+pub(crate) const PICTURE_TIME: Duration = Duration::from_secs(15);
+/// The most a one-click unsubscription may take.
+const ONE_CLICK_TIME: Duration = Duration::from_secs(30);
 
 /// A parsed `https://host[:port]/path?query` address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +164,14 @@ pub(crate) struct Request {
     /// connection carries no other request (where the next answer would start is unknown). False
     /// unless set: a body larger than `max` is then [`NetError::TooLarge`].
     pub(crate) keep_first: bool,
+    /// The most the request may take, from opening its connection (when it opens one) to the
+    /// end of its answer: [`API_TIME`] unless set.
+    pub(crate) time: Duration,
+    /// The host is one a message or a sender chose (a picture's, a list's, a sender's site): it
+    /// is reached only on port 443, at an address on the internet ([`stream::public_ip`]: never
+    /// this computer or its network, whatever its name resolves to). False unless set (the
+    /// providers' own services).
+    pub(crate) public: bool,
 }
 
 impl std::fmt::Debug for Request {
@@ -163,7 +183,7 @@ impl std::fmt::Debug for Request {
 
 impl Request {
     pub(crate) fn new(method: &'static str, url: &str, max: usize) -> Request {
-        Request { method, url: url.into(), headers: Vec::new(), body: Vec::new(), max, keep_first: false }
+        Request { method, url: url.into(), headers: Vec::new(), body: Vec::new(), max, keep_first: false, time: API_TIME, public: false }
     }
 
     pub(crate) fn get(url: &str, max: usize) -> Request {
@@ -202,13 +222,23 @@ impl From<Failure> for NetError {
     }
 }
 
-/// A connection to `url`'s server, through TLS. Plain http only in tests, to this computer.
-fn connect(url: &Url) -> Result<Stream> {
+/// A connection to `url`'s server, through TLS, open by `deadline`; with `public` (a host a
+/// message chose: [`Request::public`]), only on port 443 and at an address on the internet. Plain
+/// http only in tests, to this computer.
+fn connect(url: &Url, deadline: Option<Instant>, public: bool) -> Result<Stream> {
     if !url.https {
         return plain(url);
     }
-    let sock = stream::tcp(&url.host, url.port)?;
-    stream::tls(sock, &url.host)
+    if public && url.port != 443 {
+        return Err(NetError::Invalid("a host a message chose is reached on port 443 only".into()));
+    }
+    let sock = stream::tcp_until(&url.host, url.port, deadline, public)?;
+    stream::tls_until(sock, &url.host, deadline)
+}
+
+/// When a request starting now must be done ([`Request::time`]).
+fn deadline_of(req: &Request) -> Option<Instant> {
+    Instant::now().checked_add(req.time)
 }
 
 #[cfg(not(test))]
@@ -224,11 +254,12 @@ fn plain(url: &Url) -> Result<Stream> {
     Ok(Stream::Plain(stream::tcp(&url.host, url.port)?))
 }
 
-/// Send a request on a connection of its own (`Connection: close`).
+/// Send a request on a connection of its own (`Connection: close`), all of it within its time.
 pub(crate) fn send(req: &Request) -> Result<Response> {
     let url = checked(req)?;
-    let mut conn = Conn::open(&url)?;
-    Ok(conn.send(req, &url, false)?)
+    let deadline = deadline_of(req);
+    let mut conn = Conn::open_until(&url, deadline, req.public)?;
+    Ok(conn.exchange(req, &url, false, deadline)?)
 }
 
 /// A connection that can carry several requests to one server, one after the other.
@@ -241,8 +272,15 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
+    #[cfg(test)]
     pub(crate) fn open(url: &Url) -> Result<Conn> {
-        Ok(Conn { s: connect(url)?, url: url.clone(), closing: false })
+        Conn::open_until(url, None, false)
+    }
+
+    /// A connection to `url`'s server, open by `deadline` (its TLS handshake done); `public`: as
+    /// [`Request::public`] says.
+    fn open_until(url: &Url, deadline: Option<Instant>, public: bool) -> Result<Conn> {
+        Ok(Conn { s: connect(url, deadline, public)?, url: url.clone(), closing: false })
     }
 
     /// Whether this connection reaches `u`'s server.
@@ -255,16 +293,24 @@ impl Conn {
         !self.closing
     }
 
-    /// Send `req` (for `url`, which this connection reaches) and read its answer. With `keep`,
-    /// the connection is asked to stay open for the next one.
+    /// Send `req` (for `url`, which this connection reaches) and read its answer, within the
+    /// request's time. With `keep`, the connection is asked to stay open for the next one.
+    #[cfg(test)]
     pub(crate) fn send(&mut self, req: &Request, url: &Url, keep: bool) -> std::result::Result<Response, Failure> {
+        self.exchange(req, url, keep, deadline_of(req))
+    }
+
+    /// [`Conn::send`], all of it done by `deadline`: past it, the exchange fails (a read or a
+    /// write timed out) and the connection carries nothing more.
+    fn exchange(&mut self, req: &Request, url: &Url, keep: bool, deadline: Option<Instant>) -> std::result::Result<Response, Failure> {
         if self.closing || !self.reaches(url) {
             return Err(Failure::unsent(NetError::Protocol("internal: a request on the wrong connection".into())));
         }
         // The worst is assumed until a whole answer has been read: after an error part-way, where
         // the next answer would start is unknown.
         self.closing = true;
-        let mut watch = Watch { s: &mut self.s, got: false, closed: false };
+        self.s.set_deadline(deadline);
+        let mut watch = Watch { s: &mut self.s, got: false, closed: false, deadline };
         if let Err(e) = write_request(&mut watch, req, url, keep) {
             return Err(Failure { error: e, sent: false, stale: watch.closed });
         }
@@ -291,21 +337,25 @@ pub(crate) struct Agent {
 
 impl Agent {
     /// Send `req`. When a kept connection turns out to have been closed by the server before any
-    /// answer came, and `again` allows it, the request goes once more, on a new connection.
-    /// `again` is false for a request that must never go twice (sending mail).
+    /// answer came, and `again` allows it, the request goes once more, on a new connection: when
+    /// it wasn't written whole, or when its method is idempotent ([`idempotent`]). A request
+    /// written whole may have been acted on (an event, a task, a rule made): one that isn't
+    /// idempotent fails rather than being made twice. `again` is false for a request that must
+    /// never go twice (sending mail).
     pub(crate) fn send(&mut self, req: &Request, again: bool) -> std::result::Result<Response, Failure> {
         let url = checked(req).map_err(Failure::unsent)?;
+        let deadline = deadline_of(req);
         let kept = self.conn.take().filter(|c| c.usable() && c.reaches(&url));
         let reused = kept.is_some();
         let mut conn = match kept {
             Some(c) => c,
-            None => Conn::open(&url).map_err(Failure::unsent)?,
+            None => Conn::open_until(&url, deadline, req.public).map_err(Failure::unsent)?,
         };
-        let answer = match conn.send(req, &url, true) {
-            Err(f) if reused && again && f.stale => {
+        let answer = match conn.exchange(req, &url, true, deadline) {
+            Err(f) if reused && again && f.stale && (!f.sent || idempotent(req.method)) => {
                 log::debug!("{}: the kept connection had been closed; sending again on a new one", url.host);
-                conn = Conn::open(&url).map_err(Failure::unsent)?;
-                conn.send(req, &url, true)
+                conn = Conn::open_until(&url, deadline, req.public).map_err(Failure::unsent)?;
+                conn.exchange(req, &url, true, deadline)
             }
             other => other,
         };
@@ -321,20 +371,32 @@ impl Agent {
     }
 }
 
+/// Whether a request of this method may go twice with the effect of once (RFC 9110, section
+/// 9.2.2), as MailALM sends them: `GET`, `HEAD`, `DELETE`.
+fn idempotent(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "DELETE")
+}
+
 /// A connection watched for whether any of an answer came, and whether it was found closed
-/// (end of stream, reset) before that.
+/// (end of stream, reset) before that; and kept to its deadline: checked before every read and
+/// write, each read waiting no longer than what is left (as IMAP's `Conn::read_more` does).
 struct Watch<'a, S> {
     s: &'a mut S,
     got: bool,
     closed: bool,
+    deadline: Option<Instant>,
 }
 
 fn is_closed(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof)
 }
 
-impl<S: Read> Read for Watch<'_, S> {
+impl<S: Read + ReadTimeout> Read for Watch<'_, S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.deadline.is_some() {
+            let left = stream::time_left(self.deadline)?;
+            self.s.set_read_timeout(left)?;
+        }
         match self.s.read(buf) {
             Ok(0) => {
                 self.closed = true;
@@ -354,6 +416,7 @@ impl<S: Read> Read for Watch<'_, S> {
 
 impl<S: Write> Write for Watch<'_, S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        stream::time_left(self.deadline)?;
         let r = self.s.write(buf);
         if let Err(e) = &r {
             self.closed |= is_closed(e);
@@ -492,9 +555,10 @@ const MAX_ONE_CLICK_URL: usize = 2048;
 /// What goes out is that body and the usual headers, nothing else: no cookie (MailALM keeps none),
 /// no token, no address of the user's. The request goes on a connection of its own and is never
 /// sent again; a redirect is not followed (it is an answer: the error says to use the browser);
-/// the answer is read up to 64 KB and only its status kept. Plain `http://`, an IP address, and
-/// `localhost` or a `.local` name are refused before anything is sent (a message can't make
-/// MailALM post to a device of the local network). The status is returned when it is a success.
+/// the answer is read up to 64 KB and only its status kept. Plain `http://`, an IP address, a
+/// port other than 443, and `localhost` or a `.local` name are refused before anything is sent,
+/// as is a name that resolves to this computer or its network (a message can't make MailALM post
+/// to a device of the local network). The status is returned when it is a success.
 pub fn one_click_unsubscribe(url: &str) -> Result<u16> {
     if url.len() > MAX_ONE_CLICK_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(NetError::Invalid("not an unsubscribe address MailALM uses".into()));
@@ -506,7 +570,7 @@ pub fn one_click_unsubscribe(url: &str) -> Result<u16> {
     if !cfg!(test) && local_host(&u.host) {
         return Err(NetError::Invalid("a one-click unsubscription never goes to this computer or its network".into()));
     }
-    let req = Request::post(url, "application/x-www-form-urlencoded", ONE_CLICK_BODY.to_vec(), MAX_ONE_CLICK_ANSWER);
+    let req = Request { time: ONE_CLICK_TIME, public: true, ..Request::post(url, "application/x-www-form-urlencoded", ONE_CLICK_BODY.to_vec(), MAX_ONE_CLICK_ANSWER) };
     let resp = send(&req)?;
     match resp.status {
         200..=299 => Ok(resp.status),
@@ -529,8 +593,9 @@ const MAX_PICTURE_URL: usize = 4096;
 /// `Accept`), nothing else: no cookie (MailALM keeps none), no `Referer`, no credentials, no
 /// address of the user's. On a connection of its own; a redirect is not followed (an error); only
 /// a `200` is taken; the body is read up to `max` bytes, more is [`NetError::TooLarge`]. Plain
-/// `http://`, an IP address, and `localhost` or a name of the local network are refused before
-/// anything is sent. What comes back is hostile: the caller checks its type from its content and
+/// `http://`, an IP address, a port other than 443, and `localhost` or a name of the local
+/// network are refused before anything is sent, as is a name that resolves to this computer or
+/// its network. What comes back is hostile: the caller checks its type from its content and
 /// decodes it with limits.
 pub fn fetch_picture(url: &str, max: usize) -> Result<Vec<u8>> {
     fetch_public(url, max, "image/png,image/jpeg,image/gif")
@@ -706,12 +771,18 @@ fn fetch_within(url: &str, site: &str, max: usize, accept: &str) -> Result<Optio
 /// bytes rather than refused ([`Request::keep_first`]).
 fn follow_within(url: &str, site: &str, max: usize, accept: &str, keep_first: bool) -> Result<Option<Vec<u8>>> {
     let mut url = url.to_owned();
+    // One [`PICTURE_TIME`] for the picture, whatever redirects it takes.
+    let started = Instant::now();
     for _ in 0..=MAX_HOPS {
         let u = Url::parse(&url)?;
         if !within_site(&u, site) {
             return Err(NetError::Invalid("a redirect to another site, which MailALM doesn't follow".into()));
         }
-        let resp = send(&Request { keep_first, ..Request::get(&url, max) }.header("Accept", accept))?;
+        let time = PICTURE_TIME.saturating_sub(started.elapsed());
+        if time.is_zero() {
+            return Err(NetError::Io("the site took too long to answer".into()));
+        }
+        let resp = send(&Request { keep_first, time, public: true, ..Request::get(&url, max) }.header("Accept", accept))?;
         match resp.status {
             200 => return Ok(Some(resp.body)),
             301 | 302 | 303 | 307 | 308 => {
@@ -727,7 +798,8 @@ fn follow_within(url: &str, site: &str, max: usize, accept: &str, keep_first: bo
 
 /// A `GET` of a public `https://` address a message or a domain chose, with only the usual
 /// headers and `Accept`: refused before anything is sent when the address is long, holds spaces
-/// or controls, is plain http (outside tests), or names this computer or its network.
+/// or controls, is plain http (outside tests), names this computer or its network or resolves
+/// to it, or has a port other than 443.
 fn fetch_public(url: &str, max: usize, accept: &str) -> Result<Vec<u8>> {
     if url.len() > MAX_PICTURE_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(NetError::Invalid("not a picture address MailALM fetches".into()));
@@ -739,7 +811,7 @@ fn fetch_public(url: &str, max: usize, accept: &str) -> Result<Vec<u8>> {
     if !cfg!(test) && local_host(&u.host) {
         return Err(NetError::Invalid("a picture is never fetched from this computer or its network".into()));
     }
-    let req = Request::get(url, max).header("Accept", accept);
+    let req = Request { time: PICTURE_TIME, public: true, ..Request::get(url, max) }.header("Accept", accept);
     let resp = send(&req)?;
     match resp.status {
         200 => Ok(resp.body),
