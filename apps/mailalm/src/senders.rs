@@ -35,16 +35,17 @@
 //! SPF or DKIM pass for that same domain ([`mailalm_safety::sender_dmarc`]; never on an ARC
 //! claim), as the reading pane reads its `Authentication-Results` (or as the
 //! message list worked it out when the summary was made: `Summary::dmarc`), never in a Junk
-//! folder. Every fetch is HTTPS, with no cookie and no `Referer`, at most 1 MB (a BIMI logo:
-//! 32 KB), a redirect followed only within the same site (none for a BIMI logo); decoded with
-//! size limits.
+//! folder. Every fetch is HTTPS on port 443, to an address on the internet (never this computer
+//! or its network, whatever the name resolves to), done within 15 s, with no cookie and no
+//! `Referer`, at most 1 MB (a BIMI logo: 32 KB), a redirect followed only within the same site
+//! (none for a BIMI logo); decoded with size limits.
 //!
-//! Every source, a contact's photo included, is shown only for such a message (the user's choice
-//! of 2026-12-09): one in Junk, whose DMARC failed (the reading pane's red alert) or whose sender
-//! couldn't be checked shows the initials, so a forged sender doesn't get the real one's face. Off in
-//! Settings, Security: nothing is looked up, nothing is shown, nothing is written (a lookup
-//! under way when it was turned off, or when every picture was forgotten, writes nothing: the
-//! [`Gate`]). A source turned off has its lookups waiting dropped.
+//! Every source, a contact's photo included, is shown only for such a message (the user's
+//! choice of 2026-12-09): one in Junk, whose DMARC failed (the reading pane's red alert) or whose
+//! sender couldn't be checked shows the initials, so a forged sender doesn't get the real one's
+//! face. Off in Settings, Security: nothing is looked up, nothing is shown, nothing is written (a
+//! lookup under way when it was turned off, or when every picture was forgotten, writes nothing:
+//! the [`Gate`]). A source turned off has its lookups waiting dropped.
 //!
 //! Every picture is cut to a disc of [`SIDE`] pixels, kept on disk with its date
 //! (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed;
