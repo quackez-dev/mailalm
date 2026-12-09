@@ -5,10 +5,12 @@
 //!   Gmail's filters), else in MailALM ([`default_place`]).
 //! - Forwarding is only for server rules, and only once the user confirmed it: the editor asks,
 //!   with what it means, before the rule is saved ([`RuleForm::needs_forward_confirmation`]).
+//!   The confirmation holds for that account and those addresses only: another address, or
+//!   another account, asks again.
 //! - No action runs a program: the model has none.
 
 use mailalm_model::rules::{Action, Condition, Host, Rule, Where};
-use mailalm_model::{Provider, Summary};
+use mailalm_model::{AccountId, Provider, Summary};
 
 use crate::i18n::{tr, trf};
 
@@ -89,8 +91,16 @@ pub struct RuleForm {
     pub stop: bool,
     pub conditions: Vec<CondRow>,
     pub actions: Vec<ActRow>,
-    /// The user confirmed the forwarding (asked by the editor).
-    pub forward_confirmed: bool,
+    /// The forwarding the user confirmed (asked by the editor), if any.
+    pub forward_confirmed: Option<ForwardConsent>,
+}
+
+/// A forwarding the user confirmed: from this account, to exactly these addresses (lower case,
+/// sorted). A rule changed since asks again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardConsent {
+    account: AccountId,
+    to: Vec<String>,
 }
 
 /// Where a new rule of an account runs: on its server when the provider keeps rules.
@@ -133,7 +143,7 @@ impl RuleForm {
             stop: false,
             conditions: vec![CondRow { kind: CondKind::From, words: String::new() }],
             actions: vec![ActRow { kind: ActKind::MoveTo, value: String::new() }],
-            forward_confirmed: false,
+            forward_confirmed: None,
         }
     }
 
@@ -182,7 +192,8 @@ impl RuleForm {
             stop: r.stop,
             conditions,
             actions,
-            forward_confirmed: r.forward_confirmed,
+            // A forwarding read back is confirmed again before it is saved.
+            forward_confirmed: None,
         }
     }
 
@@ -191,12 +202,33 @@ impl RuleForm {
         self.actions.iter().any(|a| a.kind == ActKind::Forward)
     }
 
-    /// The editor must ask the user to confirm the forwarding before the rule is saved.
-    pub fn needs_forward_confirmation(&self) -> bool {
-        self.forwards() && !self.forward_confirmed
+    /// The addresses the rule forwards to, in lower case, sorted, each once.
+    fn forward_targets(&self) -> Vec<String> {
+        let mut to: Vec<String> = self.actions.iter().filter(|a| a.kind == ActKind::Forward).flat_map(|a| words(&a.value)).map(|w| w.to_lowercase()).collect();
+        to.sort();
+        to.dedup();
+        to
     }
 
-    /// The rule as typed, without checking it.
+    /// The editor must ask the user to confirm the forwarding before the rule is saved from
+    /// `account`: it forwards, and what was confirmed (if anything) was for another account or
+    /// other addresses.
+    pub fn needs_forward_confirmation(&self, account: AccountId) -> bool {
+        self.forwards() && self.forward_confirmed.as_ref().is_none_or(|c| c.account != account || c.to != self.forward_targets())
+    }
+
+    /// The user confirmed the forwarding, as it is now, from `account`.
+    pub fn confirm_forward(&mut self, account: AccountId) {
+        self.forward_confirmed = Some(ForwardConsent { account, to: self.forward_targets() });
+    }
+
+    /// The confirmation is asked again at the next save (the save failed).
+    pub fn forget_forward_confirmation(&mut self) {
+        self.forward_confirmed = None;
+    }
+
+    /// The rule as typed, without checking it (and without the forwarding's confirmation, which
+    /// [`RuleForm::build`] gives).
     pub fn rule(&self) -> Rule {
         let conditions = self
             .conditions
@@ -233,14 +265,14 @@ impl RuleForm {
             conditions,
             actions,
             stop: self.stop,
-            forward_confirmed: self.forward_confirmed,
+            forward_confirmed: false,
             unsupported: Vec::new(),
         }
     }
 
-    /// The rule, checked for where it runs on an account of this provider; else why not, as the
+    /// The rule, checked for where it runs on `account`, of this provider; else why not, as the
     /// user reads it.
-    pub fn build(&self, provider: Provider) -> Result<Rule, String> {
+    pub fn build(&self, account: AccountId, provider: Provider) -> Result<Rule, String> {
         let host = match self.place {
             Where::Local => Host::Local,
             Where::Server => host_of(provider).ok_or(tr("This account's server keeps no rules MailALM can reach: make it a MailALM rule."))?,
@@ -248,10 +280,11 @@ impl RuleForm {
         if self.forwards() && self.place == Where::Local {
             return Err(tr("MailALM's own rules never forward mail: forwarding is only for a rule on the server.").to_owned());
         }
-        if self.needs_forward_confirmation() {
+        if self.needs_forward_confirmation(account) {
             return Err(tr("Forwarding sends your mail to another address: confirm it first.").to_owned());
         }
-        let rule = self.rule();
+        let mut rule = self.rule();
+        rule.forward_confirmed = self.forwards();
         rule.check(host)?;
         Ok(rule)
     }
@@ -312,6 +345,7 @@ mod tests {
     use super::*;
 
     const IMAP: Provider = Provider::Imap(ImapPreset::Videotron);
+    const A: AccountId = AccountId(1);
 
     fn news(provider: Provider) -> RuleForm {
         RuleForm {
@@ -327,49 +361,74 @@ mod tests {
         assert_eq!(RuleForm::new(Provider::Outlook).place, Where::Server);
         assert_eq!(RuleForm::new(Provider::Gmail).place, Where::Server);
         assert_eq!(RuleForm::new(IMAP).place, Where::Local);
-        let r = news(IMAP).build(IMAP).expect("a local rule");
+        let r = news(IMAP).build(A, IMAP).expect("a local rule");
         assert_eq!(r.actions.first(), Some(&Action::MoveTo("News".into())));
-        assert!(news(Provider::Outlook).build(Provider::Outlook).is_ok());
+        assert!(news(Provider::Outlook).build(A, Provider::Outlook).is_ok());
         let server_on_imap = RuleForm { place: Where::Server, ..news(IMAP) };
-        assert!(server_on_imap.build(IMAP).is_err());
+        assert!(server_on_imap.build(A, IMAP).is_err());
     }
 
     #[test]
     fn the_editor_refuses_what_the_host_cant_keep() {
-        assert!(RuleForm { name: " ".into(), ..news(Provider::Outlook) }.build(Provider::Outlook).is_err(), "Outlook needs a name");
-        assert!(RuleForm { name: String::new(), ..news(Provider::Gmail) }.build(Provider::Gmail).is_ok(), "a Gmail filter has none");
-        assert!(RuleForm { conditions: vec![], ..news(IMAP) }.build(IMAP).is_err(), "no condition");
+        assert!(RuleForm { name: " ".into(), ..news(Provider::Outlook) }.build(A, Provider::Outlook).is_err(), "Outlook needs a name");
+        assert!(RuleForm { name: String::new(), ..news(Provider::Gmail) }.build(A, Provider::Gmail).is_ok(), "a Gmail filter has none");
+        assert!(RuleForm { conditions: vec![], ..news(IMAP) }.build(A, IMAP).is_err(), "no condition");
         let empty_words = RuleForm { conditions: vec![CondRow { kind: CondKind::Subject, words: " , ".into() }], ..news(IMAP) };
-        assert!(empty_words.build(IMAP).is_err());
+        assert!(empty_words.build(A, IMAP).is_err());
         let two = RuleForm { conditions: vec![CondRow { kind: CondKind::From, words: "a@x.example, b@x.example".into() }], ..news(Provider::Gmail) };
-        assert!(two.build(Provider::Gmail).is_err(), "Gmail: one word per condition");
-        assert!(two.build(Provider::Outlook).is_ok());
+        assert!(two.build(A, Provider::Gmail).is_err(), "Gmail: one word per condition");
+        assert!(two.build(A, Provider::Outlook).is_ok());
         let flag = RuleForm { actions: vec![ActRow { kind: ActKind::Flag, value: String::new() }], ..news(Provider::Outlook) };
-        assert!(flag.build(Provider::Outlook).is_err(), "Outlook's rules don't flag");
+        assert!(flag.build(A, Provider::Outlook).is_err(), "Outlook's rules don't flag");
         let category = RuleForm { actions: vec![ActRow { kind: ActKind::Category, value: "Red".into() }], ..news(IMAP) };
-        assert!(category.build(IMAP).is_err(), "MailALM's rules set no category");
+        assert!(category.build(A, IMAP).is_err(), "MailALM's rules set no category");
         let no_folder = RuleForm { actions: vec![ActRow { kind: ActKind::MoveTo, value: "  ".into() }], ..news(IMAP) };
-        assert!(no_folder.build(IMAP).is_err());
+        assert!(no_folder.build(A, IMAP).is_err());
     }
 
     #[test]
     fn forwarding_needs_a_server_rule_and_a_confirmation() {
         let fwd = RuleForm { actions: vec![ActRow { kind: ActKind::Forward, value: "me@elsewhere.example".into() }], ..news(Provider::Outlook) };
-        assert!(fwd.needs_forward_confirmation());
-        assert!(fwd.build(Provider::Outlook).is_err());
-        let confirmed = RuleForm { forward_confirmed: true, ..fwd.clone() };
-        let rule = confirmed.build(Provider::Outlook).expect("confirmed");
+        assert!(fwd.needs_forward_confirmation(A));
+        assert!(fwd.build(A, Provider::Outlook).is_err());
+        let mut confirmed = fwd.clone();
+        confirmed.confirm_forward(A);
+        assert!(!confirmed.needs_forward_confirmation(A));
+        let rule = confirmed.build(A, Provider::Outlook).expect("confirmed");
         assert!(rule.forward_confirmed);
         assert_eq!(rule.actions, vec![Action::Forward(vec!["me@elsewhere.example".into()])]);
-        assert!(RuleForm { place: Where::Local, ..confirmed.clone() }.build(Provider::Outlook).is_err(), "never locally");
+        assert!(RuleForm { place: Where::Local, ..confirmed.clone() }.build(A, Provider::Outlook).is_err(), "never locally");
         let bad = RuleForm { actions: vec![ActRow { kind: ActKind::Forward, value: "not an address".into() }], ..confirmed };
-        assert!(bad.build(Provider::Outlook).is_err());
+        assert!(bad.build(A, Provider::Outlook).is_err());
+    }
+
+    /// A confirmation holds for the account and the addresses it was given for: another address,
+    /// one more, or another account asks again; the same addresses written otherwise don't.
+    #[test]
+    fn a_forwarding_confirmed_is_asked_again_when_it_changes() {
+        let to = |value: &str| RuleForm { actions: vec![ActRow { kind: ActKind::Forward, value: value.into() }], ..news(Provider::Outlook) };
+        let mut form = to("me@elsewhere.example, Pal@home.example");
+        form.confirm_forward(A);
+        assert!(form.build(A, Provider::Outlook).is_ok_and(|r| r.forward_confirmed));
+        assert!(form.needs_forward_confirmation(AccountId(2)), "another account");
+        assert!(form.build(AccountId(2), Provider::Outlook).is_err());
+        let same = RuleForm { forward_confirmed: form.forward_confirmed.clone(), ..to(" pal@home.example,me@elsewhere.example ") };
+        assert!(!same.needs_forward_confirmation(A), "the same addresses");
+        let other = RuleForm { forward_confirmed: form.forward_confirmed.clone(), ..to("thief@evil.example") };
+        assert!(other.needs_forward_confirmation(A), "another address");
+        let more = RuleForm { forward_confirmed: form.forward_confirmed.clone(), ..to("me@elsewhere.example, pal@home.example, thief@evil.example") };
+        assert!(more.needs_forward_confirmation(A), "one more address");
+        form.forget_forward_confirmation();
+        assert!(form.needs_forward_confirmation(A), "after a failed save");
+        // A rule without forwarding needs nothing, and isn't marked confirmed.
+        assert!(!news(Provider::Outlook).needs_forward_confirmation(A));
+        assert!(news(Provider::Outlook).build(A, Provider::Outlook).is_ok_and(|r| !r.forward_confirmed));
     }
 
     #[test]
     fn a_rule_comes_back_as_it_was_typed_and_from_a_message() {
         let form = news(Provider::Outlook);
-        let rule = form.build(Provider::Outlook).expect("rule");
+        let rule = form.build(A, Provider::Outlook).expect("rule");
         let again = RuleForm::from_rule(&rule);
         assert_eq!(again.rule(), rule);
         let s = Summary { from: Person { name: "Shop News".into(), address: "news@shop.example".into() }, ..Summary::default() };
@@ -377,7 +436,7 @@ mod tests {
         assert_eq!(from.name, "Messages from Shop News");
         assert_eq!(from.conditions, vec![CondRow { kind: CondKind::From, words: "news@shop.example".into() }]);
         assert_eq!(from.place, Where::Server);
-        assert!(from.build(Provider::Gmail).is_err(), "the folder is still to choose");
+        assert!(from.build(A, Provider::Gmail).is_err(), "the folder is still to choose");
     }
 
     #[test]
@@ -409,13 +468,13 @@ mod tests {
 
     #[test]
     fn a_rule_turns_off_and_on_where_its_host_allows_it() {
-        let outlook = news(Provider::Outlook).build(Provider::Outlook).expect("rule");
+        let outlook = news(Provider::Outlook).build(A, Provider::Outlook).expect("rule");
         let off = toggled(&outlook, Provider::Outlook).expect("Outlook turns rules off");
         assert!(!off.enabled);
         assert!(toggled(&off, Provider::Outlook).is_some_and(|r| r.enabled));
-        let local = news(IMAP).build(IMAP).expect("rule");
+        let local = news(IMAP).build(A, IMAP).expect("rule");
         assert!(toggled(&local, IMAP).is_some_and(|r| !r.enabled));
-        let gmail = RuleForm { name: String::new(), ..news(Provider::Gmail) }.build(Provider::Gmail).expect("filter");
+        let gmail = RuleForm { name: String::new(), ..news(Provider::Gmail) }.build(A, Provider::Gmail).expect("filter");
         assert!(toggled(&gmail, Provider::Gmail).is_none(), "a Gmail filter can't be turned off");
         let read_only = Rule { unsupported: vec!["exceptions".into()], ..outlook.clone() };
         assert!(toggled(&read_only, Provider::Outlook).is_none());

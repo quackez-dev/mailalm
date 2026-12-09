@@ -10,7 +10,7 @@
 //!
 //! Everything Graph sends is hostile input: ids checked, texts cleaned and capped, lists capped.
 
-use mailalm_model::query::{Term, civil_from_days};
+use mailalm_model::query::{Term, civil_from_days, local_day};
 use mailalm_model::rules::{Action, Condition, Host, MAX_TEXT, MAX_WORDS, Rule, Where};
 use mailalm_model::{Folder, Query};
 use serde_json::{Map, Value, json};
@@ -237,7 +237,7 @@ pub(super) fn kql(query: &Query) -> Option<String> {
         }
     };
     let date = |t: i64| {
-        let (y, m, d) = civil_from_days(t.div_euclid(86_400));
+        let (y, m, d) = civil_from_days(local_day(t));
         format!("{y:04}-{m:02}-{d:02}")
     };
     for t in &query.terms {

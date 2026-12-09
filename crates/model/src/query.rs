@@ -7,10 +7,13 @@
 //! and which of their folders ([`FolderScope`]). A search can be kept as a search folder
 //! ([`SavedSearch`]).
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 use crate::SearchScope;
 use crate::mail::{Folder, Summary};
+use crate::pim::ZoneRules;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Term {
@@ -23,9 +26,9 @@ pub enum Term {
     Unread,
     Read,
     Flagged,
-    /// Strictly before this day (seconds since 1970, UTC midnight).
+    /// Strictly before this day: the UTC instant of its midnight here ([`local_midnight`]).
     Before(i64),
-    /// On or after this day.
+    /// On or after this day (the UTC instant of its midnight here).
     After(i64),
     /// In a folder whose path contains this.
     In(String),
@@ -63,8 +66,8 @@ impl Query {
                 ("is", "unread") => Some(Term::Unread),
                 ("is", "read") => Some(Term::Read),
                 ("is", "flagged" | "starred") => Some(Term::Flagged),
-                ("before", _) => day(&lower).map(Term::Before),
-                ("after", _) => day(&lower).map(Term::After),
+                ("before", _) => day_number(&lower).map(|d| Term::Before(local_midnight(d))),
+                ("after", _) => day_number(&lower).map(|d| Term::After(local_midnight(d))),
                 ("in", _) => Some(Term::In(lower)),
                 ("account", _) => Some(Term::Account(lower)),
                 ("category", _) => Some(Term::Category(lower)),
@@ -232,16 +235,64 @@ fn tokens(input: &str) -> Vec<String> {
     out
 }
 
-/// `YYYY-MM-DD` as seconds since 1970 at UTC midnight.
+/// `YYYY-MM-DD` as seconds since 1970 at midnight, as if UTC (a wall-clock time: the snooze
+/// picker's). A day the month doesn't have (`2026-02-31`) is refused.
 pub fn day(s: &str) -> Option<i64> {
+    day_number(s).map(|d| d * 86_400)
+}
+
+/// `YYYY-MM-DD` (or `YYYY-M-D`) as a day count since 1970-01-01; `None` for a day the month
+/// doesn't have.
+pub fn day_number(s: &str) -> Option<i64> {
     let mut it = s.split('-');
     let y: i64 = it.next()?.parse().ok()?;
     let m: i64 = it.next()?.parse().ok()?;
     let d: i64 = it.next()?.parse().ok()?;
-    if it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1900..=9999).contains(&y) {
+    if it.next().is_some() || !(1..=12).contains(&m) || !(1900..=9999).contains(&y) || !(1..=crate::pim::recurrence::month_len(y, m)).contains(&d) {
         return None;
     }
-    Some(days_from_civil(y, m, d) * 86_400)
+    Some(days_from_civil(y, m, d))
+}
+
+/// The viewer's time zone, set once as the app starts ([`set_local_zone`]); UTC until then (and
+/// in tests).
+static HERE: OnceLock<Box<dyn ZoneRules + Send + Sync>> = OnceLock::new();
+
+/// Sets the viewer's time zone, for the days of `before:` and `after:` ([`local_midnight`],
+/// [`local_day`]). Only the first call counts.
+pub fn set_local_zone(zones: Box<dyn ZoneRules + Send + Sync>) {
+    let _ = HERE.set(zones);
+}
+
+fn here() -> Option<&'static dyn ZoneRules> {
+    HERE.get().map(|z| &**z as &dyn ZoneRules)
+}
+
+/// The UTC instant of a day's midnight here (`day`: days since 1970-01-01).
+pub fn local_midnight(day: i64) -> i64 {
+    midnight_in(here(), day)
+}
+
+/// The day here (days since 1970-01-01) of a UTC instant: what a server that searches by date
+/// (IMAP, Graph) is asked for a [`Term::Before`] or [`Term::After`].
+pub fn local_day(utc: i64) -> i64 {
+    day_in(here(), utc)
+}
+
+fn midnight_in(zones: Option<&dyn ZoneRules>, day: i64) -> i64 {
+    let midnight = day.saturating_mul(86_400);
+    match zones {
+        Some(z) => crate::pim::utc_time(z, "", midnight),
+        None => midnight,
+    }
+}
+
+fn day_in(zones: Option<&dyn ZoneRules>, utc: i64) -> i64 {
+    let local = match zones {
+        Some(z) => crate::pim::local_time(z, "", utc),
+        None => utc,
+    };
+    local.div_euclid(86_400)
 }
 
 /// Days since 1970-01-01 for a date of the proleptic Gregorian calendar (H. Hinnant's algorithm).
@@ -312,6 +363,42 @@ mod tests {
         assert!(!Query::parse("before:2026-11-20").matches(&msg(), "INBOX", None));
         // A date it cannot read is searched as text, and so finds nothing here.
         assert!(!Query::parse("before:soon").matches(&msg(), "INBOX", None));
+        // A day the month doesn't have is no date.
+        assert_eq!(Query::parse("before:2026-02-31").terms, vec![Term::Text("before:2026-02-31".into())]);
+        assert_eq!(day("2026-02-29"), None, "2026 isn't a leap year");
+        assert_eq!(day("2028-02-29"), Some(days_from_civil(2028, 2, 29) * 86_400));
+        assert_eq!((day("2026-04-31"), day("2026-04-30").is_some(), day("2026-1-5").is_some()), (None, true, true));
+    }
+
+    /// Seven hours behind UTC (as Montréal plus two), whatever the date.
+    struct Behind;
+
+    impl ZoneRules for Behind {
+        fn offset(&self, _zone: &str, _utc: i64) -> Option<i64> {
+            Some(-7 * 3600)
+        }
+    }
+
+    /// Two hours ahead of UTC.
+    struct Ahead;
+
+    impl ZoneRules for Ahead {
+        fn offset(&self, _zone: &str, _utc: i64) -> Option<i64> {
+            Some(2 * 3600)
+        }
+    }
+
+    #[test]
+    fn days_start_at_midnight_here() {
+        let nov20 = days_from_civil(2026, 11, 20);
+        assert_eq!(midnight_in(None, nov20), nov20 * 86_400, "UTC until the zone is set");
+        assert_eq!(midnight_in(Some(&Behind as &dyn ZoneRules), nov20), nov20 * 86_400 + 7 * 3600);
+        assert_eq!(midnight_in(Some(&Ahead as &dyn ZoneRules), nov20), nov20 * 86_400 - 2 * 3600);
+        // A server searching by date is asked for the day here, wherever the zone is.
+        for zones in [None, Some(&Behind as &dyn ZoneRules), Some(&Ahead as &dyn ZoneRules)] {
+            assert_eq!(day_in(zones, midnight_in(zones, nov20)), nov20);
+            assert_eq!(day_in(zones, midnight_in(zones, nov20 + 1) - 1), nov20, "the last second of the day");
+        }
     }
 
     #[test]
