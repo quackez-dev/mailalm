@@ -6,10 +6,13 @@
 //! [`PendingCall`]: MailALM shows [`PendingCall::describe`] (or its own view of
 //! [`PendingCall::call`]) and calls [`PendingCall::approve`], [`PendingCall::approve_lines`] or
 //! [`PendingCall::decline`]. The sensitive methods of [`Backend`] take a [`Confirmed`], which
-//! only an approval makes. Every call goes to the [`Journal`].
+//! only an approval makes. Every call goes to the [`Journal`]. What the backend already knows
+//! would fail ([`Backend::check_before_asking`]) is refused before the user is asked.
 //!
 //! Hidden accounts are enforced twice: a call that names one is refused, and whatever a backend
-//! returns about a hidden account (a search over every account, the calendar…) is dropped.
+//! returns about a hidden account (a search over every account, the calendar…) is dropped. A
+//! call answered later ([`Deferred`]) is checked again against the setting of the moment it is
+//! answered.
 
 use std::time::Instant;
 
@@ -352,13 +355,22 @@ pub trait Backend {
     /// that does not exist.
     fn is_visible(&self, account: u32) -> bool;
 
+    /// Whether a sensitive action or a triage can be done, before the user is asked (a reply to a
+    /// message not in the cache yet, say): an error goes to the agent at once, and no dialog
+    /// opens. Nothing is done here.
+    fn check_before_asking(&mut self, _call: &Call) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     fn list_accounts(&mut self) -> Result<AccountsAnswer, ToolError>;
     fn list_folders(&mut self, args: &AccountArgs) -> Result<FoldersAnswer, ToolError>;
-    fn search(&mut self, args: &Search) -> Result<SearchAnswer, ToolError>;
-    fn read_message(&mut self, args: &MessageArgs) -> Result<MessageAnswer, ToolError>;
-    fn read_thread(&mut self, args: &MessageArgs) -> Result<ThreadAnswer, ToolError>;
-    /// Names, types and sizes only: never the content.
-    fn list_attachments(&mut self, args: &MessageArgs) -> Result<AttachmentsAnswer, ToolError>;
+    /// The reads that can take long (every message's text, every folder's index, attachments
+    /// decoded) may be answered later, from a thread of the backend's own ([`Reply::Later`]).
+    fn search(&mut self, args: &Search) -> Result<Reply<SearchAnswer>, ToolError>;
+    fn read_message(&mut self, args: &MessageArgs) -> Result<Reply<MessageAnswer>, ToolError>;
+    fn read_thread(&mut self, args: &MessageArgs) -> Result<Reply<ThreadAnswer>, ToolError>;
+    /// Names, types, sizes and warnings only: never the content.
+    fn list_attachments(&mut self, args: &MessageArgs) -> Result<Reply<AttachmentsAnswer>, ToolError>;
     fn read_calendar(&mut self, args: &ReadCalendar) -> Result<CalendarAnswer, ToolError>;
     fn availability(&mut self, args: &Availability) -> Result<AvailabilityAnswer, ToolError>;
     fn list_tasks(&mut self, args: &ListTasks) -> Result<TasksAnswer, ToolError>;
@@ -393,10 +405,18 @@ pub trait Backend {
     fn defer(&mut self, call: Deferred);
 }
 
-/// A call the backend answers later, when a server has answered: its own number for it.
+/// A call the backend answers later, when a server has answered or its own thread is done: its
+/// own number for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Later {
     pub ticket: u64,
+}
+
+/// A read's answer: now, or later ([`Backend::defer`]) as a [`Later`] ticket.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reply<T> {
+    Now(T),
+    Later(Later),
 }
 
 /// What running a call gave: its answer, or a ticket for an answer to come.
@@ -405,17 +425,15 @@ enum Ran {
     Later(u64),
 }
 
-/// A call waiting for a server's answer (a rule change, the rules read again). The connection
-/// waits too, up to its limit ([`crate::server::RUN_WAIT`] in all); the journal gets its line
-/// when it is answered.
+/// A call waiting for its answer: a server's (a rule change, the rules read again), or a long
+/// read the backend does on a thread of its own. The connection waits too, up to its limit
+/// ([`crate::server::RUN_WAIT`] in all); the journal gets its line when it is answered.
 #[derive(Debug)]
 pub struct Deferred {
     incoming: Incoming,
     ticket: u64,
-    tool: Tool,
-    accounts: Vec<u32>,
+    call: Call,
     confirmation: Confirmation,
-    detail: String,
     since: Instant,
 }
 
@@ -426,7 +444,7 @@ impl Deferred {
     }
 
     pub fn tool(&self) -> Tool {
-        self.tool
+        self.call.tool()
     }
 
     /// Waiting longer than any connection does: the agent has been told already that the
@@ -435,18 +453,47 @@ impl Deferred {
         self.since.elapsed() > RUN_WAIT
     }
 
-    /// The outcome came: the agent is told, and the journal keeps it.
-    pub fn answer(self, journal: &mut Journal, result: Result<Value, ToolError>) {
-        journal.record(entry(self.tool, self.accounts, &result, self.confirmation, self.detail));
-        self.incoming.answer(result);
+    /// The outcome came: the agent is told, and the journal keeps it. `visible` is MailALM's
+    /// setting now (it may have changed while the call waited): an account named by the call and
+    /// hidden since gets no answer, and a search or a thread loses what is about one.
+    pub fn answer(self, journal: &mut Journal, visible: impl Fn(u32) -> bool, result: Result<Value, ToolError>) {
+        let Deferred { incoming, call, confirmation, .. } = self;
+        let tool = call.tool();
+        let accounts = call.accounts();
+        let (done, given) = match accounts.iter().copied().find(|&a| !visible(a)) {
+            Some(a) => {
+                let made = if tool.is_read_only() { "" } else { " (the change itself had gone to the account's server)" };
+                let withheld = Err(ToolError::new(ErrorCode::AccountHidden, format!("account {a} was hidden from the MCP while this call waited: its answer is withheld{made}")));
+                // A change was made all the same: the journal keeps how it ended.
+                let done = if tool.is_read_only() { outcome(&withheld) } else { outcome(&result) };
+                (done, withheld)
+            }
+            None => {
+                let given = result.map(|v| only_visible(tool, v, &visible));
+                (outcome(&given), given)
+            }
+        };
+        journal.record(JournalEntry::now(tool, accounts, done, confirmation, call.describe()));
+        incoming.answer(given);
     }
 
     /// No outcome will come (MailALM stops, the account went away): the agent is told it may
     /// have been done.
     pub fn abandon(self, journal: &mut Journal, why: &str) {
         let result = Err(ToolError::new(ErrorCode::OutcomeUnknown, format!("{why}: it may have been done; check before trying again")));
-        self.answer(journal, result);
+        self.answer(journal, |_| true, result);
     }
+}
+
+/// A search or a thread answered later, without what is about an account hidden since it was
+/// asked for (each message names its account).
+fn only_visible(tool: Tool, mut answer: Value, visible: &impl Fn(u32) -> bool) -> Value {
+    if matches!(tool, Tool::Search | Tool::ReadThread)
+        && let Some(items) = answer.pointer_mut("/external_content/data").and_then(Value::as_array_mut)
+    {
+        items.retain(|m| m.pointer("/message/account").and_then(Value::as_u64).and_then(|a| u32::try_from(a).ok()).is_some_and(visible));
+    }
+    answer
 }
 
 /// Answers a call that ran, or hands it to the backend to answer later.
@@ -454,8 +501,7 @@ fn settle(backend: &mut dyn Backend, journal: &mut Journal, incoming: Incoming, 
     let result = match result {
         Ok(Ran::Later(ticket)) => {
             let since = Instant::now();
-            let (tool, accounts, detail) = (call.tool(), call.accounts(), call.describe());
-            backend.defer(Deferred { incoming, ticket, tool, accounts, confirmation, detail, since });
+            backend.defer(Deferred { incoming, ticket, call: call.clone(), confirmation, since });
             return;
         }
         Ok(Ran::Now(v)) => Ok(v),
@@ -497,7 +543,8 @@ fn check_visible(backend: &dyn Backend, call: &Call) -> Result<(), ToolError> {
 
 /// Run a read or a safe write on `backend`: the accounts are checked first. A sensitive action or
 /// a triage is refused ([`ErrorCode::NeedsConfirmation`]): it goes through [`handle`] and an
-/// approval. A call answered later (`list_rules`) is refused too: only [`handle`] can wait.
+/// approval. A call answered later (`list_rules`, or a read the backend answers later) is refused
+/// too: only [`handle`] can wait.
 pub fn dispatch(backend: &mut dyn Backend, call: &Call) -> Result<Value, ToolError> {
     check_visible(&*backend, call)?;
     match run(backend, call, None)? {
@@ -506,38 +553,53 @@ pub fn dispatch(backend: &mut dyn Backend, call: &Call) -> Result<Value, ToolErr
     }
 }
 
+/// A read answered now (encoded by `now`), or later.
+fn ran<T>(reply: Reply<T>, now: impl FnOnce(T) -> Result<Value, ToolError>) -> Result<Ran, ToolError> {
+    match reply {
+        Reply::Now(answer) => now(answer).map(Ran::Now),
+        Reply::Later(l) => Ok(Ran::Later(l.ticket)),
+    }
+}
+
 /// Runs a call: its answer now, or a ticket for the answer to come (the rules, which wait for
-/// the server).
+/// the server; a long read the backend does on its own thread).
 fn run(backend: &mut dyn Backend, call: &Call, approval: Option<&Approval>) -> Result<Ran, ToolError> {
     match call {
         Call::ListRules(x) => backend.list_rules(x).map(|l| Ran::Later(l.ticket)),
         Call::ChangeRule(x) => backend.change_rule(x, confirmed(approval)?).map(|l| Ran::Later(l.ticket)),
+        Call::Search(x) => {
+            let reply = backend.search(x)?;
+            ran(reply, |mut a| {
+                a.external_content.data.retain(|m| backend.is_visible(m.message.account));
+                a.external_content.data.truncate(x.limit());
+                encode(&a)
+            })
+        }
+        Call::ReadMessage(x) => ran(backend.read_message(x)?, |a| encode(&a)),
+        Call::ReadThread(x) => {
+            let reply = backend.read_thread(x)?;
+            ran(reply, |mut a| {
+                a.external_content.data.retain(|m| backend.is_visible(m.message.account));
+                encode(&a)
+            })
+        }
+        Call::ListAttachments(x) => ran(backend.list_attachments(x)?, |a| encode(&a)),
         _ => run_now(backend, call, approval).map(Ran::Now),
     }
 }
 
+/// The calls always answered at once.
 fn run_now(backend: &mut dyn Backend, call: &Call, approval: Option<&Approval>) -> Result<Value, ToolError> {
     match call {
-        Call::ListRules(_) | Call::ChangeRule(_) => Err(ToolError::failed("this tool is answered later")),
+        Call::ListRules(_) | Call::ChangeRule(_) | Call::Search(_) | Call::ReadMessage(_) | Call::ReadThread(_) | Call::ListAttachments(_) => {
+            Err(ToolError::failed("this tool may be answered later: `run` runs it"))
+        }
         Call::ListAccounts => {
             let mut a = backend.list_accounts()?;
             a.accounts.retain(|x| backend.is_visible(x.account));
             encode(&a)
         }
         Call::ListFolders(x) => encode(&backend.list_folders(x)?),
-        Call::Search(x) => {
-            let mut a = backend.search(x)?;
-            a.external_content.data.retain(|m| backend.is_visible(m.message.account));
-            a.external_content.data.truncate(x.limit());
-            encode(&a)
-        }
-        Call::ReadMessage(x) => encode(&backend.read_message(x)?),
-        Call::ReadThread(x) => {
-            let mut a = backend.read_thread(x)?;
-            a.external_content.data.retain(|m| backend.is_visible(m.message.account));
-            encode(&a)
-        }
-        Call::ListAttachments(x) => encode(&backend.list_attachments(x)?),
         Call::ReadCalendar(x) => {
             let mut a = backend.read_calendar(x)?;
             a.external_content.data.retain(|e| backend.is_visible(e.account));
@@ -582,13 +644,17 @@ fn run_now(backend: &mut dyn Backend, call: &Call, approval: Option<&Approval>) 
     }
 }
 
-/// The journal's line for a call.
-fn entry(tool: Tool, accounts: Vec<u32>, result: &Result<Value, ToolError>, confirmation: Confirmation, detail: String) -> JournalEntry {
-    let outcome = match result {
+/// How a call ended, for the journal.
+fn outcome(result: &Result<Value, ToolError>) -> Outcome {
+    match result {
         Ok(_) => Outcome::Ok,
         Err(e) => Outcome::Error(e.code),
-    };
-    JournalEntry::now(tool, accounts, outcome, confirmation, detail)
+    }
+}
+
+/// The journal's line for a call.
+fn entry(tool: Tool, accounts: Vec<u32>, result: &Result<Value, ToolError>, confirmation: Confirmation, detail: String) -> JournalEntry {
+    JournalEntry::now(tool, accounts, outcome(result), confirmation, detail)
 }
 
 /// Take one request from the server: check it, run it at once, or hand back a sensitive action
@@ -598,14 +664,14 @@ pub fn handle(backend: &mut dyn Backend, journal: &mut Journal, mut incoming: In
     let tool = incoming.tool();
     if !incoming.start() {
         // The connection gave up waiting: it was never run, and the client was told so.
-        journal.record(JournalEntry::now(tool, Vec::new(), Outcome::Expired, Confirmation::NotNeeded, String::new()));
+        journal.record(JournalEntry::unread(tool, Outcome::Expired));
         return None;
     }
     let call = match Call::parse(tool, incoming.take_args()) {
         Ok(c) => c,
         Err(e) => {
             let result = Err(e);
-            journal.record(entry(tool, Vec::new(), &result, Confirmation::NotNeeded, String::new()));
+            journal.record(JournalEntry::unread(tool, outcome(&result)));
             incoming.answer(result);
             return None;
         }
@@ -617,6 +683,13 @@ pub fn handle(backend: &mut dyn Backend, journal: &mut Journal, mut incoming: In
         return None;
     }
     if tool.needs_confirmation() {
+        // What would fail once approved is refused before the user is asked.
+        if let Err(e) = backend.check_before_asking(&call) {
+            let result = Err(e);
+            journal.record(entry(tool, call.accounts(), &result, Confirmation::NotNeeded, call.describe()));
+            incoming.answer(result);
+            return None;
+        }
         return Some(PendingCall { incoming, call });
     }
     if !incoming.begin_run() {
@@ -660,6 +733,21 @@ impl PendingCall {
     /// action, the same as [`PendingCall::approve`].
     pub fn approve_lines(self, backend: &mut dyn Backend, journal: &mut Journal, lines: &[usize]) {
         self.finish(backend, journal, Some(lines.to_vec()));
+    }
+
+    /// The agent stopped waiting ([`PendingCall::is_expired`]): the dialog closes, nothing is
+    /// done, and the journal says the user was asked and did not answer.
+    pub fn expire(self, journal: &mut Journal) {
+        let (tool, accounts, detail) = (self.call.tool(), self.call.accounts(), self.call.describe());
+        journal.record(JournalEntry::now(tool, accounts, Outcome::Expired, Confirmation::Unanswered, detail));
+    }
+
+    /// MCP access is being turned off before the user decided: nothing is done, and the agent
+    /// is told why (not that the user said no).
+    pub fn withdraw(self, journal: &mut Journal) {
+        let result = Err(ToolError::new(ErrorCode::Closed, "MCP access was turned off in MailALM before the user decided; nothing was done"));
+        journal.record(entry(self.call.tool(), self.call.accounts(), &result, Confirmation::Unanswered, self.call.describe()));
+        self.incoming.answer(result);
     }
 
     /// The user said no: nothing is done, the agent is told.

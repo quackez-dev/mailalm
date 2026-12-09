@@ -1,7 +1,11 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use mailalm_control::types::EXTERNAL_NOTICE;
-use mailalm_control::{ClientError, ErrorCode, Tool, ToolError};
+use mailalm_control::{Cancel, ClientError, ErrorCode, Tool, ToolError};
 use serde_json::{Value, json};
 
 use crate::rpc::{PROTOCOL_VERSION, Server};
@@ -16,10 +20,43 @@ struct Fake {
 }
 
 impl Forward for Fake {
-    fn forward(&mut self, tool: Tool, args: &Value) -> Result<Value, ClientError> {
+    fn forward(&mut self, tool: Tool, args: &Value, _: &Cancel) -> Result<Value, ClientError> {
         self.seen.lock().unwrap().push((tool, args.clone()));
         (self.reply)(tool)
     }
+}
+
+/// A stand-in for MailALM that holds every call until it is cancelled (a confirmation the user
+/// has not answered yet), and says when one has started.
+struct Holds {
+    started: Sender<Value>,
+    cancelled: Arc<AtomicUsize>,
+}
+
+impl Forward for Holds {
+    fn forward(&mut self, _: Tool, args: &Value, cancel: &Cancel) -> Result<Value, ClientError> {
+        let _ = self.started.send(args.clone());
+        let t0 = Instant::now();
+        while !cancel.is_cancelled() {
+            if t0.elapsed() > Duration::from_secs(10) {
+                return Ok(json!({"summary": "never cancelled"}));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+        Err(ClientError::Cancelled)
+    }
+}
+
+fn holding() -> (Server, Receiver<Value>, Arc<AtomicUsize>) {
+    let (started, calls) = channel();
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    (Server::new(Box::new(Holds { started, cancelled: cancelled.clone() })), calls, cancelled)
+}
+
+fn send_line(id: u64, body: &str) -> String {
+    let args = json!({"account": 1, "to": ["a@b.example"], "subject": "s", "body": body});
+    format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "send_message", "arguments": args}}))
 }
 
 fn server(reply: fn(Tool) -> Result<Value, ClientError>) -> (Server, Seen) {
@@ -168,4 +205,63 @@ fn serve_answers_line_by_line() {
     let lines: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     let summary: Vec<(Value, Value)> = lines.iter().map(|l| (l["id"].clone(), l["error"]["code"].clone())).collect();
     assert_eq!(summary, vec![(json!(1), Value::Null), (Value::Null, json!(-32600)), (Value::Null, json!(-32700)), (json!(2), Value::Null)]);
+}
+
+#[test]
+fn a_cancelled_call_is_given_up_at_once_and_gets_no_answer() {
+    let (mut s, started, cancelled) = holding();
+    let (input, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, output) = std::io::pipe().unwrap();
+    let serving = std::thread::spawn(move || s.serve(BufReader::new(input), output));
+    to_server.write_all(send_line(1, "first").as_bytes()).unwrap();
+    assert_eq!(started.recv_timeout(Duration::from_secs(10)).unwrap()["body"], "first");
+    // The agent gives up while MailALM waits for the user.
+    let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1, "reason": "stopped"}});
+    to_server.write_all(format!("{cancel}\n").as_bytes()).unwrap();
+    to_server.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n").unwrap();
+    let mut replies = BufReader::new(from_server);
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 2, "no answer to the cancelled call: {reply}");
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    drop(to_server);
+    serving.join().unwrap().unwrap();
+    let mut rest = String::new();
+    replies.read_to_string(&mut rest).unwrap();
+    assert!(rest.is_empty(), "{rest}");
+}
+
+#[test]
+fn when_the_agent_leaves_its_calls_are_given_up() {
+    let (mut s, started, cancelled) = holding();
+    let (input, mut to_server) = std::io::pipe().unwrap();
+    let serving = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = s.serve(BufReader::new(input), &mut output);
+        (result, output)
+    });
+    to_server.write_all(send_line(1, "first").as_bytes()).unwrap();
+    to_server.write_all(send_line(2, "second").as_bytes()).unwrap();
+    assert_eq!(started.recv_timeout(Duration::from_secs(10)).unwrap()["body"], "first");
+    // stdin closes: the agent has gone.
+    drop(to_server);
+    let (result, output) = serving.join().unwrap();
+    result.unwrap();
+    assert!(output.is_empty(), "{}", String::from_utf8_lossy(&output));
+    assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+    assert!(started.try_recv().is_err(), "the second call never started");
+}
+
+#[test]
+fn a_call_cancelled_before_it_starts_never_reaches_mailalm() {
+    let (mut s, seen) = server(echo);
+    assert!(s.hear_cancel(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "c"}}).to_string()));
+    assert!(!s.hear_cancel(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}).to_string()));
+    let call = |id: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "list_accounts", "arguments": {}}}).to_string();
+    assert_eq!(s.handle_line(&call(json!("c"))), None);
+    assert!(seen.lock().unwrap().is_empty());
+    // Another call goes through.
+    assert!(s.handle_line(&call(json!(4))).is_some());
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
