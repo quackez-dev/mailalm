@@ -64,16 +64,20 @@ pub fn local_time(zones: &dyn ZoneRules, zone: &str, utc: i64) -> i64 {
 }
 
 /// The UTC instant of the wall-clock time `local` in `zone`. A time that summer time skips
-/// comes out an hour on; one it repeats, the first of the two.
+/// comes out an hour on (02:30 on the day clocks go from 02:00 to 03:00 is 03:30); one it
+/// repeats, the first of the two.
 pub fn utc_time(zones: &dyn ZoneRules, zone: &str, local: i64) -> i64 {
     let first = local.saturating_sub(offset_at(zones, zone, local));
     let second = local.saturating_sub(offset_at(zones, zone, first));
-    // Of the two guesses, the one that reads back as `local`, the earlier when both do.
+    // Of the two guesses, the one that reads back as `local`, the earlier when both do. When
+    // neither does (a skipped time), the two are the time under the offsets before and after
+    // the change: the later instant is the one read with the offset before, an hour on.
     let back = |t: i64| local_time(zones, zone, t) == local;
     match (back(first), back(second)) {
         (true, true) => first.min(second),
         (true, false) => first,
-        _ => second,
+        (false, true) => second,
+        (false, false) => first.max(second),
     }
 }
 
