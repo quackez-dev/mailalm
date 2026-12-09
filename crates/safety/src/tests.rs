@@ -549,8 +549,69 @@ fn names_in_a_folder_are_safe_and_keep_their_extension() {
     assert_eq!(files::folder_name("console.txt"), "console.txt");
     assert_eq!(files::folder_name("..."), "attachment");
     let long = files::folder_name(&format!("{}.xlsx", "a".repeat(400)));
-    assert_eq!(long.chars().count(), 200);
+    assert_eq!(long.chars().count(), 150);
     assert!(long.ends_with(".xlsx"), "{long}");
+}
+
+#[test]
+fn a_cut_never_reveals_an_inner_extension() {
+    // The review's case: ".bat" before a last extension that a cut used to drop. The last one is
+    // kept now (up to 24 units)...
+    let name = format!("{}.bat.{}", "a".repeat(196), "x".repeat(20));
+    let written = files::folder_name(&name);
+    assert_eq!(extension(&written), Some("x".repeat(20)), "{written}");
+    assert!(!written.contains(".bat"), "{written}");
+    // ... and when it is too long to keep, ".bat" does not take its place.
+    let name = format!("{}.bat.{}", "a".repeat(196), "x".repeat(30));
+    assert_eq!(files::folder_name(&name), "a".repeat(150));
+    // The inner dot within what is kept: it becomes `_`.
+    let name = format!("{}.bat.{}", "a".repeat(96), "x".repeat(60));
+    let written = files::folder_name(&name);
+    assert_eq!(written, format!("{}_bat_{}", "a".repeat(96), "x".repeat(49)));
+    for ext in ["hta", "js", "vbs", "cmd", "reg", "exe"] {
+        let name = format!("{}.{ext}.{}", "a".repeat(140), "x".repeat(30));
+        let written = files::folder_name(&name);
+        assert_eq!(extension(&written), None, "{written}");
+    }
+    // Shorter budgets (a long folder path): the same extension, or none.
+    for max in [0, 20, 32, 40, 100, 149, 150, 400] {
+        assert_eq!(extension(&files::folder_name_within(&format!("{}.xlsx", "b".repeat(300)), max)).as_deref(), Some("xlsx"));
+        let w = files::folder_name_within(&name, max);
+        assert_eq!(extension(&w), None, "{max}: {w}");
+        assert!(w.encode_utf16().count() <= max.clamp(32, 150), "{max}: {w}");
+    }
+}
+
+#[test]
+fn the_name_judged_is_the_name_written() {
+    // A trailing dot hides the extension from a check of the announced name; Windows drops it.
+    let r = report("update.exe.", b"plain words");
+    assert_eq!(r.extension.as_deref(), Some("exe"));
+    assert!(r.warnings.contains(&Warning::Program), "{:?}", r.warnings);
+    let r = report("run.bat. ", b"plain words");
+    assert!(r.warnings.contains(&Warning::Script(".bat file".to_owned())), "{:?}", r.warnings);
+    // The review's name, its last extension too long to keep: what is written has none.
+    let name = format!("{}.bat.{}", "a".repeat(196), "x".repeat(30));
+    assert_eq!(report(&name, b"plain words").extension, None);
+}
+
+#[test]
+fn names_are_cut_by_utf16_units() {
+    // Each of these takes two UTF-16 units: 150 units are 75 of them.
+    let name = format!("{}.pdf", "\u{1F600}".repeat(200));
+    let written = files::folder_name(&name);
+    assert!(written.encode_utf16().count() <= 150, "{}", written.encode_utf16().count());
+    assert!(written.ends_with(".pdf"));
+    assert_eq!(written.chars().filter(|c| *c == '\u{1F600}').count(), 73);
+    // Never half a character.
+    let odd = files::folder_name_within(&format!("a{}", "\u{1F600}".repeat(100)), 40);
+    assert_eq!(odd, format!("a{}", "\u{1F600}".repeat(19)));
+    // A folder deep enough leaves a shorter name, so that the path stays within MAX_PATH.
+    let deep = std::path::PathBuf::from(format!("C:\\{}", "d".repeat(150)));
+    let budget = files::name_budget(&deep);
+    assert_eq!(budget, 259 - 153 - 1 - 6);
+    assert_eq!(files::name_budget(std::path::Path::new("C:\\Users\\a\\Downloads")), 150);
+    assert_eq!(files::name_budget(&std::path::PathBuf::from(format!("C:\\{}", "d".repeat(300)))), 32);
 }
 
 #[test]

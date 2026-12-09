@@ -19,7 +19,7 @@ use egui::epaint::Shadow;
 use egui::{Align, Align2, Button, Color32, CursorIcon, Frame, Id, Layout, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use mailalm_engine::{Command, Reviewed};
 use mailalm_mime::AttachmentInfo;
-use mailalm_safety::files::{Mark, save_marked, save_marked_into};
+use mailalm_safety::files::{Mark, folder_name, save_marked, save_marked_into};
 use mailalm_safety::{Input, Report, Severity, assess};
 
 use super::selection::{Click, Selection};
@@ -63,9 +63,15 @@ fn worst(report: &Report) -> Option<String> {
 }
 
 /// The danger an attachment's name alone shows (a program, a script, macros, a double
-/// extension…), before anything is decoded.
+/// extension…), before anything is decoded. The name judged is the one a file saved to a folder
+/// gets (`assess` cuts and cleans it as `folder_name` does).
 pub(super) fn name_danger(a: &AttachmentInfo) -> Option<String> {
-    worst(&assess(&Input { raw_name: &a.name, name: &a.name, declared_type: &a.declared_type, bytes: &[] }))
+    named_danger(&a.name, &a.declared_type)
+}
+
+/// The danger a name alone shows, for a file of the type declared.
+fn named_danger(name: &str, declared_type: &str) -> Option<String> {
+    worst(&assess(&Input { raw_name: name, name, declared_type, bytes: &[] }))
 }
 
 /// A small link of the strip's header.
@@ -277,12 +283,14 @@ struct Item {
 }
 
 impl Item {
-    /// What its content shows that can harm the PC, once decoded.
-    fn danger(&self) -> Option<String> {
-        match &self.result {
-            Some(Ok(r)) => worst(&r.report),
-            _ => None,
-        }
+    /// What can harm the PC in it, once decoded: its content, or the name it is written under
+    /// when the user typed one (Save as…), the name that will be on the disk.
+    fn danger(&self, purpose: &Purpose) -> Option<String> {
+        let Some(Ok(r)) = &self.result else { return None };
+        worst(&r.report).or_else(|| match purpose {
+            Purpose::SaveAs(path) => path.file_name().and_then(|n| named_danger(&n.to_string_lossy(), &self.info.declared_type)),
+            Purpose::Folder(_) | Purpose::Drag => None,
+        })
     }
 }
 
@@ -335,7 +343,7 @@ impl MailApp {
             StripAction::SaveAs(index) => {
                 let chosen = pick(&[index]);
                 let Some((_, info)) = chosen.first() else { return };
-                let Some(path) = rfd::FileDialog::new().set_title(tr("Save attachment")).set_file_name(&info.name).save_file() else { return };
+                let Some(path) = rfd::FileDialog::new().set_title(tr("Save attachment")).set_file_name(folder_name(&info.name)).save_file() else { return };
                 self.start_batch(key, chosen, sender, Purpose::SaveAs(path));
             }
             StripAction::SaveToFolder(list) => {
@@ -380,7 +388,7 @@ impl MailApp {
         if !b.ready() || matches!(b.purpose, Purpose::Drag) {
             return;
         }
-        if b.items.iter().any(|i| i.danger().is_some()) {
+        if b.items.iter().any(|i| i.danger(&b.purpose).is_some()) {
             b.confirm = true;
         } else {
             self.finish_batch(false);
@@ -396,6 +404,7 @@ impl MailApp {
         let mut left_out = 0usize;
         let mut problems: Vec<String> = Vec::new();
         for item in b.items {
+            let dangerous = item.danger(&b.purpose).is_some();
             let reviewed = match item.result {
                 Some(Ok(r)) => r,
                 Some(Err(e)) => {
@@ -404,7 +413,7 @@ impl MailApp {
                 }
                 None => continue,
             };
-            if only_safe && worst(&reviewed.report).is_some() {
+            if only_safe && dangerous {
                 left_out += 1;
                 continue;
             }
@@ -534,8 +543,8 @@ impl MailApp {
         }
         let raise = !std::mem::replace(&mut b.raised, true);
         let total = b.items.len();
-        let dangerous = b.items.iter().filter(|i| i.danger().is_some()).count();
-        let safe = b.items.iter().filter(|i| matches!(i.result, Some(Ok(_))) && i.danger().is_none()).count();
+        let dangerous = b.items.iter().filter(|i| i.danger(&b.purpose).is_some()).count();
+        let safe = b.items.iter().filter(|i| matches!(i.result, Some(Ok(_))) && i.danger(&b.purpose).is_none()).count();
         let mut answer: Option<Answer> = None;
         let frame = Frame::new()
             .fill(t::panel())
@@ -604,7 +613,7 @@ impl MailApp {
                             if n > 0 {
                                 rule(ui);
                             }
-                            file_row(ui, item);
+                            file_row(ui, item, &b.purpose);
                         }
                     });
                 });
@@ -666,9 +675,9 @@ fn rule(ui: &mut Ui) {
 }
 
 /// A file of the confirmation: its icon, its name and size, and what was found.
-fn file_row(ui: &mut Ui, item: &Item) {
+fn file_row(ui: &mut Ui, item: &Item, purpose: &Purpose) {
     let (mark, color, verdict) = match &item.result {
-        Some(Ok(r)) => match worst(&r.report) {
+        Some(Ok(r)) => match item.danger(purpose) {
             Some(why) => (Icon::CrossCircle, t::danger(), why),
             None => (Icon::CheckCircle, t::ok(), trf!("{kind} · nothing dangerous found", kind = r.report.real.label())),
         },

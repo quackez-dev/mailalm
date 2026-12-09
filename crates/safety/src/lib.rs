@@ -35,7 +35,9 @@ pub struct Input<'a> {
     /// The name as the message announces it, before any cleaning (hidden characters are looked
     /// for here).
     pub raw_name: &'a str,
-    /// The name as MailALM shows it and saves it (cleaned: no folder, no hidden character).
+    /// The name as MailALM shows it (cleaned: no folder, no hidden character). What is judged is
+    /// the name a file saved from it gets ([`files::folder_name`]: cut, cleaned, without dots
+    /// and spaces at its ends), so that the extension Windows will read is the one checked.
     pub name: &'a str,
     /// The type the message declares (`application/pdf`…), lowercase.
     pub declared_type: &'a str,
@@ -170,7 +172,8 @@ impl Warning {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub real: RealType,
-    /// The last extension of the shown name, lowercase, if any.
+    /// The last extension of the name written to disk ([`files::folder_name`]), lowercase, if
+    /// any.
     pub extension: Option<String>,
     /// The most serious first.
     pub warnings: Vec<Warning>,
@@ -187,14 +190,17 @@ impl Report {
 /// Looks at one attachment.
 pub fn assess(input: &Input<'_>) -> Report {
     let real = detect(input.bytes);
-    let ext = extension(input.name);
+    // The name written to disk, not the one announced: a cut or a trailing dot must not hide or
+    // reveal an extension (`files::folder_name`).
+    let written = files::folder_name(input.name);
+    let ext = extension(&written);
     let class = ext.as_deref().map_or(ExtClass::None, ext_class);
     let mut w: Vec<Warning> = Vec::new();
 
     if has_hidden_characters(input.raw_name) {
         w.push(Warning::HiddenCharacters);
     }
-    if let Some((inner, outer)) = names::double_extension(input.name) {
+    if let Some((inner, outer)) = names::double_extension(&written) {
         w.push(Warning::DoubleExtension { inner, outer });
     }
     if matches!(real, RealType::Program(_)) || class == ExtClass::Program {

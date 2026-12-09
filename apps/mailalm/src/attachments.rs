@@ -22,7 +22,7 @@ use egui::{Align, Align2, Color32, Frame, Id, Layout, Margin, Rect, RichText, Sc
 use mailalm_engine::Reviewed;
 use mailalm_mime::AttachmentInfo;
 use mailalm_model::Person;
-use mailalm_safety::files::{Mark, TempFolder, save_marked};
+use mailalm_safety::files::{Mark, TempFolder, folder_name, save_marked};
 use mailalm_safety::{Authentication, Check, Preview, RealType, Report, Severity, Verdict, Warning};
 
 use crate::agenda::look;
@@ -562,9 +562,10 @@ fn show_preview(ui: &mut Ui, p: &PreviewState) {
 }
 
 /// Asks where to save the attachment and writes it there, marked as coming from the internet.
-/// The note to show, if anything was done.
+/// The name offered is the one the checks judged (`folder_name`). The note to show, if anything
+/// was done.
 fn save_as(name: &str, bytes: &[u8]) -> Option<(String, bool)> {
-    let path = rfd::FileDialog::new().set_title(tr("Save attachment")).set_file_name(name).save_file()?;
+    let path = rfd::FileDialog::new().set_title(tr("Save attachment")).set_file_name(folder_name(name)).save_file()?;
     Some(match save_marked(&path, bytes) {
         Ok(Mark::Written) => (trf!("Saved as {path}, marked as coming from the internet.", path = path.display()), false),
         Ok(Mark::NotWritten) => (
