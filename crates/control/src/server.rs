@@ -13,7 +13,8 @@
 //!   it gets one answer line, and is closed.
 //! * The client's proof is checked first, in constant time; a wrong one is answered
 //!   `unauthorized`, logged and counted. Then the JSON shape and the tool name; nothing else
-//!   reaches the app.
+//!   reaches the app. Every refusal also goes to the app's journal
+//!   ([`ControlServer::refusals`]).
 //! * The request goes to the app as an [`Incoming`] through a channel, and the app's wake
 //!   callback runs (`egui::Context::request_repaint`). The connection waits for the answer:
 //!   [`QUEUE_WAIT`] for the app to take it, then [`RUN_WAIT`] in all for it to be done (a
@@ -26,13 +27,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::catalog::Tool;
+use crate::journal::JournalEntry;
 use crate::key::{self, ControlError, Key, Nonce, Side};
 use crate::wire::{Answer, ClientHello, ErrorCode, Line, MAX_ANSWER_LINE, MAX_HELLO_LINE, MAX_REQUEST_LINE, PROTOCOL, RequestIn, ServerHello, ToolError, read_line, skip_line};
 
@@ -51,6 +53,8 @@ const POLL: Duration = Duration::from_millis(100);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 /// How often a connection waiting for the app looks whether its client is still there.
 const WATCH: Duration = Duration::from_millis(200);
+/// Refusals kept for the app's journal until it takes them; more are only logged.
+const REFUSALS_KEPT: usize = 64;
 /// Most bytes of an over-long request read and dropped, so the client can read the error.
 const SKIP_LIMIT: usize = 64 << 20;
 
@@ -251,8 +255,16 @@ struct Shared {
     wake: Waker,
     stop: Arc<AtomicBool>,
     refused: Arc<AtomicU64>,
+    refusals: SyncSender<JournalEntry>,
     open: Arc<AtomicUsize>,
     limits: Limits,
+}
+
+impl Shared {
+    /// A request refused before it reached the app: for its journal (kept while there is room).
+    fn refuse(&self, code: ErrorCode, detail: String) {
+        let _ = self.refusals.try_send(JournalEntry::channel(code, detail));
+    }
 }
 
 /// A running control server. Dropping it stops it and removes the control file.
@@ -263,6 +275,7 @@ pub struct ControlServer {
     key: Key,
     stop: Arc<AtomicBool>,
     refused: Arc<AtomicU64>,
+    refusals: Receiver<JournalEntry>,
     accept: Option<JoinHandle<()>>,
 }
 
@@ -290,12 +303,14 @@ impl ControlServer {
         let (tx, calls) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let refused = Arc::new(AtomicU64::new(0));
+        let (refuse, refusals) = sync_channel(REFUSALS_KEPT);
         let shared = Shared {
             key: Arc::new(key.clone()),
             calls: tx,
             wake,
             stop: stop.clone(),
             refused: refused.clone(),
+            refusals: refuse,
             open: Arc::new(AtomicUsize::new(0)),
             limits,
         };
@@ -308,7 +323,7 @@ impl ControlServer {
             }
         };
         log::info!("MCP control: listening on 127.0.0.1:{port}, key in {}", dir.join(key::CHANNEL_FILE).display());
-        Ok(ControlServer { calls, port, dir: dir.to_path_buf(), key, stop, refused, accept: Some(accept) })
+        Ok(ControlServer { calls, port, dir: dir.to_path_buf(), key, stop, refused, refusals, accept: Some(accept) })
     }
 
     /// The port on 127.0.0.1.
@@ -334,6 +349,12 @@ impl ControlServer {
     /// Connections refused so far: wrong or missing proof, or a peer other than 127.0.0.1.
     pub fn refused(&self) -> u64 {
         self.refused.load(Ordering::SeqCst)
+    }
+
+    /// The requests refused since the last look, for the journal: no proof, not a hello or not a
+    /// request, an unknown tool, a line too long, a peer other than 127.0.0.1. Never blocks.
+    pub fn refusals(&self) -> Vec<JournalEntry> {
+        self.refusals.try_iter().collect()
     }
 
     /// Stop listening and remove the control file. Requests still waiting are answered that
@@ -392,6 +413,7 @@ fn accept_loop(listener: &TcpListener, shared: &Shared) {
         if !peer_allowed(peer) {
             shared.refused.fetch_add(1, Ordering::SeqCst);
             log::warn!("MCP control: a connection from {peer} was refused (only 127.0.0.1 is served)");
+            shared.refuse(ErrorCode::Unauthorized, format!("a connection from {peer} (only 127.0.0.1 is served)"));
             continue;
         }
         let Some(slot) = Slot::take(&shared.open, shared.limits.max_connections) else {
@@ -438,6 +460,7 @@ fn serve(stream: TcpStream, shared: &Shared, _slot: Slot) {
         Ok(Line::TooLong | Line::NotUtf8) => None,
     };
     let Some(client) = client else {
+        shared.refuse(ErrorCode::BadRequest, "a connection that did not start as MailALM's MCP server does".into());
         send(&mut out, &Answer::error(0, ToolError::new(ErrorCode::BadRequest, format!("not a MailALM control hello ({PROTOCOL})"))));
         return;
     };
@@ -454,6 +477,7 @@ fn serve(stream: TcpStream, shared: &Shared, _slot: Slot) {
         // Closed, or nothing in time: nothing to answer.
         Err(_) | Ok(Line::Eof) => return,
         Ok(Line::TooLong) => {
+            shared.refuse(ErrorCode::LineTooLong, format!("a request longer than {MAX_REQUEST_LINE} bytes"));
             let answer = Answer::error(0, ToolError::new(ErrorCode::LineTooLong, format!("a request line is at most {MAX_REQUEST_LINE} bytes")));
             send(&mut out, &answer);
             // Read what is left of the line, so closing does not reset the connection before the
@@ -462,7 +486,10 @@ fn serve(stream: TcpStream, shared: &Shared, _slot: Slot) {
             skip_line(&mut reader, SKIP_LIMIT);
             return;
         }
-        Ok(Line::NotUtf8) => Answer::error(0, ToolError::new(ErrorCode::BadRequest, "the request is not UTF-8")),
+        Ok(Line::NotUtf8) => {
+            shared.refuse(ErrorCode::BadRequest, "a request that is not UTF-8".into());
+            Answer::error(0, ToolError::new(ErrorCode::BadRequest, "the request is not UTF-8"))
+        }
         Ok(Line::Text(line)) => {
             let watched = &reader.get_ref().stream;
             match answer_line(&line, shared, &client, &server, || closed(watched)) {
@@ -510,6 +537,7 @@ fn send(out: &mut TcpStream, answer: &Answer) {
 fn answer_line(line: &str, shared: &Shared, client: &Nonce, server: &Nonce, gone: impl FnMut() -> bool) -> Option<Answer> {
     // Not JSON: refused before anything else.
     let Ok(value) = serde_json::from_str::<Value>(line) else {
+        shared.refuse(ErrorCode::BadRequest, "a request that is not JSON".into());
         return Some(Answer::error(0, ToolError::new(ErrorCode::BadRequest, "not a JSON request")));
     };
     let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
@@ -517,19 +545,24 @@ fn answer_line(line: &str, shared: &Shared, client: &Nonce, server: &Nonce, gone
     if !shared.key.verify(Side::Client, client, server, given) {
         shared.refused.fetch_add(1, Ordering::SeqCst);
         log::warn!("MCP control: a request without the proof of the key was refused");
+        shared.refuse(ErrorCode::Unauthorized, "a request without the proof of the key (not from mailalm-mcp, or for another MailALM)".into());
         return Some(Answer::error(id, ToolError::new(ErrorCode::Unauthorized, "unauthorized")));
     }
     let request: RequestIn = match serde_json::from_value(value) {
         Ok(r) => r,
-        Err(e) => return Some(Answer::error(id, ToolError::new(ErrorCode::BadRequest, format!("not a request: {e}")))),
+        Err(e) => {
+            shared.refuse(ErrorCode::BadRequest, format!("not a request: {e}"));
+            return Some(Answer::error(id, ToolError::new(ErrorCode::BadRequest, format!("not a request: {e}"))));
+        }
     };
     let Some(tool) = Tool::from_name(&request.tool) else {
         let name: String = request.tool.chars().take(64).collect();
+        shared.refuse(ErrorCode::UnknownTool, format!("no tool named {name:?}"));
         return Some(Answer::error(request.id, ToolError::new(ErrorCode::UnknownTool, format!("no tool named {name:?}"))));
     };
     let (incoming, waiter) = Incoming::queued(request.id, tool, request.args);
     if shared.calls.send(incoming).is_err() {
-        return Some(Answer::error(request.id, ToolError::failed("MailALM is closing its MCP access")));
+        return Some(Answer::error(request.id, ToolError::new(ErrorCode::Closed, "MailALM is turning its MCP access off; nothing was done")));
     }
     (shared.wake)();
     waiter.wait(&shared.limits, gone)

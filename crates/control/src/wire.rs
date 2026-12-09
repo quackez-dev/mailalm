@@ -109,6 +109,8 @@ pub enum ErrorCode {
     TimeoutNotRun,
     /// MailALM started the request but did not answer in time: it may have been done.
     OutcomeUnknown,
+    /// MailALM's MCP access was turned off before the call was done: nothing was done.
+    Closed,
     /// Anything else (the server's error, an offline account…).
     Failed,
 }

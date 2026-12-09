@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::client::{Cancel, Client, ClientError};
+use crate::journal::Outcome;
 use serde_json::json;
 use std::io::BufRead;
 use std::sync::Mutex;
@@ -267,6 +268,26 @@ fn malformed_requests_are_refused() {
     assert_eq!(raw(port, b""), None);
     assert_eq!(app.seen(), 0);
     drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refusals_go_to_the_journal() {
+    let (server, dir) = boot("journal", Limits::DEFAULT);
+    let port = server.port();
+    let key = key_of(&dir);
+    assert_eq!(raw(port, b"GET / HTTP/1.1\r\n\r\n").unwrap()["error"]["code"], "bad_request");
+    let other = Key::generate().unwrap();
+    let wrong = signed_bytes(port, &key, |_| format!("{}\n", json!({"proof": other.to_hex(), "id": 1, "tool": "search", "args": {}})).into_bytes());
+    assert_eq!(wrong.unwrap()["error"]["code"], "unauthorized");
+    assert_eq!(signed(port, &key, json!({"id": 2, "tool": "run_program", "args": {}})).unwrap()["error"]["code"], "unknown_tool");
+    let refused = server.refusals();
+    let codes: Vec<Outcome> = refused.iter().map(|e| e.outcome).collect();
+    assert_eq!(codes, vec![Outcome::Error(ErrorCode::BadRequest), Outcome::Error(ErrorCode::Unauthorized), Outcome::Error(ErrorCode::UnknownTool)]);
+    assert!(refused.iter().all(|e| e.tool.is_none() && e.accounts.is_none()), "{refused:?}");
+    assert!(refused[2].detail.contains("run_program"), "{refused:?}");
+    assert!(server.refusals().is_empty(), "each refusal is taken once");
+    drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

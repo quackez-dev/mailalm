@@ -1,5 +1,7 @@
 //! The journal of MCP calls (PLAN.md, section 11), kept in memory for MailALM to show: when,
-//! which tool, which accounts, how it ended, and whether the user confirmed it.
+//! which tool, which accounts, how it ended, and whether the user confirmed it. Requests the
+//! control channel refused before they reached the app (no proof, not a request, unknown tool,
+//! too long) are in it too.
 
 use std::collections::VecDeque;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,6 +30,9 @@ pub enum Confirmation {
     Given,
     /// The user said no.
     Declined,
+    /// The user was asked and did not answer: the agent stopped waiting, or MCP access was
+    /// turned off.
+    Unanswered,
 }
 
 /// One call.
@@ -35,8 +40,11 @@ pub enum Confirmation {
 pub struct JournalEntry {
     /// UTC Unix seconds.
     pub time: i64,
-    pub tool: Tool,
-    pub accounts: Vec<u32>,
+    /// `None`: refused by the control channel before it named a known tool.
+    pub tool: Option<Tool>,
+    /// The accounts named (empty: every visible account); `None` when the call was refused
+    /// before its arguments were read.
+    pub accounts: Option<Vec<u32>>,
     pub outcome: Outcome,
     pub confirmation: Confirmation,
     /// What was asked ([`crate::Call::describe`]), cut at [`MAX_DETAIL`] characters.
@@ -46,6 +54,21 @@ pub struct JournalEntry {
 impl JournalEntry {
     /// An entry dated now.
     pub fn now(tool: Tool, accounts: Vec<u32>, outcome: Outcome, confirmation: Confirmation, detail: String) -> JournalEntry {
+        JournalEntry::dated(Some(tool), Some(accounts), outcome, confirmation, detail)
+    }
+
+    /// A call that ended before its arguments were read (they did not fit the tool, or the
+    /// connection had given up).
+    pub fn unread(tool: Tool, outcome: Outcome) -> JournalEntry {
+        JournalEntry::dated(Some(tool), None, outcome, Confirmation::NotNeeded, String::new())
+    }
+
+    /// A request the control channel refused before it reached the app, and why.
+    pub fn channel(code: ErrorCode, detail: String) -> JournalEntry {
+        JournalEntry::dated(None, None, Outcome::Error(code), Confirmation::NotNeeded, detail)
+    }
+
+    fn dated(tool: Option<Tool>, accounts: Option<Vec<u32>>, outcome: Outcome, confirmation: Confirmation, detail: String) -> JournalEntry {
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
         let detail = match detail.char_indices().nth(MAX_DETAIL) {
             Some((cut, _)) => format!("{}…", &detail[..cut]),
@@ -120,7 +143,7 @@ mod tests {
             j.record(entry(n));
         }
         assert_eq!(j.len(), 3);
-        let kept: Vec<u32> = j.entries().map(|e| e.accounts[0]).collect();
+        let kept: Vec<u32> = j.entries().filter_map(|e| e.accounts.as_ref()?.first().copied()).collect();
         assert_eq!(kept, vec![2, 3, 4]);
         assert_eq!(j.entries().next_back().map(|e| e.detail.as_str()), Some("call 4"));
         assert!(j.entries().all(|e| e.time > 0));
@@ -134,5 +157,14 @@ mod tests {
         let e = JournalEntry::now(Tool::SendMessage, vec![1], Outcome::Ok, Confirmation::Given, "é".repeat(MAX_DETAIL + 10));
         assert_eq!(e.detail.chars().count(), MAX_DETAIL + 1);
         assert!(e.detail.ends_with('…'));
+    }
+
+    #[test]
+    fn what_was_never_read_names_no_accounts() {
+        let e = JournalEntry::unread(Tool::Search, Outcome::Error(ErrorCode::BadArgs));
+        assert_eq!((e.tool, e.accounts, e.detail.as_str()), (Some(Tool::Search), None, ""));
+        let e = JournalEntry::channel(ErrorCode::Unauthorized, "a request without the proof of the key".into());
+        assert_eq!((e.tool, e.accounts, e.outcome), (None, None, Outcome::Error(ErrorCode::Unauthorized)));
+        assert_eq!(JournalEntry::now(Tool::Search, vec![], Outcome::Ok, Confirmation::NotNeeded, String::new()).accounts, Some(vec![]));
     }
 }

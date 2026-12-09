@@ -664,14 +664,14 @@ pub fn handle(backend: &mut dyn Backend, journal: &mut Journal, mut incoming: In
     let tool = incoming.tool();
     if !incoming.start() {
         // The connection gave up waiting: it was never run, and the client was told so.
-        journal.record(JournalEntry::now(tool, Vec::new(), Outcome::Expired, Confirmation::NotNeeded, String::new()));
+        journal.record(JournalEntry::unread(tool, Outcome::Expired));
         return None;
     }
     let call = match Call::parse(tool, incoming.take_args()) {
         Ok(c) => c,
         Err(e) => {
             let result = Err(e);
-            journal.record(entry(tool, Vec::new(), &result, Confirmation::NotNeeded, String::new()));
+            journal.record(JournalEntry::unread(tool, outcome(&result)));
             incoming.answer(result);
             return None;
         }
@@ -733,6 +733,21 @@ impl PendingCall {
     /// action, the same as [`PendingCall::approve`].
     pub fn approve_lines(self, backend: &mut dyn Backend, journal: &mut Journal, lines: &[usize]) {
         self.finish(backend, journal, Some(lines.to_vec()));
+    }
+
+    /// The agent stopped waiting ([`PendingCall::is_expired`]): the dialog closes, nothing is
+    /// done, and the journal says the user was asked and did not answer.
+    pub fn expire(self, journal: &mut Journal) {
+        let (tool, accounts, detail) = (self.call.tool(), self.call.accounts(), self.call.describe());
+        journal.record(JournalEntry::now(tool, accounts, Outcome::Expired, Confirmation::Unanswered, detail));
+    }
+
+    /// MCP access is being turned off before the user decided: nothing is done, and the agent
+    /// is told why (not that the user said no).
+    pub fn withdraw(self, journal: &mut Journal) {
+        let result = Err(ToolError::new(ErrorCode::Closed, "MCP access was turned off in MailALM before the user decided; nothing was done"));
+        journal.record(entry(self.call.tool(), self.call.accounts(), &result, Confirmation::Unanswered, self.call.describe()));
+        self.incoming.answer(result);
     }
 
     /// The user said no: nothing is done, the agent is told.

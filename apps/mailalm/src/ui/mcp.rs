@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use egui::{Align, Align2, Id, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 use mailalm_control::types::{ProposeTriage, TriageAction};
-use mailalm_control::{Call, Confirmation, ControlServer, Deferred, Journal, JournalEntry, Kind, Outcome, PendingCall, Tool, ToolError};
+use mailalm_control::{Call, ControlServer, Deferred, Journal, Kind, PendingCall, Tool, ToolError};
 use mailalm_engine::RulesDone;
 use mailalm_model::{AccountId, Summary};
 use serde_json::Value;
@@ -159,12 +159,13 @@ impl MailApp {
         }
     }
 
-    /// Stops listening; what waited for the user is declined.
+    /// Stops listening; what waited for the user is withdrawn (the agent hears that MCP access
+    /// was turned off, not that the user said no).
     fn stop_mcp(&mut self) {
         self.mcp.ticked.clear();
         self.mcp.lines.clear();
         for p in std::mem::take(&mut self.mcp.pending) {
-            p.decline(&mut self.mcp.journal);
+            p.withdraw(&mut self.mcp.journal);
         }
         for d in std::mem::take(&mut self.mcp.deferred) {
             d.abandon(&mut self.mcp.journal, "MCP access was turned off before the account answered");
@@ -180,6 +181,10 @@ impl MailApp {
         let incoming: Vec<mailalm_control::Incoming> = std::iter::from_fn(|| server.try_next()).take(PER_FRAME).collect();
         if incoming.len() == PER_FRAME {
             ui.ctx().request_repaint();
+        }
+        // What the channel refused before it reached us: the journal keeps it too.
+        for refused in server.refusals() {
+            self.mcp.journal.record(refused);
         }
         for request in incoming {
             let waiting = self.with_backend(|backend, journal| mailalm_control::handle(backend, journal, request));
@@ -197,8 +202,7 @@ impl MailApp {
         let mut kept = VecDeque::new();
         for p in std::mem::take(&mut self.mcp.pending) {
             if p.is_expired() {
-                let c = p.call();
-                self.mcp.journal.record(JournalEntry::now(c.tool(), c.accounts(), Outcome::Expired, Confirmation::NotNeeded, p.describe()));
+                p.expire(&mut self.mcp.journal);
             } else {
                 kept.push_back(p);
             }

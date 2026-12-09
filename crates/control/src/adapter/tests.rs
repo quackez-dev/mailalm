@@ -225,7 +225,7 @@ fn a_read_runs_at_once_and_is_journaled() {
     assert!(handle(&mut b, &mut j, incoming).is_none());
     assert_eq!(answer_of(&waiter).into_result().unwrap(), json!({"account": 2, "folders": []}));
     let e = j.entries().next_back().unwrap();
-    assert_eq!((e.tool, e.outcome, e.confirmation, e.accounts.clone()), (Tool::ListFolders, Outcome::Ok, Confirmation::NotNeeded, vec![2]));
+    assert_eq!((e.tool, e.outcome, e.confirmation, e.accounts.clone()), (Some(Tool::ListFolders), Outcome::Ok, Confirmation::NotNeeded, Some(vec![2])));
 }
 
 #[test]
@@ -282,6 +282,7 @@ fn bad_arguments_never_reach_the_backend() {
     }
     assert!(b.calls.is_empty(), "{:?}", b.calls);
     assert!(j.entries().all(|e| e.outcome == Outcome::Error(ErrorCode::BadArgs)));
+    assert!(j.entries().all(|e| e.accounts.is_none()), "arguments that do not fit name no account");
 }
 
 #[test]
@@ -312,7 +313,7 @@ fn what_would_fail_once_approved_is_refused_before_asking() {
     assert_eq!(answer_of(&waiter).into_result().unwrap_err().code, ErrorCode::NotFound);
     assert!(b.calls.is_empty());
     let e = j.entries().last().unwrap();
-    assert_eq!((e.tool, e.outcome, e.confirmation), (Tool::SendMessage, Outcome::Error(ErrorCode::NotFound), Confirmation::NotNeeded));
+    assert_eq!((e.tool, e.outcome, e.confirmation), (Some(Tool::SendMessage), Outcome::Error(ErrorCode::NotFound), Confirmation::NotNeeded));
     // Another reply is asked as before.
     let (incoming, _waiter) = request(Tool::SendMessage, sample(Tool::SendMessage));
     assert!(handle(&mut b, &mut j, incoming).is_some());
@@ -327,7 +328,7 @@ fn a_declined_action_is_not_done() {
         pending.decline(&mut j);
         assert_eq!(answer_of(&waiter).into_result().unwrap_err().code, ErrorCode::Declined);
         let e = j.entries().last().unwrap();
-        assert_eq!((e.tool, e.confirmation), (tool, Confirmation::Declined));
+        assert_eq!((e.tool, e.confirmation), (Some(tool), Confirmation::Declined));
     }
     assert!(b.calls.is_empty(), "{:?}", b.calls);
 }
@@ -347,6 +348,29 @@ fn a_late_approval_does_nothing() {
     let (incoming, waiter) = request(Tool::MarkMessages, sample(Tool::MarkMessages));
     assert!(waiter.give_up());
     assert!(handle(&mut b, &mut j, incoming).is_none());
+    assert!(b.calls.is_empty());
+    let e = j.entries().last().unwrap();
+    assert_eq!((e.tool, e.outcome, e.accounts.clone()), (Some(Tool::MarkMessages), Outcome::Expired, None));
+}
+
+#[test]
+fn a_dialog_the_agent_left_or_mcp_access_closed_is_journaled_as_unanswered() {
+    let (mut b, mut j) = (Fake::default(), Journal::default());
+    // The agent stopped waiting: the dialog goes.
+    let (incoming, waiter) = request(Tool::SendMessage, sample(Tool::SendMessage));
+    let pending = handle(&mut b, &mut j, incoming).unwrap();
+    assert!(waiter.give_up());
+    pending.expire(&mut j);
+    let e = j.entries().last().unwrap();
+    assert_eq!((e.tool, e.outcome, e.confirmation, e.accounts.clone()), (Some(Tool::SendMessage), Outcome::Expired, Confirmation::Unanswered, Some(vec![1])));
+    // MCP access is turned off: the agent hears it, not that the user said no.
+    let (incoming, waiter) = request(Tool::DeleteMessages, sample(Tool::DeleteMessages));
+    handle(&mut b, &mut j, incoming).unwrap().withdraw(&mut j);
+    let error = answer_of(&waiter).into_result().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Closed, "{error}");
+    assert!(error.message.contains("turned off"), "{error}");
+    let e = j.entries().last().unwrap();
+    assert_eq!((e.outcome, e.confirmation), (Outcome::Error(ErrorCode::Closed), Confirmation::Unanswered));
     assert!(b.calls.is_empty());
 }
 
@@ -385,7 +409,7 @@ fn rules_are_answered_once_the_server_has_answered() {
     let e = answer_of(&waiter).into_result().unwrap_err();
     assert!(e.message.contains("Gmail refused"), "{}", e.message);
     let line = j.entries().last().unwrap();
-    assert_eq!((line.tool, line.outcome, line.confirmation), (Tool::ChangeRule, Outcome::Error(ErrorCode::Failed), Confirmation::Given));
+    assert_eq!((line.tool, line.outcome, line.confirmation), (Some(Tool::ChangeRule), Outcome::Error(ErrorCode::Failed), Confirmation::Given));
 
     // The rules listed: a read, without confirmation, answered later too.
     let (incoming, waiter) = request(Tool::ListRules, json!({"account": 2}));
@@ -461,7 +485,7 @@ fn a_long_search_is_answered_later_without_accounts_hidden_meanwhile() {
     assert_eq!(accounts, vec![1]);
     assert_eq!(v["external_content"]["notice"], EXTERNAL_NOTICE);
     let e = j.entries().last().unwrap();
-    assert_eq!((e.tool, e.outcome), (Tool::Search, Outcome::Ok));
+    assert_eq!((e.tool, e.outcome), (Some(Tool::Search), Outcome::Ok));
     // And dispatch cannot wait for it.
     let call = Call::parse(Tool::Search, json!({"query": "slow"})).unwrap();
     assert_eq!(dispatch(&mut b, &call).unwrap_err().code, ErrorCode::Failed);

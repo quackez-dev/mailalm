@@ -1050,16 +1050,18 @@ fn error_code_text(code: mailalm_control::ErrorCode) -> &'static str {
         E::Declined => tr("declined"),
         E::TimeoutNotRun => tr("timeout not run"),
         E::OutcomeUnknown => tr("outcome unknown"),
+        E::Closed => tr("MCP access turned off"),
         E::Failed => tr("failed"),
     }
 }
 
 /// How the page shows a journal entry; `name` gives an account's name (`None`: removed since).
 pub fn journal_line(e: &JournalEntry, name: impl Fn(u32) -> Option<String>, time: impl Fn(i64) -> String) -> JournalLine {
-    let accounts = if e.accounts.is_empty() {
-        tr("every visible account").to_owned()
-    } else {
-        e.accounts.iter().map(|a| name(*a).unwrap_or_else(|| trf!("account {id}", id = a))).collect::<Vec<_>>().join(", ")
+    let accounts = match &e.accounts {
+        // Refused before its arguments were read: no account to name.
+        None => "—".to_owned(),
+        Some(accounts) if accounts.is_empty() => tr("every visible account").to_owned(),
+        Some(accounts) => accounts.iter().map(|a| name(*a).unwrap_or_else(|| trf!("account {id}", id = a))).collect::<Vec<_>>().join(", "),
     };
     let (outcome, ok) = match e.outcome {
         Outcome::Ok => (tr("done").to_owned(), true),
@@ -1070,8 +1072,11 @@ pub fn journal_line(e: &JournalEntry, name: impl Fn(u32) -> Option<String>, time
         Confirmation::NotNeeded => "",
         Confirmation::Given => tr("confirmed by you"),
         Confirmation::Declined => tr("declined by you"),
+        Confirmation::Unanswered => tr("not answered by you"),
     };
-    JournalLine { time: time(e.time), tool: tool_title(e.tool), accounts, outcome, ok, confirmation, detail: e.detail.clone() }
+    // No tool: the control channel refused the request before it named one.
+    let tool = e.tool.map_or_else(|| tr("MCP connection"), tool_title);
+    JournalLine { time: time(e.time), tool, accounts, outcome, ok, confirmation, detail: e.detail.clone() }
 }
 
 #[cfg(test)]
@@ -1442,5 +1447,16 @@ Content-Transfer-Encoding: base64\r\n\r\nTVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAA
         assert_eq!((line.accounts.as_str(), line.outcome.as_str(), line.ok, line.confirmation), ("every visible account", "refused: declined", false, "declined by you"));
         let expired = JournalEntry::now(Tool::DeleteMessages, vec![1], Outcome::Expired, Confirmation::Given, String::new());
         assert_eq!(journal_line(&expired, names, time).outcome, "expired: nothing was done");
+        // The agent left the dialog, or MCP access was turned off: not a refusal of the user's.
+        let left = JournalEntry::now(Tool::SendMessage, vec![1], Outcome::Expired, Confirmation::Unanswered, String::new());
+        assert_eq!(journal_line(&left, names, time).confirmation, "not answered by you");
+        let closed = JournalEntry::now(Tool::SendMessage, vec![1], Outcome::Error(ErrorCode::Closed), Confirmation::Unanswered, String::new());
+        assert_eq!(journal_line(&closed, names, time).outcome, "refused: MCP access turned off");
+        // Arguments that did not fit, and a request the channel refused: no account named.
+        let unread = JournalEntry::unread(Tool::Search, Outcome::Error(ErrorCode::BadArgs));
+        assert_eq!(journal_line(&unread, names, time).accounts, "—");
+        let refused = JournalEntry::channel(ErrorCode::Unauthorized, "a request without the proof of the key".into());
+        let line = journal_line(&refused, names, time);
+        assert_eq!((line.tool, line.accounts.as_str(), line.outcome.as_str()), ("MCP connection", "—", "refused: unauthorized"));
     }
 }
