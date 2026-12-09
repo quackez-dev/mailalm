@@ -18,4 +18,6 @@ mailalm-store = { workspace = true }
 # An attachment's real type and warnings, worked out by the worker when the user reviews it.
 mailalm-safety = { workspace = true }
 keyring = { workspace = true }
+# SHA-256 of a refresh token kept in parts: parts of two tokens are never read as one.
+ring = { workspace = true }
 log = { workspace = true }
