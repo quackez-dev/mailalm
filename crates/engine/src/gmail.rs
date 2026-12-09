@@ -1063,6 +1063,7 @@ impl Gmail {
     fn apply_local(&mut self, change: Change) {
         let path = change.folder().to_owned();
         let mut summaries = self.store.summaries(&path);
+        rules::note_returned(&self.store, self.folder_with_role(FolderRole::Inbox).as_ref(), &change, &summaries);
         local::apply_to(&mut summaries, &change);
         let gone = local::removed_by(&change);
         if !gone.is_empty() {

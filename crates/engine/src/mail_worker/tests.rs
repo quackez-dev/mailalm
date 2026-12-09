@@ -195,6 +195,30 @@ fn own_rules_run_on_new_inbox_mail_only() {
     assert_eq!(f.changes.len(), 2);
 }
 
+/// A message the user moves back into the Inbox (it comes with a new number) is not new mail:
+/// MailALM's rules leave it alone, and forget it once seen.
+#[test]
+fn own_rules_leave_a_message_moved_back_alone() {
+    let mut f = Fake::new("rules-returned");
+    f.store.save_rules(&[news_rule()]).expect("rules");
+    rules::run_new(&mut f, "INBOX");
+    f.put("News", msg(5, "news@shop.example", "Sale", "n5"));
+    let inbox = folder("INBOX", FolderRole::Inbox);
+    let back = Change::Move { folder: "News".into(), uids: vec![5], to: "INBOX".into() };
+    rules::note_returned(&f.store, Some(&inbox), &back, &f.store.summaries("News"));
+    assert_eq!(f.store.rules_mark().map(|m| m.returned.len()), Some(1));
+    // A change that doesn't move into the Inbox notes nothing.
+    let read = Change::SetSeen { folder: "News".into(), uids: vec![5], seen: true };
+    rules::note_returned(&f.store, Some(&inbox), &read, &f.store.summaries("News"));
+    f.change(back);
+    f.put("INBOX", Summary { flags: Flags::default(), ..msg(6, "news@shop.example", "New sale", "n6") });
+    rules::run_new(&mut f, "INBOX");
+    // Only the one that arrived from the server.
+    let moved: Vec<&Change> = f.changes.iter().filter(|c| matches!(c, Change::Move { folder, .. } if folder == "INBOX")).collect();
+    assert_eq!(moved, [&Change::Move { folder: "INBOX".into(), uids: vec![6], to: "News".into() }]);
+    assert_eq!(f.store.rules_mark().map(|m| m.returned.len()), Some(0), "seen, forgotten");
+}
+
 #[test]
 fn rules_are_listed_saved_deleted_and_previewed() {
     let mut f = Fake::new("rules-edit");

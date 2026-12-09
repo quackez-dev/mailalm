@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
-use mailalm_model::later::Later;
+use mailalm_model::later::{Later, Mark};
 use mailalm_model::rules::Rule;
 use mailalm_model::{AccountId, Change, Folder, Summary};
 use serde::{Deserialize, Serialize};
@@ -142,6 +142,25 @@ pub struct RulesMark {
     /// The Inbox's path when it was set (another Inbox starts over).
     pub inbox: String,
     pub uid: u32,
+    /// Messages the user moved back into the Inbox (its new number comes with the next sync):
+    /// MailALM's rules leave them alone, they didn't arrive from the server. Forgotten once seen,
+    /// the oldest first past [`RulesMark::MAX_RETURNED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Mark>,
+}
+
+impl RulesMark {
+    pub const MAX_RETURNED: usize = 200;
+
+    /// Notes a message the user moved into the Inbox.
+    pub fn note_returned(&mut self, m: Mark) {
+        self.returned.retain(|x| *x != m);
+        self.returned.push(m);
+        if self.returned.len() > Self::MAX_RETURNED {
+            let extra = self.returned.len() - Self::MAX_RETURNED;
+            self.returned.drain(..extra);
+        }
+    }
 }
 
 /// Whether an account's cache may still be written: shared by the engine and the worker's
@@ -611,7 +630,7 @@ mod tests {
         let rule = Rule::new("News", Where::Local, vec![Condition::From(vec!["news@".into()])], vec![Action::MarkRead]);
         s.save_rules(std::slice::from_ref(&rule)).expect("rules");
         assert_eq!(s.rules(), vec![rule]);
-        let mark = RulesMark { inbox: "INBOX".into(), uid: 42 };
+        let mark = RulesMark { inbox: "INBOX".into(), uid: 42, returned: vec![Mark { message_id: "m@x".into(), ..Mark::default() }] };
         s.save_rules_mark(&mark).expect("mark");
         assert_eq!(s.rules_mark(), Some(mark));
         let mut later = Later::default();
@@ -682,7 +701,7 @@ mod tests {
         assert_eq!(s.pending_entries().first(), Some(&Pending { change: seen, generation: None }));
         assert_eq!(s.pending().len(), 2);
         // The Inbox started over: so do the rules' mark, not another folder's.
-        s.save_rules_mark(&RulesMark { inbox: "INBOX".into(), uid: 42 }).expect("mark");
+        s.save_rules_mark(&RulesMark { inbox: "INBOX".into(), uid: 42, returned: Vec::new() }).expect("mark");
         s.clear_folder("Other").expect("clear");
         assert!(s.rules_mark().is_some());
         s.clear_folder("INBOX").expect("clear");
