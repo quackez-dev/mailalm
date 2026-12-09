@@ -103,6 +103,7 @@ impl Store {
     }
 
     fn pim_write<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.pim_dir();
         fs::create_dir_all(&dir)?;
         write_json(&dir.join(name), value)
@@ -110,6 +111,7 @@ impl Store {
 
     /// Removes the files of `prefix` that aren't among `keep`.
     fn pim_forget(&self, prefix: &str, keep: &[String]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.pim_dir();
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,

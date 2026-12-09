@@ -51,8 +51,8 @@ const PREFETCH_OTHER: usize = 20;
 const PREFETCH_MAX_SIZE: u32 = 2 * 1024 * 1024;
 
 pub fn run(account: Account, start: Start) {
-    let Start { base, commands, events, wake, zones } = start;
-    let store = match Store::open(&base, account.id) {
+    let Start { base, gate, commands, events, wake, zones } = start;
+    let store = match Store::open_with(&base, account.id, gate) {
         Ok(s) => s,
         Err(e) => {
             let _ = events.send(Event::Error { account: account.id, text: format!("The cache of {} could not be opened: {e}", account.name) });

@@ -26,6 +26,8 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use mailalm_model::later::Later;
 use mailalm_model::rules::Rule;
@@ -66,22 +68,76 @@ pub struct RulesMark {
     pub uid: u32,
 }
 
+/// Whether an account's cache may still be written: shared by the engine and the worker's
+/// [`Store`] (and its clones). Once [`CacheGate::close`] returned, no write is under way and none
+/// starts: a worker still ending (its account removed, or started again after a change) never
+/// writes over what comes after it, never makes a removed account's folder again.
+#[derive(Clone, Debug, Default)]
+pub struct CacheGate(Arc<RwLock<bool>>);
+
+impl CacheGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Closes the cache for good, once the writes under way are done.
+    pub fn close(&self) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds the gate open while the caller writes; an error when it is closed.
+    fn open(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
+        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if *guard {
+            return Err(io::Error::other("the account's cache is closed: its worker was stopped"));
+        }
+        Ok(guard)
+    }
+}
+
 /// One account's cache.
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    gate: CacheGate,
 }
 
 impl Store {
     /// Opens (and creates) the cache of an account under `base`.
     pub fn open(base: &Path, account: AccountId) -> io::Result<Self> {
+        Self::open_with(base, account, CacheGate::new())
+    }
+
+    /// Opens (and creates) the cache of an account under `base` for a worker the engine may stop:
+    /// once `gate` is closed, every write fails (reads go on).
+    pub fn open_with(base: &Path, account: AccountId, gate: CacheGate) -> io::Result<Self> {
         let root = base.join(account.0.to_string());
-        fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        {
+            let _open = gate.open()?;
+            fs::create_dir_all(&root)?;
+        }
+        Ok(Self { root, gate })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Whether the cache was closed (its worker stopped): nothing is written any more.
+    pub fn is_closed(&self) -> bool {
+        self.gate.is_closed()
+    }
+
+    /// Runs `write` (something kept elsewhere for the account, such as its sign-in) only while
+    /// the cache is open, holding it open meanwhile: `None` when it is closed. A worker stopped
+    /// for its account's removal never keeps a sign-in after the engine forgot it.
+    pub fn while_open<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let _open = self.gate.open().ok()?;
+        Some(write())
     }
 
     /// Removes the whole cache of an account (when the account is removed).
@@ -97,11 +153,13 @@ impl Store {
     }
 
     pub fn save_folders(&self, folders: &[Folder]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("folders.json"), &folders)
     }
 
     /// Removes the cache of folders the server no longer lists.
     pub fn forget_folders_except(&self, keep: &[Folder]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let keep: Vec<String> = keep.iter().map(|f| dir_name(&f.path)).collect();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -122,6 +180,7 @@ impl Store {
     }
 
     pub fn save_folder_state(&self, state: &FolderState) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(&state.path);
         fs::create_dir_all(&dir)?;
         write_json(&dir.join("state.json"), state)
@@ -129,6 +188,7 @@ impl Store {
 
     /// Forgets everything kept for a folder (its UIDVALIDITY changed: every UID is new).
     pub fn clear_folder(&self, path: &str) -> io::Result<()> {
+        let _open = self.gate.open()?;
         match fs::remove_dir_all(self.folder_dir(path)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -141,6 +201,7 @@ impl Store {
     }
 
     pub fn save_summaries(&self, path: &str, summaries: &[Summary]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(path);
         fs::create_dir_all(&dir)?;
         write_json(&dir.join("index.json"), &summaries)
@@ -157,6 +218,7 @@ impl Store {
 
     /// Keeps a message and its text (for the search).
     pub fn save_message(&self, path: &str, uid: u32, raw: &[u8], text: &str) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(path);
         fs::create_dir_all(&dir)?;
         write_atomic(&dir.join(format!("{uid}.eml")), raw)?;
@@ -170,6 +232,7 @@ impl Store {
 
     /// Forgets messages (moved, deleted, or gone from the server).
     pub fn remove_messages(&self, path: &str, uids: &[u32]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(path);
         for uid in uids {
             for ext in ["eml", "txt"] {
@@ -188,6 +251,7 @@ impl Store {
     }
 
     pub fn save_ids(&self, path: &str, ids: &[(u32, String)]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(path);
         fs::create_dir_all(&dir)?;
         write_json(&dir.join("ids.json"), &ids)
@@ -241,6 +305,7 @@ impl Store {
     }
 
     pub fn save_pending(&self, changes: &[Change]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("pending.json"), &changes)
     }
 
@@ -250,6 +315,7 @@ impl Store {
     }
 
     pub fn save_rules(&self, rules: &[Rule]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("rules.json"), &rules)
     }
 
@@ -259,6 +325,7 @@ impl Store {
     }
 
     pub fn save_rules_mark(&self, mark: &RulesMark) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("rules-mark.json"), mark)
     }
 
@@ -268,6 +335,7 @@ impl Store {
     }
 
     pub fn save_later(&self, later: &Later) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("later.json"), later)
     }
 }
@@ -293,17 +361,75 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     write_atomic(path, &bytes)
 }
 
-/// Writes a file beside the target, flushes it to the disk, then renames it over the target.
+/// Writes a file beside the target, flushes it to the disk, then renames it over the target. The
+/// file beside has a name of its own for each write (the process and a counter): two writes of
+/// the same file at once never write into each other's.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
+    let written = write_then_rename(&tmp, path, bytes);
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::File::create(tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)
+    fs::rename(tmp, path)
+}
+
+/// The mark left beside an account's cache while it is being removed: a removal cut short (a file
+/// in use) is finished at the next start ([`finish_removals`]).
+fn removal_mark(base: &Path, account: AccountId) -> PathBuf {
+    base.join(format!("{}.removed", account.0))
+}
+
+/// Removes the whole cache of an account (its account removed). The engine stopped its worker
+/// first. A mark is left beside it until it is all gone, so that a removal that fails half way
+/// is finished later ([`finish_removals`]).
+pub fn remove_account(base: &Path, account: AccountId) -> io::Result<()> {
+    let root = base.join(account.0.to_string());
+    if !root.exists() {
+        return Ok(());
+    }
+    let mark = removal_mark(base, account);
+    write_atomic(&mark, b"")?;
+    match fs::remove_dir_all(&root) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    match fs::remove_file(&mark) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Finishes the removals cut short (see [`remove_account`]); before any worker starts. The
+/// accounts whose cache could still not be removed, with why.
+pub fn finish_removals(base: &Path) -> Vec<(AccountId, io::Error)> {
+    let Ok(entries) = fs::read_dir(base) else { return Vec::new() };
+    let mut failed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".removed").and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let account = AccountId(id);
+        let root = base.join(id.to_string());
+        let done = match fs::remove_dir_all(&root) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => fs::remove_file(entry.path()),
+        };
+        if let Err(e) = done {
+            failed.push((account, e));
+        }
+    }
+    failed
 }
 
 #[cfg(test)]
@@ -446,6 +572,53 @@ mod tests {
             assert!(d.starts_with("f-") && d.len() == 18 && d[2..].chars().all(|c| c.is_ascii_hexdigit()));
         }
         assert_ne!(dir_name("INBOX"), dir_name("Inbox"));
+    }
+
+    /// A closed cache refuses every write and makes no folder again; reads go on.
+    #[test]
+    fn a_closed_cache_writes_nothing() {
+        let base = temp("closed");
+        let gate = CacheGate::new();
+        let s = Store::open_with(&base, AccountId(6), gate.clone()).expect("open");
+        s.save_folders(&[folder("INBOX")]).expect("folders");
+        assert_eq!(s.while_open(|| 7), Some(7));
+        gate.close();
+        assert!(s.is_closed() && s.clone().is_closed());
+        assert!(s.save_summaries("INBOX", &[Summary::default()]).is_err());
+        assert!(s.save_message("Work", 1, b"raw", "text").is_err());
+        assert!(!s.root().join(dir_name("Work")).exists(), "no folder made");
+        assert!(s.save_pim_pending(&[]).is_err());
+        assert_eq!(s.while_open(|| 7), None);
+        assert_eq!(s.folders().len(), 1, "still read");
+        fs::remove_dir_all(s.root()).expect("removed");
+        assert!(Store::open_with(&base, AccountId(6), gate).is_err());
+        assert!(!base.join("6").exists(), "a closed cache is never made again");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A removed account's cache goes whole; a removal cut short is finished later. Every write
+    /// leaves only its file.
+    #[test]
+    fn a_removed_accounts_cache_goes() {
+        let base = temp("removed");
+        let s = Store::open(&base, AccountId(8)).expect("open");
+        s.save_folders(&[folder("INBOX")]).expect("folders");
+        s.save_folders(&[folder("INBOX"), folder("Sent")]).expect("again");
+        let names: Vec<String> = fs::read_dir(s.root()).expect("dir").flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["folders.json"], "nothing left beside it");
+        remove_account(&base, AccountId(8)).expect("remove");
+        assert!(!base.join("8").exists() && !removal_mark(&base, AccountId(8)).exists());
+        remove_account(&base, AccountId(8)).expect("already gone");
+        // A removal cut short: the mark is there, the cache too.
+        let s = Store::open(&base, AccountId(9)).expect("open");
+        s.save_folders(&[folder("INBOX")]).expect("folders");
+        fs::write(removal_mark(&base, AccountId(9)), b"").expect("mark");
+        let kept = Store::open(&base, AccountId(10)).expect("open");
+        assert!(finish_removals(&base).is_empty());
+        assert!(!base.join("9").exists() && !removal_mark(&base, AccountId(9)).exists());
+        assert!(kept.folders().is_empty());
+        assert!(base.join("10").exists(), "another account's cache stays");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

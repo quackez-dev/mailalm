@@ -74,8 +74,8 @@ const SYSTEM: [(&str, &str, FolderRole); 11] = [
 ];
 
 pub fn run(account: Account, start: Start) {
-    let Start { base, commands, events, wake, zones } = start;
-    let store = match Store::open(&base, account.id) {
+    let Start { base, gate, commands, events, wake, zones } = start;
+    let store = match Store::open_with(&base, account.id, gate) {
         Ok(s) => s,
         Err(e) => {
             let _ = events.send(Event::Error { account: account.id, text: format!("The cache of {} could not be opened: {e}", account.name) });
@@ -441,9 +441,11 @@ impl Gmail {
         };
         match oauth::refresh(provider, &kept) {
             Ok(t) => {
+                // Not once the worker is stopped: its account may be removed, its sign-in
+                // forgotten.
                 if let Some(new) = t.refresh.as_deref()
                     && new != kept
-                    && let Err(e) = secrets::set_refresh_token(self.id, new)
+                    && let Some(Err(e)) = self.store.while_open(|| secrets::set_refresh_token(self.id, new))
                 {
                     self.error(e);
                 }
