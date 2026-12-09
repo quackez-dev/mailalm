@@ -826,7 +826,7 @@ fn look_up_site(domain: &str) -> (Kind, Vec<u8>) {
 /// A BIMI logo's pixels: the SVG read and drawn on [`SIDE`] pixels, over white, cut to a disc.
 pub(crate) fn logo_pixels(svg: &[u8]) -> Option<Vec<u8>> {
     let logo = crate::svg::parse(svg).ok()?;
-    let drawn = crate::svg::render(&logo, SIDE);
+    let drawn = crate::svg::render(&logo, SIDE)?;
     let mut out = Vec::with_capacity(drawn.len());
     for px in drawn.chunks_exact(4) {
         let a = f32::from(px[3]) / 255.0;

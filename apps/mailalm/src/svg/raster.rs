@@ -3,6 +3,12 @@
 //! edges), the non-zero or even-odd rule applied; strokes are drawn as the union of a quad per
 //! segment and round joins (and the caps asked for), filled non-zero. Paints are composited
 //! "source over", in premultiplied alpha.
+//!
+//! The work of one render is capped for the whole logo, every shape and stroke together
+//! ([`Budget`]): the points its outlines and strokes are made of, the edges filled, and the edge
+//! crossings found along the sub-scanlines (each edge on each sub-scanline it spans). Each is
+//! counted before what it stands for is made; past one, the logo is refused, never drawn slowly
+//! or in part.
 
 use super::path::{Pt, Seg, pt};
 use super::style::{Matrix, Rgba};
@@ -10,33 +16,75 @@ use super::{Cap, Fill, FillRule, Gradient, Logo, Shape, Spread};
 
 /// Sub-scanlines per row of pixels.
 const SUBSAMPLES: usize = 16;
-/// The most points one shape is flattened to.
+/// The most points the whole logo is made of, once flattened: its outlines' and its strokes'
+/// polygons'.
 const MAX_POINTS: usize = 200_000;
+/// The most edges filled in one render, every shape and stroke together.
+const MAX_EDGES: usize = 50_000;
+/// The most edge crossings found in one render (each edge on each sub-scanline it spans): the
+/// rasterizer's work, a fraction of a second.
+const MAX_CROSSINGS: u64 = 20_000_000;
+/// The widest stroke drawn, its half-width in sides of the picture: wider covers the picture
+/// whole anyway.
+const MAX_HALF_WIDTH: f64 = 2.0;
 /// The farthest a point is drawn from the picture: beyond, coordinates are clamped.
 const FAR: f64 = 1.0e6;
 
 /// A polygon or polyline, in pixels.
 type Poly = Vec<Pt>;
 
-/// Draws `logo` on `side` × `side` pixels: RGBA, straight alpha.
-pub(crate) fn render(logo: &Logo, side: u32) -> Vec<u8> {
+/// What one render may still make and do; past any of it, the logo is refused.
+pub(crate) struct Budget {
+    points: usize,
+    edges: usize,
+    crossings: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget { points: MAX_POINTS, edges: MAX_EDGES, crossings: MAX_CROSSINGS }
+    }
+}
+
+impl Budget {
+    /// `n` points taken: false (and nothing taken) when there aren't as many left.
+    fn take_points(&mut self, n: usize) -> bool {
+        match self.points.checked_sub(n) {
+            Some(left) => {
+                self.points = left;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Draws `logo` on `side` × `side` pixels: RGBA, straight alpha. `None` when that is more work
+/// than a logo may take ([`Budget`]).
+pub(crate) fn render(logo: &Logo, side: u32) -> Option<Vec<u8>> {
     let n = side as usize;
+    let mut budget = Budget::default();
     let mut canvas = vec![[0.0f32; 4]; n * n];
     let p = viewport(logo, f64::from(side));
     let mut cov = vec![0.0f32; n * n];
+    let widest = MAX_HALF_WIDTH * f64::from(side);
     for item in &logo.items {
         let m = p.mul(&item.ctm);
-        let Some(lines) = flatten(&item.path, &m) else { continue };
+        let lines = flatten(&item.path, &m, &mut budget)?;
+        if lines.is_empty() {
+            continue;
+        }
         if let Some(fill) = &item.fill {
             let polys: Vec<Poly> = lines.iter().map(|(l, _)| l.clone()).collect();
-            coverage(&polys, item.fill_rule, n, &mut cov);
+            coverage(&polys, item.fill_rule, n, &mut cov, &mut budget)?;
             paint(&mut canvas, &cov, n, fill, &m, item.bbox);
         }
         if let Some(stroke) = &item.stroke {
-            let half = (stroke.width * m.det().abs().sqrt() / 2.0).min(FAR);
-            if half.is_finite() && half > 0.0 {
-                let polys = stroke_polygons(&lines, half, stroke.cap);
-                coverage(&polys, FillRule::NonZero, n, &mut cov);
+            let half = stroke.width * m.det().abs().sqrt() / 2.0;
+            // Not a number: nothing; wider than the picture's twice (infinite included): as wide.
+            if half > 0.0 {
+                let polys = stroke_polygons(&lines, half.min(widest), stroke.cap, &mut budget)?;
+                coverage(&polys, FillRule::NonZero, n, &mut cov, &mut budget)?;
                 paint(&mut canvas, &cov, n, &stroke.fill, &m, item.bbox);
             }
         }
@@ -47,7 +95,7 @@ pub(crate) fn render(logo: &Logo, side: u32) -> Vec<u8> {
         let un = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
         out.extend([un(r), un(g), un(b), a].map(|v| (v * 255.0).round() as u8));
     }
-    out
+    Some(out)
 }
 
 /// The matrix from the logo's units to the picture's pixels (`viewBox` and
@@ -66,9 +114,10 @@ pub(crate) fn viewport(logo: &Logo, side: f64) -> Matrix {
     Matrix { a: sx, b: 0.0, c: 0.0, d: sy, e: tx - x * sx, f: ty - y * sy }
 }
 
-/// An outline in pixels: each subpath's points, and whether it was closed. `None` when a point
-/// isn't finite. Curves are cut into straight pieces by their length, at most 64 each.
-pub(crate) fn flatten(path: &[Seg], m: &Matrix) -> Option<Vec<(Poly, bool)>> {
+/// An outline in pixels: each subpath's points, and whether it was closed; empty when a point
+/// isn't finite. Curves are cut into straight pieces by their length, at most 64 each. Each point
+/// is taken from `budget` before it is made: `None` when it runs out.
+pub(crate) fn flatten(path: &[Seg], m: &Matrix, budget: &mut Budget) -> Option<Vec<(Poly, bool)>> {
     let to = |p: Pt| {
         let (x, y) = m.apply(p.x, p.y);
         pt(x.clamp(-FAR, FAR), y.clamp(-FAR, FAR))
@@ -77,13 +126,12 @@ pub(crate) fn flatten(path: &[Seg], m: &Matrix) -> Option<Vec<(Poly, bool)>> {
     let mut cur: Poly = Vec::new();
     let mut start = pt(0.0, 0.0);
     let mut pen = pt(0.0, 0.0);
-    let mut total = 0usize;
     for s in path {
-        if total >= MAX_POINTS {
-            break;
-        }
         match *s {
             Seg::Move(p) => {
+                if !budget.take_points(1) {
+                    return None;
+                }
                 if cur.len() > 1 {
                     out.push((std::mem::take(&mut cur), false));
                 }
@@ -93,6 +141,9 @@ pub(crate) fn flatten(path: &[Seg], m: &Matrix) -> Option<Vec<(Poly, bool)>> {
                 pen = q;
             }
             Seg::Line(p) => {
+                if !budget.take_points(2) {
+                    return None;
+                }
                 if cur.is_empty() {
                     cur.push(pen);
                 }
@@ -101,19 +152,21 @@ pub(crate) fn flatten(path: &[Seg], m: &Matrix) -> Option<Vec<(Poly, bool)>> {
                 pen = q;
             }
             Seg::Cubic(c1, c2, p) => {
-                if cur.is_empty() {
-                    cur.push(pen);
-                }
                 let (a, b, c, d) = (pen, to(c1), to(c2), to(p));
                 let length = dist(a, b) + dist(b, c) + dist(c, d);
                 let steps = (length * 2.0).sqrt().ceil().clamp(1.0, 64.0) as usize;
+                if !budget.take_points(steps + 1) {
+                    return None;
+                }
+                if cur.is_empty() {
+                    cur.push(pen);
+                }
                 for i in 1..=steps {
                     let t = i as f64 / steps as f64;
                     let u = 1.0 - t;
                     let (w0, w1, w2, w3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
                     cur.push(pt(w0 * a.x + w1 * b.x + w2 * c.x + w3 * d.x, w0 * a.y + w1 * b.y + w2 * c.y + w3 * d.y));
                 }
-                total += steps;
                 pen = d;
             }
             Seg::Close => {
@@ -124,13 +177,12 @@ pub(crate) fn flatten(path: &[Seg], m: &Matrix) -> Option<Vec<(Poly, bool)>> {
                 pen = start;
             }
         }
-        total += 1;
     }
     if cur.len() > 1 {
         out.push((cur, false));
     }
     let finite = out.iter().all(|(l, _)| l.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
-    finite.then_some(out)
+    Some(if finite { out } else { Vec::new() })
 }
 
 fn dist(a: Pt, b: Pt) -> f64 {
@@ -147,11 +199,13 @@ struct Edge {
 }
 
 /// How much of each pixel the polygons cover with this rule (each closed by a line back to its
-/// first point), from 0 to 1, into `cov` (`side` × `side`).
-pub(crate) fn coverage(polys: &[Poly], rule: FillRule, side: usize, cov: &mut [f32]) {
+/// first point), from 0 to 1, into `cov` (`side` × `side`). Each edge, and its crossings with the
+/// sub-scanlines it spans, are taken from `budget` before any is drawn: `None` when it runs out.
+pub(crate) fn coverage(polys: &[Poly], rule: FillRule, side: usize, cov: &mut [f32], budget: &mut Budget) -> Option<()> {
     cov.iter_mut().for_each(|c| *c = 0.0);
     let bottom = side as f64;
     let mut edges: Vec<Edge> = Vec::new();
+    let mut crossings = 0u64;
     for poly in polys {
         let k = poly.len();
         if k < 2 {
@@ -166,11 +220,16 @@ pub(crate) fn coverage(polys: &[Poly], rule: FillRule, side: usize, cov: &mut [f
             if low.y <= 0.0 || top.y >= bottom {
                 continue;
             }
+            budget.edges = budget.edges.checked_sub(1)?;
+            // The sub-scanlines it spans within the picture (one more for where it starts).
+            let spanned = (low.y.min(bottom) - top.y.max(0.0)) * SUBSAMPLES as f64;
+            crossings = crossings.saturating_add(spanned.ceil() as u64 + 1);
             edges.push(Edge { x0: top.x, y0: top.y, x1: low.x, y1: low.y, dir });
         }
     }
+    budget.crossings = budget.crossings.checked_sub(crossings)?;
     if edges.is_empty() {
-        return;
+        return Some(());
     }
     edges.sort_by(|a, b| a.y0.total_cmp(&b.y0));
     let weight = 1.0 / SUBSAMPLES as f32;
@@ -209,6 +268,7 @@ pub(crate) fn coverage(polys: &[Poly], rule: FillRule, side: usize, cov: &mut [f
         }
     }
     cov.iter_mut().for_each(|c| *c = c.clamp(0.0, 1.0));
+    Some(())
 }
 
 /// Adds `weight` times the covered length of each pixel of `[xa, xb)` to a row.
@@ -231,8 +291,9 @@ fn span(line: &mut [f32], xa: f64, xb: f64, weight: f32) {
 
 /// The polygons a stroke of half-width `half` covers: a quad per segment; round joins at the
 /// inner points (and every point of a closed line); round or square caps at the ends of an open
-/// line when asked. Each turns the same way, so that filled non-zero they make their union.
-pub(crate) fn stroke_polygons(lines: &[(Poly, bool)], half: f64, cap: Cap) -> Vec<Poly> {
+/// line when asked. Each turns the same way, so that filled non-zero they make their union. Each
+/// polygon's points are taken from `budget` before it is made: `None` when it runs out.
+pub(crate) fn stroke_polygons(lines: &[(Poly, bool)], half: f64, cap: Cap, budget: &mut Budget) -> Option<Vec<Poly>> {
     let mut out: Vec<Poly> = Vec::new();
     let sides = ((half * 4.0).ceil() as usize).clamp(8, 32);
     for (line, closed) in lines {
@@ -250,6 +311,10 @@ pub(crate) fn stroke_polygons(lines: &[(Poly, bool)], half: f64, cap: Cap) -> Ve
             continue;
         }
         let segments = if *closed { k } else { k - 1 };
+        // The most this line makes: a quad per segment, a circle per point and two caps.
+        if !budget.take_points(segments.saturating_mul(4).saturating_add(k.saturating_add(2).saturating_mul(sides))) {
+            return None;
+        }
         for i in 0..segments {
             let (mut a, mut b) = (pts[i], pts[(i + 1) % k]);
             let d = dist(a, b);
@@ -277,7 +342,7 @@ pub(crate) fn stroke_polygons(lines: &[(Poly, bool)], half: f64, cap: Cap) -> Ve
             out.push(circle(pts[k - 1], half, sides));
         }
     }
-    out
+    Some(out)
 }
 
 /// A polygon of `sides` points around `c`.

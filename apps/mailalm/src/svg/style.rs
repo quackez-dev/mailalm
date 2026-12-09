@@ -8,6 +8,9 @@ use super::{Cap, FillRule};
 /// The most rules read from the style sheets, and declarations from one rule or attribute.
 const MAX_RULES: usize = 512;
 const MAX_DECLARATIONS: usize = 64;
+/// The most declarations the style sheets give one element (its element and class rules
+/// together): the first rules' count, the others are left out.
+const MAX_SHEET_DECLARATIONS: usize = 128;
 /// The most numbers read from one list (a `viewBox`, `points`, a transform's arguments).
 const MAX_NUMBERS: usize = 20_000;
 
@@ -274,20 +277,14 @@ impl Sheet {
     }
 
     /// An element's declarations, in the order they count: its presentation attributes, the
-    /// sheet's element rules, its class rules, its `style` attribute.
+    /// sheet's element rules, its class rules (at most [`MAX_SHEET_DECLARATIONS`] from the sheet,
+    /// the first rules'), its `style` attribute.
     pub(crate) fn declarations(&self, e: &Element) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = e.attrs.iter().filter(|(k, _)| PROPERTIES.contains(&k.as_str())).cloned().collect();
-        for (sel, decls) in &self.rules {
-            if *sel == e.name {
-                out.extend(decls.iter().cloned());
-            }
-        }
         let classes: Vec<&str> = e.attr("class").map(|c| c.split_ascii_whitespace().take(16).collect()).unwrap_or_default();
-        for (sel, decls) in &self.rules {
-            if sel.strip_prefix('.').is_some_and(|c| classes.contains(&c)) {
-                out.extend(decls.iter().cloned());
-            }
-        }
+        let element_rules = self.rules.iter().filter(|(sel, _)| *sel == e.name);
+        let class_rules = self.rules.iter().filter(|(sel, _)| sel.strip_prefix('.').is_some_and(|c| classes.contains(&c)));
+        out.extend(element_rules.chain(class_rules).flat_map(|(_, decls)| decls.iter()).take(MAX_SHEET_DECLARATIONS).cloned());
         if let Some(style) = e.attr("style") {
             out.extend(declarations(style));
         }
