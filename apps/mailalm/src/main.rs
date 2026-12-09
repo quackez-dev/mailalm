@@ -26,6 +26,7 @@ mod file_kind;
 mod fonts;
 mod i18n;
 mod icons;
+mod instance;
 mod invitation;
 mod later;
 mod links;
@@ -51,6 +52,11 @@ mod window;
 mod zones;
 
 fn main() -> eframe::Result {
+    // One MailALM at a time: one started while another runs brings that one to the front.
+    let instance = match instance::start() {
+        instance::Start::First(instance) => instance,
+        instance::Start::Other => return Ok(()),
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MailALM")
@@ -68,5 +74,13 @@ fn main() -> eframe::Result {
     // The search's `before:` and `after:` days start at midnight here, not in UTC.
     mailalm_model::query::set_local_zone(Box::new(zones::TzRules));
     // The theme chosen in the settings is applied by the app as it starts.
-    eframe::run_native("MailALM", options, Box::new(|cc| Ok(Box::new(ui::MailApp::new(&cc.egui_ctx)))))
+    // The lock is held until `run_native` returns, as MailALM ends.
+    eframe::run_native(
+        "MailALM",
+        options,
+        Box::new(|cc| {
+            instance.watch(&cc.egui_ctx);
+            Ok(Box::new(ui::MailApp::new(&cc.egui_ctx)))
+        }),
+    )
 }
