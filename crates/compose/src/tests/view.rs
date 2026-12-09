@@ -213,6 +213,14 @@ fn font_sizes_are_read_and_kept_within_bounds() {
     assert_eq!(size_of(&doc, 'f'), None, "text of size 0 is hidden");
     let i = doc.pieces.iter().flat_map(|p| &p.runs).find(|r| r.text.contains('i')).unwrap();
     assert!(i.style.bold && i.style.line_height.is_some_and(|h| near(h, 24.0)));
+    // `<font size>` steps out of range are bounded, never an overflow.
+    let font = |v: &str| css::font_element_size(v).unwrap_or_else(|| panic!("{v}"));
+    assert!(near(font("--2147483648"), css::MAX_FONT.min(css::BASE_SIZE * 3.0)));
+    assert!(near(font("-2147483647"), css::BASE_SIZE * 10.0 / 16.0));
+    assert_eq!(css::font_element_size("-2147483648"), None, "not a number of the right size");
+    assert!(near(font("+-2147483648"), css::BASE_SIZE * 10.0 / 16.0));
+    assert!(near(font("+2147483647"), css::MAX_FONT.min(css::BASE_SIZE * 3.0)));
+    assert!(near(font("2147483647"), css::MAX_FONT.min(css::BASE_SIZE * 3.0)));
 }
 
 #[test]

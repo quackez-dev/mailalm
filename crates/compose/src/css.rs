@@ -307,7 +307,8 @@ pub(crate) fn font_element_size(value: &str) -> Option<f32> {
         },
     };
     let n: i32 = digits.trim().parse().ok()?;
-    let n = if sign == 0 { n } else { 3 + sign * n.min(10) };
+    // The step bounded first: `--2147483648` would overflow.
+    let n = if sign == 0 { n } else { 3 + sign * n.clamp(-10, 10) };
     let factor = match n.clamp(1, 7) {
         1 => 10.0 / 16.0,
         2 => 13.0 / 16.0,
