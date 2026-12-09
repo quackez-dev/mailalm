@@ -15,8 +15,11 @@
 //! Then the request (client to MailALM), with the client's proof:
 //!
 //! ```json
-//! {"proof": "<64 hex>", "id": 1, "tool": "search", "args": {"query": "invoice"}}
+//! {"proof": "<64 hex>", "id": 1, "tool": "search", "args": {"query": "invoice"}, "client": "Claude Desktop"}
 //! ```
+//!
+//! `client` is the name the MCP client gave itself (MCP's `initialize`), for MailALM's
+//! confirmations; it may be empty or left out.
 //!
 //! Its answer (MailALM to client), `ok` with the tool's answer, or `error` (also what a bad
 //! hello gets):
@@ -43,6 +46,21 @@ pub const MAX_ANSWER_LINE: usize = 16 << 20;
 pub const MAX_HELLO_LINE: usize = 1024;
 /// The protocol a client's hello names.
 pub const PROTOCOL: &str = "mailalm-control/1";
+/// Longest MCP client name kept, in characters.
+pub const MAX_CLIENT_NAME: usize = 60;
+
+/// The name an MCP client gives itself (`clientInfo` in MCP's `initialize`) as MailALM may show
+/// it: one line, without control characters, invisible marks or bidirectional overrides, its
+/// spaces squeezed, at most [`MAX_CLIENT_NAME`] characters. Nothing checks it: whatever holds the
+/// key can say anything, so it is shown as the client's own claim.
+pub fn client_name(given: &str) -> String {
+    let kept: String = given
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'))
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_CLIENT_NAME).collect()
+}
 
 /// The client's hello.
 #[derive(Serialize, Deserialize)]
@@ -67,6 +85,8 @@ pub(crate) struct RequestOut<'a> {
     pub id: u64,
     pub tool: &'a str,
     pub args: &'a Value,
+    /// The MCP client's name ([`client_name`]), empty when it gave none.
+    pub client: &'a str,
 }
 
 /// A request as MailALM reads it, once its proof has matched.
@@ -79,6 +99,8 @@ pub(crate) struct RequestIn {
     pub tool: String,
     #[serde(default)]
     pub args: Value,
+    #[serde(default)]
+    pub client: String,
 }
 
 /// Why a request failed. The client sees the code and the message.
@@ -298,5 +320,14 @@ mod tests {
         let back: Answer = serde_json::from_str(&err.to_line()).unwrap();
         assert_eq!(back.into_result().unwrap_err().code, ErrorCode::AccountHidden);
         assert_eq!(ToolError::new(ErrorCode::TimeoutNotRun, "late").to_string(), "timeout_not_run: late");
+    }
+
+    #[test]
+    fn a_client_name_is_one_short_plain_line() {
+        assert_eq!(client_name("  Claude   Desktop "), "Claude Desktop");
+        assert_eq!(client_name("Agent\nApproved by\tMailALM"), "Agent Approved by MailALM");
+        assert_eq!(client_name("ab\u{202e}cd\u{200b}\u{0007}e"), "abcde");
+        assert_eq!(client_name(&"x".repeat(200)).chars().count(), MAX_CLIENT_NAME);
+        assert_eq!(client_name(" \u{2066} "), "");
     }
 }
