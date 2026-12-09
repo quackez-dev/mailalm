@@ -242,7 +242,7 @@ pub fn authentication(header: Option<&str>) -> Authentication {
         results.next();
     }
     for part in results.take(MAX_RESULTS) {
-        let Some(token) = part.split_whitespace().next() else { continue };
+        let Some(token) = words(part).into_iter().next() else { continue };
         let Some((method, result)) = token.split_once('=') else { continue };
         let method = method.split('/').next().unwrap_or("").trim().to_ascii_lowercase();
         let check = Check::of(result.trim().trim_matches('"'));
@@ -283,35 +283,95 @@ fn dkim_domain(part: &str) -> Option<String> {
     }
 }
 
+/// The words of a result (`dkim=pass header.i="a b"@x.example`), split on whitespace outside
+/// quoted strings (RFC 8601: a property's value is a token, a quoted string, or an address whose
+/// local part may be one), backslash escapes followed inside them. A space in quotes never starts
+/// another property: `header.i="a header.d=bank.example b"@evil.example` is one word, whose
+/// domain is `evil.example` (MSG-6).
+fn words(part: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in part.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c.is_whitespace() && !quoted {
+            if let Some(s) = start.take() {
+                out.extend(part.get(s..i));
+            }
+            continue;
+        }
+        if start.is_none() {
+            start = Some(i);
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        out.extend(part.get(s..));
+    }
+    out
+}
+
 /// A result's property as written (`smtp.mailfrom="a+b=c@x.example"`), uncut: the first one of
 /// that name.
 fn raw_property<'a>(part: &'a str, name: &str) -> Option<&'a str> {
-    part.split_whitespace().skip(1).find_map(|t| {
+    words(part).into_iter().skip(1).find_map(|t| {
         let (k, v) = t.split_once('=')?;
         k.eq_ignore_ascii_case(name).then_some(v)
     })
 }
 
-/// The domain of an address or domain property (`"a+b=c@x.example"`, `@x.example`,
-/// `x.example`): what follows the last `@`, without quotes, lowercase, without a final dot.
-/// `None` unless it is only a domain's characters. A quoted local part with a space in it is cut
-/// by the split on whitespace (`"a.bank.example @x"@evil.example` gives `"a.bank.example`): an odd
-/// count of quotes says so, and nothing is guessed from such a piece. Only one quote is taken off
-/// each end, so a piece like `""bank.example` is not read as a domain either.
+/// The domain of an address or domain property (`"a+b=c@x.example"`, `"a b"@x.example`,
+/// `@x.example`, `x.example`), lowercase, without a final dot: what follows the last `@` (of the
+/// quoted string, when the whole value is one), or the value itself. `None` unless it is only a
+/// domain's characters. A quote anywhere but around a local part or the whole value
+/// (`""bank.example`, `a"b"@x.example`) makes it no domain at all.
 fn address_domain(value: &str) -> Option<String> {
-    if !value.matches('"').count().is_multiple_of(2) {
-        return None;
-    }
-    let domain = value.rsplit_once('@').map_or(value, |(_, d)| d);
-    let domain = domain.strip_prefix('"').unwrap_or(domain);
-    let domain = domain.strip_suffix('"').unwrap_or(domain).trim_end_matches('.');
+    let domain = match value.strip_prefix('"') {
+        Some(rest) => {
+            let end = closing_quote(rest)?;
+            let inside = rest.get(..end)?;
+            let after = rest.get(end + 1..)?;
+            match after.strip_prefix('@') {
+                Some(d) => d,
+                None if after.is_empty() => inside.rsplit_once('@').map_or(inside, |(_, d)| d),
+                None => return None,
+            }
+        }
+        None if value.contains('"') => return None,
+        None => value.rsplit_once('@').map_or(value, |(_, d)| d),
+    };
+    let domain = domain.trim_end_matches('.');
     let ok = !domain.is_empty() && domain.len() <= MAX_DOMAIN && domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
     ok.then(|| domain.to_ascii_lowercase())
 }
 
+/// Where a quoted string ends: the byte index, in `s` (what follows its opening quote), of its
+/// closing quote, backslash escapes skipped. `None` when it doesn't end.
+fn closing_quote(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// A result's property (`header.from=example.com`), its value cut to a domain's characters.
 fn property(part: &str, name: &str) -> Option<String> {
-    part.split_whitespace().skip(1).find_map(|t| {
+    words(part).into_iter().skip(1).find_map(|t| {
         let (k, v) = t.split_once('=')?;
         if !k.eq_ignore_ascii_case(name) {
             return None;
@@ -361,13 +421,23 @@ fn without_comments(s: &str) -> String {
     out
 }
 
-/// The parts between semicolons outside quoted strings.
+/// The parts between semicolons outside quoted strings (backslash escapes followed inside them).
 fn split_results(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
+    let mut escaped = false;
     for c in s.chars() {
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
+        }
         match c {
+            '\\' if quoted => {
+                escaped = true;
+                cur.push(c);
+            }
             '"' => {
                 quoted = !quoted;
                 cur.push(c);

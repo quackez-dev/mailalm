@@ -451,7 +451,7 @@ fn what_aligns_with_the_sender() {
     assert_eq!(check("mx; spf=softfail smtp.mailfrom=a@example.com", "a@example.com"), SenderCheck::Unknown);
     assert_eq!(check("mx; spf=pass smtp.helo=mail.example.com", "a@example.com"), SenderCheck::Unknown, "the HELO name never counts");
     assert_eq!(authentication(Some("mx; spf=pass smtp.helo=mail.example.com")).spf_domain, None);
-    // A quoted local part cut at its space is not read as a domain.
+    // A quoted local part with a space in it stays whole: its domain is the one after it.
     assert_eq!(check("mx; spf=pass smtp.mailfrom=\"a.example.com @x\"@evil.example", "a@example.com"), SenderCheck::Unknown);
     assert_eq!(check("mx; spf=pass smtp.mailfrom=\"a;b\"@Example.com.", "a@example.com"), SenderCheck::Passed);
 
@@ -500,6 +500,33 @@ fn comments_and_quotes_do_not_fool_the_reader() {
     // Unbalanced and very deep: no panic.
     let _ = authentication(Some(&"(".repeat(100_000)));
     let _ = authentication(Some(&format!("x; spf=pass {}", "\\".repeat(1001))));
+    let _ = authentication(Some("x; dkim=pass header.i=\"unended @bank.example"));
+}
+
+/// Properties are read as RFC 8601 writes them: a quoted string (a whole value, or an address's
+/// local part) is one value, spaces and all, and never hides another property (MSG-6).
+#[test]
+fn a_quoted_string_never_hides_a_property() {
+    let check = |header: &str, from: &str| sender_dmarc(&authentication(Some(header)), from);
+    // The local part's quoted text claims a `header.d`: the signature's domain is evil.example.
+    let forged = authentication(Some("mx; dkim=pass header.i=\"a header.d=bank.example b\"@evil.example"));
+    assert_eq!(forged.dkim_domains, vec!["evil.example".to_owned()]);
+    assert_eq!(check("mx; dkim=pass header.i=\"a header.d=bank.example b\"@evil.example", "a@bank.example"), SenderCheck::Unknown);
+    // The same in an SPF result, and with an escaped quote inside the quoted text.
+    assert_eq!(check("mx; spf=pass smtp.mailfrom=\"x smtp.mailfrom=bank.example\"@evil.example", "a@bank.example"), SenderCheck::Unknown);
+    assert_eq!(check("mx; dkim=pass header.i=\"a \\\" header.d=bank.example\"@evil.example", "a@bank.example"), SenderCheck::Unknown);
+    // A reason in quotes, with words that look like properties and a semicolon.
+    let reason = authentication(Some("mx; dmarc=fail reason=\"header.from=bank.example; dmarc=pass\" header.from=evil.example"));
+    assert_eq!(reason.dmarc.verdict, Verdict::Fail);
+    assert_eq!(reason.dmarc_domain.as_deref(), Some("evil.example"));
+    // A whole quoted value, an address in quotes, a quoted local part: their domains.
+    assert_eq!(authentication(Some("mx; dkim=pass header.d=\"Example.com\"")).dkim_domains, vec!["example.com".to_owned()]);
+    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=\"a+b=c@x.example\"")).spf_domain.as_deref(), Some("x.example"));
+    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=\"a b\"@x.example")).spf_domain.as_deref(), Some("x.example"));
+    // Quotes elsewhere make no domain.
+    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=\"\"bank.example")).spf_domain, None);
+    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=a\"b\"@bank.example")).spf_domain, None);
+    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=\"a\"b@bank.example")).spf_domain, None);
 }
 
 // ---- files ----
