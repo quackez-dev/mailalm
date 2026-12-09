@@ -58,7 +58,8 @@ jobs:
 
       # Data embedded in MailALM, checked against the sums recorded with it (ATTRIBUTION.md).
       - name: Check the embedded data
-        run: sha256sum -c crates/safety/data/public_suffix_list.dat.sha256
+        # The sum file is read without CR: the Windows runner's checkout may give it CRLF endings.
+        run: tr -d '\r' < crates/safety/data/public_suffix_list.dat.sha256 | sha256sum -c -
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
