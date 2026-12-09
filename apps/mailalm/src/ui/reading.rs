@@ -4,15 +4,16 @@
 //! what happens (S4).
 
 use egui::epaint::Shadow;
-use egui::{Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, vec2};
+use egui::{Align, Button, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextureId, Ui, Vec2, vec2};
 use mailalm_engine::{Command, UnsubscribeHow};
 use mailalm_mime::{AttachmentInfo, Mailto, Parsed, Unsubscribe};
 use mailalm_model::{AccountId, FolderRole, Person, Provider};
 use mailalm_safety::{Authentication, SenderCheck, Trust, Verdict};
 
 use super::controls;
+use super::later::LaterUi;
 use super::strip::{self, StripAction};
-use super::{MailApp, MenuPlace, avatar_color, menu_item, menu_of, pane_button, paint_avatar, people};
+use super::{MailApp, MenuPlace, avatar_color, ghost_button, menu_item, menu_of, paint_avatar};
 use crate::agenda::Ctx;
 use crate::attachments::{self, Review};
 use crate::fonts;
@@ -112,11 +113,7 @@ fn badge_look(badge: &SenderBadge, provider: Option<&Provider>) -> Option<BadgeL
             text: tr("Sender verified · SPF, DKIM, DMARC pass"),
             tone: Tone::Ok,
             why: by.as_ref().map(|by| trf!("Result from {server}", server = by)).unwrap_or_default(),
-            tip: match provider {
-                Some(Provider::Gmail) => tr("Gmail checked this sender when the message arrived"),
-                Some(Provider::Outlook) => tr("Outlook checked this sender when the message arrived"),
-                _ => tr("Your mail server checked this sender when the message arrived"),
-            },
+            tip: provider_sentence(provider),
         },
         SenderBadge::Imported => BadgeLook {
             icon: Icon::Help,
@@ -147,42 +144,249 @@ fn badge_look(badge: &SenderBadge, provider: Option<&Provider>) -> Option<BadgeL
     Some(look)
 }
 
-/// A sender badge, its tooltip, and the line beside it.
-fn sender_badge_ui(ui: &mut Ui, look: &BadgeLook) {
-    let (fg, bg, framed) = match look.tone {
-        Tone::Ok => (t::ok(), t::ok_bg(), false),
-        Tone::Neutral => (t::muted(), t::raised(), true),
-        Tone::Danger => (t::danger(), t::danger_bg(), false),
-    };
-    let _ = framed_badge(ui, look.icon, look.text, fg, bg, framed).on_hover_text(look.tip);
-    if !look.why.is_empty() {
-        ui.add(egui::Label::new(RichText::new(look.why.as_str()).size(12.0).color(t::faint())).wrap());
+/// What the Verified badge's details say of the provider that checked the sender.
+fn provider_sentence(provider: Option<&Provider>) -> &'static str {
+    match provider {
+        Some(Provider::Gmail) => tr("Gmail checked this sender when the message arrived"),
+        Some(Provider::Outlook) => tr("Outlook checked this sender when the message arrived"),
+        _ => tr("Your mail server checked this sender when the message arrived"),
     }
+}
+
+/// A badge's text colour, fill and line.
+fn tone_colors(tone: Tone) -> (Color32, Color32, Stroke) {
+    match tone {
+        Tone::Ok => (t::ok(), t::ok_bg(), Stroke::NONE),
+        Tone::Neutral => (t::muted(), t::raised(), Stroke::new(1.0, t::line())),
+        Tone::Danger => (t::danger(), t::danger_bg(), Stroke::NONE),
+    }
+}
+
+/// Whether the header shows the sender's address beside their name (CompactReading, 2): the name
+/// alone only for a verified sender; the address too when the sender is not verified, or when
+/// the name itself looks like an address, so that a false "Your bank" stays visible. A sender
+/// without a name shows their address as the name, once.
+fn address_beside(badge: &SenderBadge, from: &Person) -> bool {
+    let name = from.name.trim();
+    if from.address.is_empty() || name.is_empty() || name == from.address {
+        return false;
+    }
+    !matches!(badge, SenderBadge::Verified { .. }) || name.contains('@')
+}
+
+/// What the sender check's details say besides the check (CompactReading, 2).
+struct Details<'a> {
+    auth: &'a Authentication,
+    /// The account's provider (`None`: kept on this PC).
+    provider: Option<&'a Provider>,
+    /// "Formatted by MailALM…" or "Shown as text…", when one of them is said.
+    shown: Option<&'static str>,
+    /// The account: "name · address".
+    account: Option<&'a str>,
+}
+
+/// The sender check after the sender's name: a green shield alone when verified; a small chip
+/// with its words when not verified or a possible forgery; a neutral shield for the provider's
+/// own results (the pills); an information icon when there is no check but the way the text is
+/// shown. A click opens its details: the check, the provider's sentence, the server its result
+/// names, how the text is shown, the account.
+fn sender_check_ui(ui: &mut Ui, badge: &SenderBadge, d: &Details<'_>) {
+    let look = badge_look(badge, d.provider);
+    let pills = *badge == SenderBadge::Pills;
+    let (response, head, lines) = match (&look, pills) {
+        (Some(l), _) if matches!(badge, SenderBadge::Verified { .. }) => {
+            let r = icons::button(ui, l.icon, Vec2::splat(22.0), t::ok(), t::ok_bg(), l.text);
+            (r, Some((l.icon, t::ok(), l.text)), vec![l.tip.to_owned(), l.why.clone()])
+        }
+        (Some(l), _) => (check_chip(ui, l), Some((l.icon, tone_colors(l.tone).0, l.text)), vec![l.why.clone(), l.tip.to_owned()]),
+        (None, true) => {
+            let r = icons::button(ui, Icon::Shield, Vec2::splat(22.0), t::muted(), t::raised(), tr("Not verified"));
+            let why = d.auth.checked_by.as_ref().map(|by| trf!("Result from {server}", server = by)).unwrap_or_default();
+            (r, Some((Icon::Shield, t::muted(), tr("Not verified"))), vec![provider_sentence(d.provider).to_owned(), why])
+        }
+        (None, false) if d.shown.is_some() => (icons::button(ui, Icon::Info, Vec2::splat(22.0), t::muted(), t::raised(), tr("How this message is shown")), None, Vec::new()),
+        (None, false) => return,
+    };
+    let _ = egui::Popup::from_toggle_button_response(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(4.0).width(DETAILS_WIDTH).show(|ui| {
+        ui.set_max_width(DETAILS_WIDTH);
+        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+        if let Some((icon, color, title)) = head {
+            details_line(ui, icon, color, RichText::new(title).size(12.0).strong().color(color));
+            if pills {
+                attachments::auth_pills(ui, d.auth);
+            }
+            for line in lines.iter().filter(|l| !l.is_empty()) {
+                ui.add(egui::Label::new(RichText::new(line.as_str()).size(12.0).color(t::muted())).wrap());
+            }
+            if d.shown.is_some() || d.account.is_some() {
+                ui.separator();
+            }
+        }
+        for (icon, text) in [(Icon::Info, d.shown), (Icon::User, d.account)] {
+            if let Some(text) = text {
+                details_line(ui, icon, t::muted(), RichText::new(text).size(12.0).color(t::muted()));
+            }
+        }
+    });
+}
+
+/// The details' width, in points.
+const DETAILS_WIDTH: f32 = 330.0;
+
+/// A line of the sender check's details: its 15-point icon, its text beside it.
+fn details_line(ui: &mut Ui, icon: Icon, color: Color32, text: RichText) {
+    ui.horizontal_top(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+        icons::paint(ui.painter(), r, icon, color);
+        ui.add(egui::Label::new(text).wrap());
+    });
+}
+
+/// The small chip of a sender check that is not verified: its 13-point icon and its words in
+/// 11.5 points, in the badge's colours; its tip on hover.
+fn check_chip(ui: &mut Ui, look: &BadgeLook) -> egui::Response {
+    let (fg, bg, stroke) = tone_colors(look.tone);
+    let icon = look.icon;
+    let mark = egui::Atom::paint(Vec2::splat(13.0), move |ui, args| icons::paint(ui.painter(), args.rect, icon, fg));
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = vec2(6.0, 1.0);
+            ui.add(Button::new((mark, RichText::new(look.text).size(11.5).color(fg))).fill(bg).stroke(stroke).corner_radius(5).gap(4.0))
+        })
+        .inner;
+    response.on_hover_text(look.tip)
+}
+
+/// A piece of the recipients' line: words of the sentence, or where the To or Copy names go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part<'a> {
+    Text(&'a str),
+    To,
+    Copy,
+}
+
+/// The recipients' sentence ("to {people} and copy to {copy}", translated) in pieces, its words
+/// trimmed: the names are drawn one by one between them, each with its card.
+fn recipient_parts(template: &str) -> Vec<Part<'_>> {
+    let mut out = Vec::new();
+    let mut rest = template;
+    loop {
+        let next = [("{people}", Part::To), ("{copy}", Part::Copy)].into_iter().filter_map(|(mark, part)| rest.find(mark).map(|at| (at, mark.len(), part))).min_by_key(|(at, _, _)| *at);
+        let Some((at, len, part)) = next else { break };
+        let text = rest[..at].trim();
+        if !text.is_empty() {
+            out.push(Part::Text(text));
+        }
+        out.push(part);
+        rest = &rest[at + len..];
+    }
+    let text = rest.trim();
+    if !text.is_empty() {
+        out.push(Part::Text(text));
+    }
+    out
+}
+
+/// A name card's width, in points.
+const CARD_WIDTH: f32 = 300.0;
+
+/// The mockup's copy icon, in a 24 x 24 box.
+const COPY_ICON: &str = "M5 5h14v14H5zM8 9h8M8 13h8M8 17h5";
+
+/// The card of a name of the header (CompactReading, 2; eM Client's): after a short hover on
+/// `name`, the person's picture (`picture`, from the cache only), their name and address (both
+/// selectable: drag or double-click, then Ctrl+C), Copy address and Send mail. It is an egui
+/// tooltip with buttons in it, which egui keeps open while the pointer is on it. True when Send
+/// mail was clicked.
+fn name_card(name: &egui::Response, person: &Person, picture: impl FnOnce() -> Option<TextureId>) -> bool {
+    let mut write = false;
+    let _ = egui::Tooltip::for_enabled(name).gap(6.0).width(CARD_WIDTH).show(|ui| {
+        ui.set_max_width(CARD_WIDTH);
+        ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+            paint_avatar(ui.painter(), r.center(), 22.0, picture(), avatar_color(&person.address), person.display(), fonts::semibold(15.0));
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add(egui::Label::new(RichText::new(person.display()).font(fonts::bold(13.0)).color(t::text())).selectable(true).wrap());
+                if !person.name.trim().is_empty() && !person.address.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&person.address).size(12.0).color(t::muted())).selectable(true).wrap());
+                }
+            });
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let has_address = !person.address.is_empty();
+            let copy = egui::Atom::paint(Vec2::splat(14.0), |ui, args| icons::paint_path(ui.painter(), args.rect, COPY_ICON, args.fallback_text_color, 1.8));
+            if ui.add_enabled(has_address, Button::new((copy, RichText::new(tr("Copy address")).size(12.0))).frame_when_inactive(false)).clicked() {
+                ui.ctx().copy_text(person.address.clone());
+            }
+            if ui.add_enabled(has_address, Button::new((icons::atom_sized(Icon::Mail, 14.0), RichText::new(tr("Send mail")).size(12.0))).frame_when_inactive(false)).clicked() {
+                write = true;
+            }
+        });
+    });
+    write
+}
+
+/// A new message to `person` (a name card's Send mail), written as a `mailto:` link's is.
+fn mail_to(person: &Person) -> ViewAction {
+    ViewAction::Write { to: person.address.clone(), subject: String::new(), body: String::new() }
+}
+
+/// The header's actions, as icons: 6 of 28 points, 1 between them.
+const ACTIONS_WIDTH: f32 = 6.0 * 28.0 + 5.0;
+
+/// The header's actions (CompactReading, 2): Reply, Reply all, Forward, Snooze (an account's
+/// message), Block sender and More, as icons of 28 points with their names on hover, against the
+/// right edge. What was asked, and the time a snooze was set to.
+fn header_actions(ui: &mut Ui, later: &mut LaterUi, can_snooze: bool, unsubscribe: bool) -> (Option<Action>, Option<i64>) {
+    let mut action = None;
+    let mut snooze = None;
+    // From the right: More first.
+    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        ui.spacing_mut().button_padding = vec2(6.0, 6.0);
+        let more = menu_of(ui, MenuPlace::Header, Icon::More, "", |ui| {
+            if menu_item(ui, Icon::Unsubscribe, tr("Unsubscribe…"), unsubscribe) {
+                action = Some(Action::Unsubscribe);
+            }
+            if menu_item(ui, Icon::Mail, tr("Mark as unread"), true) {
+                action = Some(Action::Unread);
+            }
+            if menu_item(ui, Icon::Alert, tr("Report junk"), true) {
+                action = Some(Action::Junk);
+            }
+        });
+        let _ = more.on_hover_text(tr("More actions: unsubscribe, mark as unread, report junk"));
+        if ui.add(ghost_button(Icon::Ban)).on_hover_text(tr("Block sender")).clicked() {
+            action = Some(Action::Block);
+        }
+        if can_snooze && let Some(until) = super::later::snooze_menu_ui(ui, MenuPlace::Header, later, true) {
+            snooze = Some(until);
+        }
+        for (icon, label, what) in [(Icon::Forward, tr("Forward"), Action::Forward), (Icon::ReplyAll, tr("Reply all"), Action::ReplyAll), (Icon::Reply, tr("Reply"), Action::Reply)] {
+            if ui.add(ghost_button(icon)).on_hover_text(label).clicked() {
+                action = Some(what);
+            }
+        }
+    });
+    (action, snooze)
 }
 
 /// A badge of the reading pane: its 14-point icon and its text in 12 points, on `bg` (framed by
 /// a line when `framed`).
 fn badge(ui: &mut Ui, icon: Icon, text: &str, fg: Color32, bg: Color32, framed: bool) {
-    let _ = framed_badge(ui, icon, text, fg, bg, framed);
-}
-
-/// [`badge`], and its response (for a tooltip).
-fn framed_badge(ui: &mut Ui, icon: Icon, text: &str, fg: Color32, bg: Color32, framed: bool) -> egui::Response {
     let stroke = if framed { Stroke::new(1.0, t::line()) } else { Stroke::NONE };
-    Frame::new()
-        .fill(bg)
-        .stroke(stroke)
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                icons::paint(ui.painter(), r, icon, fg);
-                ui.label(RichText::new(text).size(12.0).color(fg));
-            });
-        })
-        .response
+    Frame::new().fill(bg).stroke(stroke).corner_radius(6).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            icons::paint(ui.painter(), r, icon, fg);
+            ui.label(RichText::new(text).size(12.0).color(fg));
+        });
+    });
 }
 
 /// The unsubscribe message as it goes (MSG-8): from (the account's colour and address), to, its
@@ -345,62 +549,135 @@ impl MailApp {
             };
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                // The header: 18 x 24 points around its rows, 12 between them, a line under it.
-                Frame::new().inner_margin(Margin { left: 24, right: 24, top: 18, bottom: 14 }).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 12.0;
+                // The header (CompactReading, 2): two rows, 14 x 20 points around them, 10
+                // between them, a line under it.
+                Frame::new().inner_margin(Margin { left: 20, right: 20, top: 14, bottom: 12 }).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                    // Row 1: the subject, its flag, the account's chip on the right.
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let subject = if parsed.subject.is_empty() { tr("(no subject)") } else { parsed.subject.as_str() };
-                        ui.label(RichText::new(subject).font(fonts::bold(20.0)));
-                        if summary.as_ref().is_some_and(|s| s.flags.flagged) {
+                        let flagged = summary.as_ref().is_some_and(|s| s.flags.flagged);
+                        let chip = account.as_ref().map_or(0.0, |a| ui.painter().layout_no_wrap(a.name.clone(), fonts::regular(11.5), t::muted()).size().x + 31.0);
+                        let room = (ui.available_width() - chip - if flagged { 24.0 } else { 0.0 } - 8.0).max(60.0);
+                        ui.allocate_ui(vec2(room, 22.0), |ui| {
+                            ui.add(egui::Label::new(RichText::new(subject).font(fonts::bold(16.0))).truncate());
+                        });
+                        if flagged {
                             let (flag, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                             icons::paint(ui.painter(), flag, Icon::Flag, t::danger());
                         }
                         if let Some(a) = &account {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                Frame::new().fill(t::raised()).stroke(Stroke::new(1.0, t::line())).corner_radius(12).inner_margin(Margin { left: 8, right: 10, top: 3, bottom: 3 }).show(ui, |ui| {
+                                let chip = Frame::new().stroke(Stroke::new(1.0, t::line())).corner_radius(10).inner_margin(Margin { left: 7, right: 9, top: 2, bottom: 2 }).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
-                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                                        ui.painter().circle_filled(r.center(), 4.0, t::account(a.color));
-                                        ui.label(RichText::new(format!("{} · {}", a.name, a.address)).size(12.0));
+                                        let (r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                        ui.painter().circle_filled(r.center(), 3.5, t::account(a.color));
+                                        ui.add(egui::Label::new(RichText::new(&a.name).size(11.5).color(t::muted())).selectable(false));
                                     });
                                 });
+                                let _ = chip.response.on_hover_text(format!("{} · {}", a.name, a.address));
                             });
                         }
                     });
-                    // The sender: avatar, name and address, the recipients; the date on the right.
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
-                        let from = parsed.from.display().to_owned();
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                        paint_avatar(ui.painter(), r.center(), 20.0, picture, avatar_color(&parsed.from.address), &from, fonts::semibold(14.0));
-                        let date = time::long(parsed.date.or(summary.as_ref().map(|s| s.date)).unwrap_or(0));
-                        let date_width = ui.painter().layout_no_wrap(date.clone(), fonts::regular(12.0), t::muted()).size().x;
-                        let middle = (ui.available_width() - date_width - 12.0).max(120.0);
-                        ui.allocate_ui_with_layout(vec2(middle, 40.0), Layout::top_down(Align::Min), |ui| {
+                    // Row 2: the picture; the sender's name and check, the recipients under
+                    // them; the date on the right, the actions under it.
+                    let sender = sender_badge(&auth, check, parsed.several_senders);
+                    let from = parsed.from.display().to_owned();
+                    let shown = if view.as_ref().is_some_and(MessageView::formatted) {
+                        Some(tr("Formatted by MailALM · no web content or scripts"))
+                    } else if parsed.from_html {
+                        Some(tr("Shown as text · no web content, pictures or scripts loaded"))
+                    } else {
+                        None
+                    };
+                    let account_line = account.as_ref().map(|a| format!("{} · {}", a.name, a.address));
+                    let details = Details { auth: &auth, provider: account.as_ref().map(|a| &a.provider), shown, account: account_line.as_deref() };
+                    let date = time::long(parsed.date.or(summary.as_ref().map(|s| s.date)).unwrap_or(0));
+                    let date_width = ui.painter().layout_no_wrap(date.clone(), fonts::regular(12.0), t::muted()).size().x;
+                    let unsubscribe = parsed.unsubscribe.is_some();
+                    // The actions beside the name when that leaves the name and the recipients
+                    // 180 points; else on a line of their own, under the row.
+                    let full = ui.available_width();
+                    let beside = full - 46.0 - ACTIONS_WIDTH.max(date_width) - 10.0 >= 180.0;
+                    let right = if beside { ACTIONS_WIDTH.max(date_width) } else { date_width };
+                    let middle = (full - 46.0 - right - 10.0).max(80.0);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                        paint_avatar(ui.painter(), r.center(), 18.0, picture, avatar_color(&parsed.from.address), &from, fonts::semibold(13.0));
+                        ui.allocate_ui_with_layout(vec2(middle, 36.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_min_width(middle);
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(RichText::new(&from).font(fonts::semibold(13.0)));
-                                if !parsed.from.address.is_empty() && parsed.from.address != from {
-                                    ui.label(RichText::new(format!("<{}>", parsed.from.address)).color(t::muted()));
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                // The name, as a link: its card on hover.
+                                let name = ui.add(egui::Label::new(RichText::new(&from).font(fonts::semibold(13.0)).color(t::accent_text())).selectable(false).show_tooltip_when_elided(false).truncate());
+                                if name_card(&name, &parsed.from, || picture) {
+                                    view_action = Some(mail_to(&parsed.from));
                                 }
+                                // The address too when the sender is not verified, or its name
+                                // looks like an address: a false "Your bank" stays visible.
+                                if address_beside(&sender, &parsed.from) {
+                                    ui.label(RichText::new(format!("<{}>", parsed.from.address)).size(12.0).color(t::muted()));
+                                }
+                                sender_check_ui(ui, &sender, &details);
                             });
-                            // "to Alex Morin and copy to Sam Okafor", as eM Client says it.
-                            let recipients = match (parsed.to.is_empty(), parsed.cc.is_empty()) {
-                                (false, true) => Some(trf!("to {people}", people = people(&parsed.to))),
-                                (false, false) => Some(trf!("to {people} and copy to {copy}", people = people(&parsed.to), copy = people(&parsed.cc))),
-                                (true, false) => Some(trf!("copy to {copy}", copy = people(&parsed.cc))),
+                            // "to Alex Morin and copy to Sam Okafor", as eM Client says it: each
+                            // name its own label, with its card.
+                            let template = match (parsed.to.is_empty(), parsed.cc.is_empty()) {
+                                (false, true) => Some(tr("to {people}")),
+                                (false, false) => Some(tr("to {people} and copy to {copy}")),
+                                (true, false) => Some(tr("copy to {copy}")),
                                 (true, true) => None,
                             };
-                            if let Some(recipients) = recipients {
-                                ui.add(egui::Label::new(RichText::new(recipients).size(12.0).color(t::muted())).wrap());
+                            if let Some(template) = template {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                                    for part in recipient_parts(template) {
+                                        let list = match part {
+                                            Part::Text(text) => {
+                                                ui.label(RichText::new(text).size(12.0).color(t::muted()));
+                                                ui.add_space(4.0);
+                                                continue;
+                                            }
+                                            Part::To => &parsed.to,
+                                            Part::Copy => &parsed.cc,
+                                        };
+                                        for (i, person) in list.iter().enumerate() {
+                                            let name = ui.add(egui::Label::new(RichText::new(person.display()).size(12.0).color(t::accent_text())).selectable(false).show_tooltip_when_elided(false));
+                                            if name_card(&name, person, || self.senders.person_picture(&person.address)) {
+                                                view_action = Some(mail_to(person));
+                                            }
+                                            if i + 1 < list.len() {
+                                                ui.label(RichText::new(",").size(12.0).color(t::muted()));
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+                                });
                             }
                         });
-                        ui.label(RichText::new(date).size(12.0).color(t::muted()));
+                        ui.allocate_ui_with_layout(vec2(right, 36.0), Layout::top_down(Align::Max), |ui| {
+                            ui.set_min_width(right);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(&date).size(12.0).color(t::muted()));
+                            if beside {
+                                let (asked, until) = header_actions(ui, &mut self.later, can_snooze, unsubscribe);
+                                action = asked.or(action);
+                                snooze_until = until.or(snooze_until);
+                            }
+                        });
                     });
+                    if !beside {
+                        ui.horizontal(|ui| {
+                            let (asked, until) = header_actions(ui, &mut self.later, can_snooze, unsubscribe);
+                            action = asked.or(action);
+                            snooze_until = until.or(snooze_until);
+                        });
+                    }
                     // The red banner: a sender that fails DMARC, or a message naming several
                     // senders (MSG-2: its checks can't say which one they were about).
                     let alert = mailalm_safety::dmarc_alert(&auth, &parsed.from.address);
@@ -430,63 +707,30 @@ impl MailApp {
                             ui.label(RichText::new(text).size(12.5).color(t::text()));
                         });
                     }
-                    // The badges: the sender's checks, the pictures, how the text is shown, the
-                    // follow-up.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        let sender = sender_badge(&auth, check, parsed.several_senders);
-                        match badge_look(&sender, account.as_ref().map(|a| &a.provider)) {
-                            Some(look) => sender_badge_ui(ui, &look),
-                            None if sender == SenderBadge::Pills => attachments::auth_pills(ui, &auth),
-                            None => {}
-                        }
-                        if let Some(v) = &mut view
-                            && v.key == r.key
-                            && let Some(a) = v.pictures_banner(ui, &parsed.from.address, may_approve)
-                        {
-                            view_action = Some(a);
-                        }
-                        let formatted = view.as_ref().is_some_and(MessageView::formatted);
-                        if formatted {
-                            badge(ui, Icon::Info, tr("Formatted by MailALM · no web content or scripts"), t::muted(), t::raised(), true);
-                        } else if parsed.from_html {
-                            badge(ui, Icon::Info, tr("Shown as text · no web content, pictures or scripts loaded"), t::muted(), t::raised(), true);
-                        }
-                        match follow_up {
-                            Some((_, true)) => badge(ui, Icon::Flag, tr("No reply yet"), t::warn(), t::warn_bg(), false),
-                            Some((by, false)) => badge(ui, Icon::Flag, &trf!("Follow up · due {date}", date = time::long(by)), t::muted(), t::raised(), true),
-                            None => {}
-                        }
-                    });
-                    // The actions: 6 x 10 points inside framed buttons, 6 between them.
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                        ui.spacing_mut().button_padding = vec2(10.0, 6.0);
-                        for (icon, label, what) in [(Icon::Reply, tr("Reply"), Action::Reply), (Icon::ReplyAll, tr("Reply all"), Action::ReplyAll), (Icon::Forward, tr("Forward"), Action::Forward)] {
-                            if ui.add(pane_button(icon, label)).clicked() {
-                                action = Some(what);
-                            }
-                        }
-                        if can_snooze && let Some(until) = super::later::snooze_menu_ui(ui, MenuPlace::Pane, &mut self.later, true) {
-                            snooze_until = Some(until);
-                        }
-                        if ui.add(pane_button(Icon::Ban, tr("Block sender"))).clicked() {
-                            action = Some(Action::Block);
-                        }
-                        let unsubscribe = parsed.unsubscribe.is_some();
-                        let more = menu_of(ui, MenuPlace::Pane, Icon::More, "", |ui| {
-                            if menu_item(ui, Icon::Unsubscribe, tr("Unsubscribe…"), unsubscribe) {
-                                action = Some(Action::Unsubscribe);
-                            }
-                            if menu_item(ui, Icon::Mail, tr("Mark as unread"), true) {
-                                action = Some(Action::Unread);
-                            }
-                            if menu_item(ui, Icon::Alert, tr("Report junk"), true) {
-                                action = Some(Action::Junk);
-                            }
+                    // The slim line, only when there is something to say: the pictures from the
+                    // internet, the follow-up.
+                    let pictures = view.as_ref().is_some_and(|v| v.key == r.key && v.has_pictures());
+                    if pictures || follow_up.is_some() {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                            ui.painter().rect_filled(line, 0.0, t::line());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
+                                if let Some(v) = &mut view
+                                    && v.key == r.key
+                                    && let Some(a) = v.pictures_banner(ui, &parsed.from.address, may_approve)
+                                {
+                                    view_action = Some(a);
+                                }
+                                match follow_up {
+                                    Some((_, true)) => badge(ui, Icon::Flag, tr("No reply yet"), t::warn(), t::warn_bg(), false),
+                                    Some((by, false)) => badge(ui, Icon::Flag, &trf!("Follow up · due {date}", date = time::long(by)), t::muted(), t::raised(), true),
+                                    None => {}
+                                }
+                            });
                         });
-                        let _ = more.on_hover_text(tr("More actions: unsubscribe, mark as unread, report junk"));
-                    });
+                    }
                 });
                 full_width_line(ui);
                 if !parsed.attachments.is_empty() {
@@ -771,5 +1015,32 @@ mod tests {
         // The server a result names is said beside the badge.
         let look = badge_look(&SenderBadge::OtherServer { by: Some("relay.other.example".into()) }, None).map(|l| l.why);
         assert!(look.is_some_and(|why| why.contains("relay.other.example")));
+    }
+
+    #[test]
+    fn the_address_stays_beside_a_name_not_verified() {
+        let person = |name: &str, address: &str| Person { name: name.into(), address: address.into() };
+        let bank = person("Your bank", "billing@bank.example");
+        let verified = SenderBadge::Verified { by: None };
+        // Verified: the name alone.
+        assert!(!address_beside(&verified, &bank));
+        // Anything else: the address too, so a false name stays visible.
+        for badge in [SenderBadge::Forgery, SenderBadge::Imported, SenderBadge::OtherServer { by: None }, SenderBadge::Pills, SenderBadge::Nothing] {
+            assert!(address_beside(&badge, &bank), "{badge:?}");
+        }
+        // A name that looks like an address: the real one beside it, even verified.
+        assert!(address_beside(&verified, &person("support@bank.example", "news@shop.example")));
+        // No name, or the address as the name: the address once, as the name.
+        assert!(!address_beside(&SenderBadge::Forgery, &person("", "news@shop.example")));
+        assert!(!address_beside(&SenderBadge::Forgery, &person("news@shop.example", "news@shop.example")));
+    }
+
+    #[test]
+    fn the_recipients_sentence_is_cut_around_its_names() {
+        assert_eq!(recipient_parts("to {people}"), vec![Part::Text("to"), Part::To]);
+        assert_eq!(recipient_parts("to {people} and copy to {copy}"), vec![Part::Text("to"), Part::To, Part::Text("and copy to"), Part::Copy]);
+        assert_eq!(recipient_parts("copy to {copy}"), vec![Part::Text("copy to"), Part::Copy]);
+        // A translation may put the names anywhere.
+        assert_eq!(recipient_parts("{copy} en copie"), vec![Part::Copy, Part::Text("en copie")]);
     }
 }

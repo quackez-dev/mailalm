@@ -1169,6 +1169,9 @@ enum MenuPlace {
     Pane,
     /// Inside another menu (the right-click one): a submenu.
     Sub,
+    /// In the reading pane's header: a ghost button of 28 points, its icon alone, its label on
+    /// hover ([`ghost_button`]).
+    Header,
 }
 
 /// A menu of commands with its icon and label, drawn as `place` says.
@@ -1183,7 +1186,17 @@ fn menu_of(ui: &mut Ui, place: MenuPlace, icon: Icon, label: &str, add_contents:
             egui::menu::MenuButton::from_button(button).ui(ui, add_contents).0
         }
         MenuPlace::Sub => ui.menu_button((icons::atom_sized(icon, 16.0), label), add_contents).response,
+        MenuPlace::Header => {
+            let response = egui::menu::MenuButton::from_button(ghost_button(icon)).ui(ui, add_contents).0;
+            if label.is_empty() { response } else { response.on_hover_text(label) }
+        }
     }
+}
+
+/// A button of the reading pane's header: 28 points square, its 16-point icon alone, framed only
+/// on hover (the caller says its name on hover).
+fn ghost_button(icon: Icon) -> Button<'static> {
+    Button::new(icons::atom_sized(icon, 16.0)).frame_when_inactive(false).min_size(Vec2::splat(28.0)).corner_radius(6)
 }
 
 /// A button of the reading pane's row of actions: framed, raised, its 15-point icon.

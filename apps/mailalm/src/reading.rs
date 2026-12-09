@@ -12,7 +12,7 @@
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use egui::{Frame, Id, Margin, RichText, Stroke};
+use egui::{Frame, Id, Margin, RichText};
 use mailalm_compose::{HtmlReader, InlineImage, MessageHtml, RemoteImage};
 use mailalm_mime::HtmlBody;
 
@@ -116,61 +116,68 @@ impl MessageView {
         }
     }
 
-    /// The banner about the pictures from the internet; `sender` is who sent the message, and
-    /// `may_approve` whether "Always for this sender" is offered: only for a message whose sender
-    /// checks passed for that address, out of Junk (R-7).
+    /// Whether the message has pictures from the internet (shown, or blocked): the header's slim
+    /// line then says so ([`Self::pictures_banner`]).
+    pub fn has_pictures(&self) -> bool {
+        !(self.remote.is_empty() && self.loaded.is_empty())
+    }
+
+    /// What the header's slim line says of the pictures from the internet; `sender` is who sent
+    /// the message, and `may_approve` whether "Always for this sender" is offered: only for a
+    /// message whose sender checks passed for that address, out of Junk (R-7).
     pub fn pictures_banner(&mut self, ui: &mut egui::Ui, sender: &str, may_approve: bool) -> Option<ViewAction> {
-        if self.remote.is_empty() && self.loaded.is_empty() {
+        if !self.has_pictures() {
             return None;
         }
         let plan = pictures::plan(&self.remote);
         let mut action = None;
-        // The mockup's badge: raised, its picture icon, the texts in 12 points.
-        Frame::new().fill(t::raised()).stroke(Stroke::new(1.0, t::line())).corner_radius(6).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(14.0), egui::Sense::hover());
-                crate::icons::paint(ui.painter(), icon, crate::icons::Icon::Image, t::muted());
-                let mut notes: Vec<String> = Vec::new();
-                if plan.trackers > 0 {
-                    notes.push(if plan.trackers == 1 { tr("1 tracking picture never loads").to_owned() } else { trf!("{count} tracking pictures never load", count = plan.trackers) });
-                }
-                if plan.insecure > 0 {
-                    notes.push(if plan.insecure == 1 { tr("1 not over https, not loaded").to_owned() } else { trf!("{count} not over https, not loaded", count = plan.insecure) });
-                }
-                if plan.over > 0 {
-                    notes.push(if plan.over == 1 {
-                        trf!("1 beyond the first {max}, not loaded", max = pictures::MAX_PICTURES)
-                    } else {
-                        trf!("{count} beyond the first {max}, not loaded", count = plan.over, max = pictures::MAX_PICTURES)
-                    });
-                }
-                if self.loading.is_some() {
-                    ui.spinner();
-                    ui.label(RichText::new(trf!("Loading the pictures… {done} of {total}", done = self.loaded.len() + self.failed, total = plan.fetch.len() + self.loaded.len())).size(12.5));
-                } else if self.asked {
-                    let mut text = if self.loaded.len() == 1 { tr("1 picture from the internet shown").to_owned() } else { trf!("{count} pictures from the internet shown", count = self.loaded.len()) };
-                    if self.failed == 1 {
-                        text.push_str(tr(", 1 could not be"));
-                    } else if self.failed > 1 {
-                        text.push_str(&trf!(", {count} could not be", count = self.failed));
-                    }
-                    ui.label(RichText::new(text).size(12.5).color(t::muted()));
-                } else if plan.fetch.is_empty() {
-                    ui.label(RichText::new(tr("Pictures from the internet are blocked.")).size(12.5).color(t::muted()));
+        // The mockup's slim line (CompactReading, 2): its picture icon, the texts in 12 points,
+        // the buttons as links.
+        let link = |text: &str| egui::Button::new(RichText::new(text).size(12.0).color(t::accent_text())).frame_when_inactive(false).small();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(13.0), egui::Sense::hover());
+            crate::icons::paint(ui.painter(), icon, crate::icons::Icon::Image, t::muted());
+            let mut notes: Vec<String> = Vec::new();
+            if plan.trackers > 0 {
+                notes.push(if plan.trackers == 1 { tr("1 tracking picture never loads").to_owned() } else { trf!("{count} tracking pictures never load", count = plan.trackers) });
+            }
+            if plan.insecure > 0 {
+                notes.push(if plan.insecure == 1 { tr("1 not over https, not loaded").to_owned() } else { trf!("{count} not over https, not loaded", count = plan.insecure) });
+            }
+            if plan.over > 0 {
+                notes.push(if plan.over == 1 {
+                    trf!("1 beyond the first {max}, not loaded", max = pictures::MAX_PICTURES)
                 } else {
-                    ui.label(RichText::new(trf!("Pictures from the internet are blocked ({count}).", count = plan.fetch.len())).size(12.5).strong());
-                    if ui.small_button(tr("Load for this message")).on_hover_text(tr("Fetches them now: their servers see that the message was opened, and from where.")).clicked() {
-                        self.load_pictures(ui.ctx());
-                    }
-                    if may_approve && !sender.is_empty() && ui.small_button(tr("Always for this sender")).on_hover_text(trf!("Loads the pictures of {sender}'s messages without asking (Settings, Writing and reading)", sender = sender)).clicked() {
-                        self.load_pictures(ui.ctx());
-                        action = Some(ViewAction::ApproveSender);
-                    }
+                    trf!("{count} beyond the first {max}, not loaded", count = plan.over, max = pictures::MAX_PICTURES)
+                });
+            }
+            if self.loading.is_some() {
+                ui.spinner();
+                ui.label(RichText::new(trf!("Loading the pictures… {done} of {total}", done = self.loaded.len() + self.failed, total = plan.fetch.len() + self.loaded.len())).size(12.0).color(t::muted()));
+            } else if self.asked {
+                let mut text = if self.loaded.len() == 1 { tr("1 picture from the internet shown").to_owned() } else { trf!("{count} pictures from the internet shown", count = self.loaded.len()) };
+                if self.failed == 1 {
+                    text.push_str(tr(", 1 could not be"));
+                } else if self.failed > 1 {
+                    text.push_str(&trf!(", {count} could not be", count = self.failed));
                 }
-                if !notes.is_empty() {
-                    ui.label(RichText::new(format!("· {}", notes.join(" · "))).size(11.5).color(t::faint()));
+                ui.label(RichText::new(text).size(12.0).color(t::muted()));
+            } else if plan.fetch.is_empty() {
+                ui.label(RichText::new(tr("Pictures from the internet are blocked.")).size(12.0).color(t::muted()));
+            } else {
+                ui.label(RichText::new(trf!("Pictures from the internet are blocked ({count}).", count = plan.fetch.len())).size(12.0).color(t::muted()));
+                if ui.add(link(tr("Load for this message"))).on_hover_text(tr("Fetches them now: their servers see that the message was opened, and from where.")).clicked() {
+                    self.load_pictures(ui.ctx());
                 }
-            });
+                if may_approve && !sender.is_empty() && ui.add(link(tr("Always for this sender"))).on_hover_text(trf!("Loads the pictures of {sender}'s messages without asking (Settings, Writing and reading)", sender = sender)).clicked() {
+                    self.load_pictures(ui.ctx());
+                    action = Some(ViewAction::ApproveSender);
+                }
+            }
+            if !notes.is_empty() {
+                ui.label(RichText::new(format!("· {}", notes.join(" · "))).size(11.5).color(t::faint()));
+            }
         });
         action
     }
