@@ -39,8 +39,9 @@
 //! 32 KB), a redirect followed only within the same site (none for a BIMI logo); decoded with
 //! size limits.
 //!
-//! A message in Junk, or whose DMARC failed (the reading pane's red alert), shows no picture at
-//! all, not even a contact's photo: a forged sender doesn't get the real one's face. Off in
+//! Every source, a contact's photo included, is shown only for such a message (the user's choice
+//! of 2026-12-09): one in Junk, whose DMARC failed (the reading pane's red alert) or whose sender
+//! couldn't be checked shows the initials, so a forged sender doesn't get the real one's face. Off in
 //! Settings, Security: nothing is looked up, nothing is shown, nothing is written (a lookup
 //! under way when it was turned off, or when every picture was forgotten, writes nothing: the
 //! [`Gate`]). A source turned off has its lookups waiting dropped.
@@ -186,18 +187,11 @@ pub(crate) fn dmarc_of(auth: &Authentication, from: &str) -> (Option<String>, Dm
     (domain, dmarc)
 }
 
-/// What may be shown for a message: (a photo from the user's accounts, a picture from the
-/// internet). Nothing in Junk, nor for a sender that failed DMARC; the internet only for one that
-/// passed.
-pub(crate) fn allowed(dmarc: Dmarc, junk: bool) -> (bool, bool) {
-    if junk {
-        return (false, false);
-    }
-    match dmarc {
-        Dmarc::Failed => (false, false),
-        Dmarc::Unknown | Dmarc::Unchecked => (true, false),
-        Dmarc::Passed => (true, true),
-    }
+/// Whether a sender's picture may be shown for a message, a contact's photo as one from the
+/// internet: only when its sender check passed (DMARC, or without a DMARC result an aligned SPF
+/// or DKIM pass), never in Junk. Failed, unknown or not checked yet: the initials.
+pub(crate) fn allowed(dmarc: Dmarc, junk: bool) -> bool {
+    !junk && matches!(dmarc, Dmarc::Passed)
 }
 
 /// A lookup, run on a thread of its own.
@@ -441,12 +435,11 @@ impl Senders {
     /// DMARC result, when it was read in this session), `listed` what its summary says of DMARC
     /// (used when it wasn't read), `junk` whether it is in a Junk folder.
     pub(crate) fn picture(&self, address: &str, key: Option<&MessageKey>, listed: Dmarc, junk: bool) -> Option<TextureId> {
-        let (people, internet) = self.allowed_for(key, listed, junk)?;
-        if !people {
+        if !self.allowed_for(key, listed, junk) {
             return None;
         }
         let address = address.trim().to_ascii_lowercase();
-        for (source, _) in self.sources(&address, internet, crate::time::now()) {
+        for (source, _) in self.sources(&address, true, crate::time::now()) {
             match self.slots.get(&source) {
                 Some(s) if s.texture.is_some() => return s.texture.as_ref().map(TextureHandle::id),
                 // Found to have none: the next source.
@@ -462,21 +455,17 @@ impl Senders {
     /// The picture of a sender shown is wanted: its sources looked up in order, each when it
     /// hasn't been (or is due again), until one has a picture or is under way.
     pub(crate) fn want(&mut self, address: &str, key: Option<&MessageKey>, listed: Dmarc, junk: bool) {
-        let Some((people, internet)) = self.allowed_for(key, listed, junk) else { return };
-        if !people {
+        if !self.allowed_for(key, listed, junk) {
             return;
         }
         let now = crate::time::now();
         let address = address.trim().to_ascii_lowercase();
         // A pass the message list saw counts as one the reading pane saw.
         let read = key.is_some_and(|k| self.seen.contains_key(k));
-        if internet
-            && !read
-            && let Some(org) = bimi::org_of(&address)
-        {
+        if !read && let Some(org) = bimi::org_of(&address) {
             self.record_pass(&org, now);
         }
-        for (source, tag) in self.sources(&address, internet, now) {
+        for (source, tag) in self.sources(&address, true, now) {
             let has_none = self.slots.get(&source).is_some_and(|s| s.done && s.texture.is_none());
             if self.due(&source, now) {
                 let job = self.job_for(source.clone(), tag);
@@ -599,11 +588,11 @@ impl Senders {
         }
     }
 
-    /// What may be shown for a message (its DMARC result read in this session, else the one its
-    /// summary has); `None` when sender pictures are off.
-    fn allowed_for(&self, key: Option<&MessageKey>, listed: Dmarc, junk: bool) -> Option<(bool, bool)> {
+    /// Whether a picture may be shown for a message ([`allowed`], with its DMARC result read in
+    /// this session, else the one its summary has); never when sender pictures are off.
+    fn allowed_for(&self, key: Option<&MessageKey>, listed: Dmarc, junk: bool) -> bool {
         let dmarc = key.and_then(|k| self.seen.get(k)).copied().unwrap_or(listed);
-        self.choice.on.then(|| allowed(dmarc, junk))
+        self.choice.on && allowed(dmarc, junk)
     }
 
     /// Whether a picture is to be looked up: never yet, or due again, and not under way.

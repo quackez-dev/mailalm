@@ -268,13 +268,32 @@ fn only_a_dmarc_pass_for_the_from_domain_counts() {
 }
 
 #[test]
-fn a_failed_message_or_junk_shows_nothing_an_unverified_one_nothing_from_the_internet() {
-    assert_eq!(allowed(Dmarc::Failed, false), (false, false));
-    assert_eq!(allowed(Dmarc::Unknown, false), (true, false));
-    assert_eq!(allowed(Dmarc::Passed, false), (true, true));
-    assert_eq!(allowed(Dmarc::Passed, true), (false, false), "nothing in Junk");
-    assert_eq!(allowed(Dmarc::Unknown, true), (false, false));
-    assert_eq!(allowed(Dmarc::Unchecked, false), (true, false), "not read yet: as unknown");
+fn only_a_sender_that_passed_shows_a_picture_out_of_junk() {
+    assert!(allowed(Dmarc::Passed, false));
+    assert!(!allowed(Dmarc::Failed, false));
+    assert!(!allowed(Dmarc::Unknown, false), "not checked: the initials, even for a contact");
+    assert!(!allowed(Dmarc::Unchecked, false), "not read yet: as unknown");
+    assert!(!allowed(Dmarc::Passed, true), "nothing in Junk");
+}
+
+/// A contact's photo too shows only for a message whose sender check passed: a contact forged
+/// on a domain without DMARC keeps the initials.
+#[test]
+fn a_contacts_photo_needs_a_sender_that_passed() {
+    let folder = scratch("contact");
+    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    s.contacts.insert(
+        "zoe@example.com".to_owned(),
+        vec![Known { account: AccountId(1), id: "c1".to_owned(), tag: "t".to_owned(), origin: ContactOrigin::Own }],
+    );
+    s.want("zoe@example.com", None, Dmarc::Unknown, false);
+    assert!(s.jobs.is_empty(), "unknown: nothing, not even the contact's photo");
+    s.slots.insert(Key::Contact(AccountId(1), "c1".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    assert_eq!(s.picture("zoe@example.com", None, Dmarc::Unknown, false), None);
+    s.slots.clear();
+    s.want("zoe@example.com", None, Dmarc::Passed, false);
+    assert!(matches!(s.jobs.front(), Some(Job::Cached { key: Key::Contact(AccountId(1), id), .. }) if id == "c1"), "passed: the contact's photo first");
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// An empty folder of its own for a test.
