@@ -8,8 +8,6 @@ use mailalm_model::later::{FollowUp, Snoozed};
 use mailalm_model::rules::Rule;
 use mailalm_model::{AccountId, Folder, FolderRole, Summary};
 
-use crate::i18n::trf;
-
 /// One account, as the interface shows it.
 #[derive(Debug)]
 pub struct AccountState {
@@ -99,12 +97,14 @@ pub enum Outcome {
     MessageUnavailable { key: MessageKey, reason: String },
     Notice(String),
     Error(String),
+    /// A message sent by an account's worker (named by its subject).
+    Sent { account: AccountId, subject: String },
     SendFailed { account: AccountId, text: String, message: Box<mailalm_mime::Outgoing> },
     SearchResults { account: AccountId, id: u64, hits: Vec<(String, Summary)> },
     /// An attachment the user asked to review.
     Attachment { key: MessageKey, index: usize, result: Result<Box<Reviewed>, String> },
-    /// A compose window's draft saved on the server, or not.
-    Draft { compose: u64, result: Result<String, String> },
+    /// A draft saved on the server, or not: the account, and the save's request.
+    Draft { account: AccountId, request: u64, result: Result<String, String> },
     /// The cached messages a rule being edited would touch.
     RulePreview { account: AccountId, id: u64, hits: Vec<(String, Summary)> },
     /// No answer came to a followed message by its date.
@@ -177,7 +177,7 @@ impl Mailboxes {
                 }
             }
             Event::Message { folder, uid, parsed, html, .. } => Outcome::Message { key: MessageKey { account, folder, uid }, parsed, html },
-            Event::Draft { compose, result, .. } => Outcome::Draft { compose, result },
+            Event::Draft { compose, result, .. } => Outcome::Draft { account, request: compose, result },
             Event::MessageUnavailable { folder, uid, reason, .. } => Outcome::MessageUnavailable { key: MessageKey { account, folder, uid }, reason },
             Event::Link { link, detail, .. } => {
                 state.link = link;
@@ -189,7 +189,7 @@ impl Mailboxes {
                 Outcome::None
             }
             Event::Error { text, .. } => Outcome::Error(text),
-            Event::Sent { subject, .. } => Outcome::Notice(trf!("Sent: {subject}", subject = subject)),
+            Event::Sent { subject, .. } => Outcome::Sent { account, subject },
             Event::SendFailed { text, message, .. } => Outcome::SendFailed { account, text, message },
             Event::SearchResults { id, hits, .. } => Outcome::SearchResults { account, id, hits },
             Event::SenderRules { rules, .. } => {

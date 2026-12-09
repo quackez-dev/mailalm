@@ -7,6 +7,11 @@
 //!   (`scheduled.json`, attachments included) until then. MailALM sends it at that time if it is
 //!   running; one whose time passed while MailALM was closed is sent at the next start, and the
 //!   interface says so. No provider's own deferred delivery is used.
+//!
+//! A message handed to the worker is kept until the worker says it was sent: a scheduled one
+//! stays in the file, marked as being sent ([`Scheduled::sending`]), and comes back to the
+//! schedule, with why, when it was not ([`Scheduled::problem`]); never sent again by itself
+//! then, nor when MailALM closed before knowing.
 
 use std::path::PathBuf;
 
@@ -14,7 +19,7 @@ use mailalm_mime::{HtmlBody, InlineImage, Outgoing, OutgoingAttachment};
 use mailalm_model::{AccountId, Person};
 use serde::{Deserialize, Serialize};
 
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 
 /// The undo delay's bounds and default, in seconds.
 pub const UNDO_MIN: u32 = 5;
@@ -75,6 +80,10 @@ impl<T> UndoQueue<T> {
 
     pub fn iter(&self) -> impl Iterator<Item = &Pending<T>> {
         self.items.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Pending<T>> {
+        self.items.iter_mut()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -182,6 +191,12 @@ pub struct Scheduled {
     /// The draft of it kept on the server, deleted once it is sent.
     #[serde(default)]
     pub draft: Option<String>,
+    /// Handed to the account's worker, not yet said sent: it stays until it is.
+    #[serde(default)]
+    pub sending: bool,
+    /// Why it was not sent: it stays, and goes only when the user sends it again (or edits it).
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 /// The scheduled messages, kept in a file.
@@ -206,7 +221,15 @@ impl Schedule {
             Err(e) => return (Schedule { items: Vec::new(), path: Some(path) }, Some(trf!("The scheduled messages could not be read: {error}", error = e))),
         };
         match serde_json::from_slice::<File>(&bytes) {
-            Ok(f) => (Schedule { items: f.items, path: Some(path) }, None),
+            Ok(mut f) => {
+                // Handed to the worker when MailALM closed: whether it left is unknown, so it is
+                // not sent again without the user.
+                for s in f.items.iter_mut().filter(|s| s.sending) {
+                    s.sending = false;
+                    s.problem = Some(tr("MailALM closed before knowing whether it was sent: look in Sent before sending it again.").to_owned());
+                }
+                (Schedule { items: f.items, path: Some(path) }, None)
+            }
             Err(e) => {
                 let mut aside = path.clone().into_os_string();
                 aside.push(".damaged");
@@ -232,7 +255,7 @@ impl Schedule {
     /// Schedules `message` from `account` at `at`; kept on disk before this returns.
     pub fn add(&mut self, account: AccountId, at: i64, message: &Outgoing, draft: Option<String>) -> Result<u64, String> {
         let id = self.items.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-        self.items.push(Scheduled { id, account, at, message: Stored::of(message), draft });
+        self.items.push(Scheduled { id, account, at, message: Stored::of(message), draft, sending: false, problem: None });
         self.items.sort_by_key(|s| s.at);
         if let Err(e) = self.save() {
             self.items.retain(|s| s.id != id);
@@ -241,23 +264,84 @@ impl Schedule {
         Ok(id)
     }
 
-    /// Takes out the messages due at `now` (the file is written again).
+    /// The messages due at `now`, oldest first, to hand to their workers: they stay, marked as
+    /// being sent, in the file written again ([`Schedule::sent`] takes one out, [`Schedule::failed`]
+    /// puts it back). If the file can't be written, none goes: they are marked with the problem
+    /// (not tried again by themselves) and the error is returned.
     pub fn take_due(&mut self, now: i64) -> Result<Vec<Scheduled>, String> {
-        if !self.items.iter().any(|s| s.at <= now) {
+        let due = due_ids(&self.items, now);
+        if due.is_empty() {
             return Ok(Vec::new());
         }
-        let (due, kept) = split_due(std::mem::take(&mut self.items), now);
-        self.items = kept;
-        self.save()?;
-        Ok(due)
+        self.mark(&due, true);
+        if let Err(e) = self.save() {
+            self.mark(&due, false);
+            for s in self.items.iter_mut().filter(|s| due.contains(&s.id)) {
+                s.problem = Some(e.clone());
+            }
+            return Err(e);
+        }
+        Ok(due.iter().filter_map(|id| self.items.iter().find(|s| s.id == *id)).cloned().collect())
     }
 
-    /// Takes one out (to edit it again, or send it now).
+    fn mark(&mut self, ids: &[u64], sending: bool) {
+        for s in self.items.iter_mut().filter(|s| ids.contains(&s.id)) {
+            s.sending = sending;
+        }
+    }
+
+    /// One to hand to its worker now ("Send now", or again after a problem): it stays, marked as
+    /// being sent. `None` when it is gone, or already being sent.
+    pub fn start(&mut self, id: u64) -> Result<Option<Scheduled>, String> {
+        let Some(s) = self.items.iter_mut().find(|s| s.id == id && !s.sending) else { return Ok(None) };
+        s.sending = true;
+        let problem = s.problem.take();
+        if let Err(e) = self.save() {
+            if let Some(s) = self.items.iter_mut().find(|s| s.id == id) {
+                s.sending = false;
+                s.problem = problem;
+            }
+            return Err(e);
+        }
+        Ok(self.items.iter().find(|s| s.id == id).cloned())
+    }
+
+    /// Takes one out, to edit it again; one being sent stays (`None`). Kept if the file can't be
+    /// written.
     pub fn take(&mut self, id: u64) -> Result<Option<Scheduled>, String> {
-        let Some(at) = self.items.iter().position(|s| s.id == id) else { return Ok(None) };
+        let Some(at) = self.items.iter().position(|s| s.id == id && !s.sending) else { return Ok(None) };
         let item = self.items.remove(at);
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.items.insert(at, item);
+            return Err(e);
+        }
         Ok(Some(item))
+    }
+
+    /// The worker sent it: taken out (its draft is the caller's to delete), and why the file
+    /// could not be written, if it couldn't (it is then out all the same: the next start finds
+    /// it marked as being sent, and doesn't send it again).
+    pub fn sent(&mut self, id: u64) -> (Option<Scheduled>, Result<(), String>) {
+        let Some(at) = self.items.iter().position(|s| s.id == id) else { return (None, Ok(())) };
+        let item = self.items.remove(at);
+        (Some(item), self.save())
+    }
+
+    /// The worker did not send it: back in the schedule with why, not sent again by itself.
+    /// Whether it is there.
+    pub fn failed(&mut self, id: u64, problem: &str) -> Result<bool, String> {
+        let Some(s) = self.items.iter_mut().find(|s| s.id == id) else { return Ok(false) };
+        s.sending = false;
+        s.problem = Some(problem.to_owned());
+        self.save().map(|()| true)
+    }
+
+    /// The draft of one, saved on the server after it was scheduled (the save was under way):
+    /// whether it is still there (if not, the caller deletes that draft).
+    pub fn set_draft(&mut self, id: u64, draft: String) -> Result<bool, String> {
+        let Some(s) = self.items.iter_mut().find(|s| s.id == id) else { return Ok(false) };
+        s.draft = Some(draft);
+        self.save().map(|()| true)
     }
 
     /// Forgets an account's messages (the account was removed).
@@ -268,11 +352,12 @@ impl Schedule {
     }
 }
 
-/// The messages due at `now` (oldest first) and the others.
-pub fn split_due(items: Vec<Scheduled>, now: i64) -> (Vec<Scheduled>, Vec<Scheduled>) {
-    let (mut due, kept): (Vec<Scheduled>, Vec<Scheduled>) = items.into_iter().partition(|s| s.at <= now);
+/// The messages due at `now` that may go by themselves (not being sent, no problem), oldest
+/// first.
+fn due_ids(items: &[Scheduled], now: i64) -> Vec<u64> {
+    let mut due: Vec<&Scheduled> = items.iter().filter(|s| s.at <= now && !s.sending && s.problem.is_none()).collect();
     due.sort_by_key(|s| s.at);
-    (due, kept)
+    due.into_iter().map(|s| s.id).collect()
 }
 
 /// Whether a message due at `at` and sent at `now` is late: its time passed while MailALM was
@@ -388,13 +473,18 @@ mod tests {
         let early = s.add(AccountId(1), 1_000, &message(), None).expect("kept");
         assert_eq!(s.list().iter().map(|x| x.id).collect::<Vec<_>>(), vec![early, late], "in time order");
 
-        // MailALM closed and started again at 1 500: the first one is due, and late.
+        // MailALM closed and started again at 1 500: the first one is due, and late. It stays
+        // until the worker says it was sent.
         let (mut s, problem) = Schedule::load(path.clone());
         assert!(problem.is_none());
         let due = s.take_due(1_500).expect("written");
         assert_eq!(due.iter().map(|x| x.id).collect::<Vec<_>>(), vec![early]);
         assert!(sent_late(due[0].at, 1_500) && !sent_late(2_000, 2_060));
         assert_eq!(due[0].message.outgoing(), Some(message()));
+        assert!(s.take_due(1_500).expect("written").is_empty(), "handed over once");
+        assert_eq!(s.take(early).expect("written"), None, "not edited while it is being sent");
+        let (sent, written) = s.sent(early);
+        assert!(sent.is_some_and(|x| x.id == early) && written.is_ok());
         let (mut s, _) = Schedule::load(path.clone());
         assert_eq!(s.list().len(), 1, "the one sent is no longer kept");
         assert!(s.take_due(1_999).expect("written").is_empty());
@@ -411,10 +501,53 @@ mod tests {
 
     #[test]
     fn due_messages_come_oldest_first() {
-        let item = |id: u64, at: i64| Scheduled { id, account: AccountId(1), at, message: Stored::default(), draft: None };
-        let (due, kept) = split_due(vec![item(1, 30), item(2, 10), item(3, 50), item(4, 20)], 30);
-        assert_eq!(due.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2, 4, 1]);
-        assert_eq!(kept.iter().map(|s| s.id).collect::<Vec<_>>(), vec![3]);
+        let item = |id: u64, at: i64| Scheduled { id, account: AccountId(1), at, message: Stored::default(), draft: None, sending: false, problem: None };
+        let mut items = vec![item(1, 30), item(2, 10), item(3, 50), item(4, 20), item(5, 5), item(6, 6)];
+        items[4].sending = true;
+        items[5].problem = Some("refused".into());
+        assert_eq!(due_ids(&items, 30), vec![2, 4, 1], "neither one being sent nor one that failed");
+    }
+
+    /// A message the worker didn't send comes back to the schedule with why, and doesn't go by
+    /// itself again; one handed over when MailALM closed is never sent again without the user.
+    /// Nothing is lost when the file can't be written.
+    #[test]
+    fn a_scheduled_message_is_kept_until_it_is_sent() {
+        let dir = std::env::temp_dir().join(format!("mailalm-schedule-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("scheduled.json");
+        let (mut s, _) = Schedule::load(path.clone());
+        let a = s.add(AccountId(1), 100, &message(), Some("d-1".into())).expect("kept");
+        let b = s.add(AccountId(1), 200, &message(), None).expect("kept");
+        assert_eq!(s.take_due(300).expect("written").len(), 2);
+        assert!(s.failed(a, "The server refused it.").expect("written"));
+        assert!(s.take_due(400).expect("written").is_empty(), "not tried again by itself");
+        let back = s.list().iter().find(|x| x.id == a).cloned();
+        assert_eq!(back.map(|x| (x.sending, x.problem, x.draft)), Some((false, Some("The server refused it.".into()), Some("d-1".into()))));
+        // Send now: handed over again, the problem gone.
+        assert!(s.start(a).expect("written").is_some_and(|x| x.sending && x.problem.is_none()));
+        assert_eq!(s.start(a).expect("written"), None, "already being sent");
+        assert!(s.set_draft(a, "d-2".into()).expect("written"));
+        assert_eq!(s.sent(a).0.and_then(|x| x.draft), Some("d-2".into()));
+        assert!(!s.set_draft(a, "d-3".into()).expect("written"), "gone: its draft is the caller's to delete");
+
+        // MailALM closed while `b` was being sent: it comes back with a problem, not sent again.
+        let (mut s, _) = Schedule::load(path.clone());
+        let again = s.list().iter().find(|x| x.id == b).cloned();
+        assert!(again.as_ref().is_some_and(|x| !x.sending && x.problem.is_some()));
+        assert!(s.take_due(1_000).expect("written").is_empty());
+
+        // The file can't be written (a folder in its place): nothing goes, nothing is lost.
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&path).expect("made");
+        let (mut s, _) = Schedule::load(path.clone());
+        assert!(s.list().is_empty());
+        s.items.push(Scheduled { id: 9, account: AccountId(1), at: 10, message: Stored::of(&message()), draft: None, sending: false, problem: None });
+        assert!(s.take_due(20).is_err());
+        assert!(s.list().first().is_some_and(|x| !x.sending && x.problem.is_some()), "kept, with the problem");
+        assert!(s.take(9).is_err());
+        assert_eq!(s.list().len(), 1, "kept when it can't be taken out");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

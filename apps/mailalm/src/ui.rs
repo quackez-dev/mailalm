@@ -428,7 +428,7 @@ impl MailApp {
                         }
                     }
                 }
-                Outcome::Draft { compose, result } => self.draft_saved(compose, result),
+                Outcome::Draft { account, request, result } => self.draft_saved(account, request, result),
                 Outcome::MessageUnavailable { key, reason } => {
                     self.window_unavailable(&key, &reason);
                     if let Some(r) = &mut self.reading
@@ -439,14 +439,9 @@ impl MailApp {
                 }
                 Outcome::Notice(text) => self.say(text),
                 Outcome::Error(text) => self.warn(text),
-                Outcome::SendFailed { account, text, message } => {
-                    // Nothing typed is lost: the message comes back in its window.
-                    let id = self.next_compose;
-                    self.next_compose += 1;
-                    let plain = message.html.is_none();
-                    self.composes.push(Compose::new(id, account, &message, Some(text.clone()), None, plain));
-                    self.warn(text);
-                }
+                Outcome::Sent { account, subject } => self.message_sent(account, subject),
+                // Nothing typed is lost: the message comes back in its window, or to the schedule.
+                Outcome::SendFailed { account, text, message } => self.send_failed(account, text, message),
                 Outcome::Attachment { key, index, result } => {
                     // A save or a drag waits for it; the review may too (it then gets a copy).
                     let for_review = self.review.as_ref().is_some_and(|r| r.key == key && r.index == index);

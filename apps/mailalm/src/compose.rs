@@ -127,6 +127,16 @@ pub enum ComposeAction {
     Discard,
 }
 
+/// What the answer to a save of a window's draft comes to ([`Compose::draft_answered`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum DraftAnswer {
+    /// The save under way: kept as the window's draft (`Ok`), or why it was not.
+    Current(Result<(), String>),
+    /// An older save, given up waiting for: nothing more to do, or this draft to delete on the
+    /// server (it was made after all, and the window keeps another one).
+    Old(Option<String>),
+}
+
 /// When a message is to go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum When {
@@ -183,6 +193,11 @@ pub struct Compose {
     revision: u64,
     /// The draft kept on the server: its account and what names it there.
     pub draft: Option<(AccountId, String)>,
+    /// The save of its draft under way: its request, and when it was asked (the interface's
+    /// clock). One at a time, so that one window never makes two drafts on the server.
+    pub draft_saving: Option<(u64, f64)>,
+    /// The text to keep next, asked while a save was under way: saved once that one is answered.
+    pub draft_next: Option<Box<Outgoing>>,
     /// Closed: waiting for its draft to be saved, not shown.
     pub closing: bool,
     antidote: Bridge,
@@ -274,6 +289,8 @@ impl Compose {
             touched,
             revision: 0,
             draft: None,
+            draft_saving: None,
+            draft_next: None,
             closing: false,
             antidote: Bridge::default(),
             focus: Field::Body,
@@ -309,18 +326,32 @@ impl Compose {
         self.revision = self.editor_revision();
     }
 
-    /// The draft was saved on the server (`Ok`: what names it there), or not.
-    pub fn draft_saved(&mut self, result: Result<String, String>) {
-        match result {
-            Ok(id) => {
-                self.draft = Some((self.account, id));
+    /// The answer to save `request` of its draft, from `account`: what names the draft there, or
+    /// why it was not kept. The save under way is kept as its draft (in place of the one it
+    /// replaced); an older one, given up waiting for, is kept only if the window has no other
+    /// draft and none under way, else it is to delete.
+    pub fn draft_answered(&mut self, account: AccountId, request: u64, result: Result<String, String>) -> DraftAnswer {
+        if self.draft_saving.is_some_and(|(r, _)| r == request) {
+            self.draft_saving = None;
+            return DraftAnswer::Current(result.map(|id| {
+                self.draft = Some((account, id));
                 self.notice = Some(trf!("Draft saved in Drafts at {clock}.", clock = time::clock(time::now())));
-            }
-            Err(e) => {
-                self.notice = None;
-                self.error = Some(e);
-            }
+            }));
         }
+        match result {
+            Ok(id) if self.draft_saving.is_none() && self.draft.is_none() => {
+                self.draft = Some((account, id));
+                DraftAnswer::Old(None)
+            }
+            Ok(id) => DraftAnswer::Old(Some(id)),
+            Err(_) => DraftAnswer::Old(None),
+        }
+    }
+
+    /// Its draft could not be kept on the server: said in the window.
+    pub fn draft_failed(&mut self, error: String) {
+        self.notice = None;
+        self.error = Some(error);
     }
 
     /// Back from the undo queue or the schedule: shown again as it was.
@@ -1803,6 +1834,28 @@ mod tests {
         assert!(half.outgoing(false).is_err());
         assert_eq!(half.outgoing(true).map(|o| o.to.len()), Ok(1));
         assert_eq!(half.not_addresses(), ["joce"]);
+    }
+
+    /// One save of a draft at a time: the answer to the one under way gives the window its
+    /// draft; an older one, given up waiting for, is kept only when the window has none, else
+    /// deleted.
+    #[test]
+    fn a_draft_answer_is_matched_to_its_save() {
+        let mut c = Compose::new(7, AccountId(1), &Outgoing::default(), None, None, true);
+        c.draft_saving = Some((10, 0.0));
+        assert_eq!(c.draft_answered(AccountId(1), 10, Ok("d-1".into())), DraftAnswer::Current(Ok(())));
+        assert_eq!((c.draft.clone(), c.draft_saving), (Some((AccountId(1), "d-1".into())), None));
+        c.draft_saving = Some((11, 1.0));
+        assert_eq!(c.draft_answered(AccountId(1), 11, Err("offline".into())), DraftAnswer::Current(Err("offline".into())));
+        assert_eq!(c.draft, Some((AccountId(1), "d-1".into())), "the draft it was to replace stays");
+        // 12 was given up waiting for; 13 is under way: 12's draft is one too many.
+        c.draft_saving = Some((13, 2.0));
+        assert_eq!(c.draft_answered(AccountId(1), 12, Ok("d-2".into())), DraftAnswer::Old(Some("d-2".into())));
+        assert_eq!(c.draft_saving, Some((13, 2.0)), "still waiting for 13");
+        // A window without a draft keeps an old answer.
+        let mut fresh = Compose::new(8, AccountId(2), &Outgoing::default(), None, None, true);
+        assert_eq!(fresh.draft_answered(AccountId(2), 14, Ok("d-3".into())), DraftAnswer::Old(None));
+        assert_eq!(fresh.draft, Some((AccountId(2), "d-3".into())));
     }
 
     #[test]
