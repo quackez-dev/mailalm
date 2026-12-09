@@ -38,6 +38,12 @@ pub trait ZoneRules {
     /// Seconds east of UTC in `zone` at the UTC instant `utc`; `None` for a zone these rules don't
     /// know. The empty name is the viewer's own zone (where a time without a zone is).
     fn offset(&self, zone: &str, utc: i64) -> Option<i64>;
+
+    /// The IANA name of the viewer's own zone (the empty name's), when these rules know it: the
+    /// zone a provider is told an all-day event's or a task's day is in.
+    fn viewer_zone(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Rules that know UTC alone (and take the viewer to be there): for tests, and for times that

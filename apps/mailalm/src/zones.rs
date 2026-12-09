@@ -23,6 +23,11 @@ impl ZoneRules for TzRules {
         let at = DateTime::from_timestamp(utc, 0)?;
         Some(i64::from(tz.offset_from_utc_datetime(&at.naive_utc()).fix().local_minus_utc()))
     }
+
+    /// The computer's zone (UTC when it can't be known).
+    fn viewer_zone(&self) -> Option<String> {
+        Some(time::zone_name())
+    }
 }
 
 /// Whether the database knows a zone name.

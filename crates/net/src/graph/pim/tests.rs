@@ -129,7 +129,7 @@ fn calendars_and_events_are_read() {
     assert_eq!((cals[0].meetings.as_slice(), cals[0].remote.version.as_str()), (&[MeetingProvider::Teams][..], "k1"));
     assert!(cals[1].color.is_none() && cals[1].meetings.is_empty());
 
-    let events = c.events("C1", at(2026, 11, 1, 0, 0), at(2026, 12, 31, 0, 0)).unwrap();
+    let events = c.events("C1", at(2026, 11, 1, 0, 0), at(2026, 12, 31, 0, 0), &November).unwrap();
     assert_eq!(events.iter().map(|e| e.remote.id.as_str()).collect::<Vec<_>>(), ["E1", "E2", "E3"]);
     let e = &events[0];
     assert_eq!((e.uid.as_str(), e.calendar.as_str(), e.title.as_str(), e.remote.version.as_str()), ("uid-1", "C1", "Mix review", "ck1"));
@@ -147,15 +147,15 @@ fn calendars_and_events_are_read() {
     assert_eq!((h.uid.as_str(), h.all_day, h.start, h.end, h.status), ("E3", true, at(2026, 12, 25, 0, 0), at(2026, 12, 26, 0, 0), EventStatus::Cancelled));
     assert!(h.time_zone.is_empty());
 
-    assert!(matches!(c.events("C1", at(2026, 11, 1, 0, 0), at(2026, 12, 1, 0, 0)), Err(NetError::Protocol(m)) if m.contains("lead back")));
-    let master = c.event("C1", "S1").unwrap().unwrap();
+    assert!(matches!(c.events("C1", at(2026, 11, 1, 0, 0), at(2026, 12, 1, 0, 0), &November), Err(NetError::Protocol(m)) if m.contains("lead back")));
+    let master = c.event("C1", "S1", &November).unwrap().unwrap();
     let rule = master.recurrence.unwrap();
     assert_eq!((rule.freq, rule.by_day.as_slice(), rule.until), (Freq::Weekly, &[(0, Weekday::Th)][..], Some(Until::Date(days_from_civil(2026, 12, 31)))));
-    assert_eq!(c.event("C1", "S1").unwrap(), None);
+    assert_eq!(c.event("C1", "S1", &November).unwrap(), None);
     // Nothing sent for an id that isn't one, or a window that isn't one.
-    assert!(matches!(c.events("a b", 0, 10), Err(NetError::Invalid(_))));
-    assert!(matches!(c.events("C1", 10, 10), Err(NetError::Invalid(_))));
-    assert!(matches!(c.event("C1", ""), Err(NetError::Invalid(_))));
+    assert!(matches!(c.events("a b", 0, 10, &November), Err(NetError::Invalid(_))));
+    assert!(matches!(c.events("C1", 10, 10, &November), Err(NetError::Invalid(_))));
+    assert!(matches!(c.event("C1", "", &November), Err(NetError::Invalid(_))));
 
     let seen = seen.join().unwrap();
     assert_eq!(seen.len(), 7);
@@ -335,20 +335,20 @@ fn tasks_are_read_and_written() {
     let (_, mut c) = client(&base);
     let lists = c.task_lists().unwrap();
     assert_eq!(lists.iter().map(|l| (l.id.as_str(), l.name.as_str(), l.default)).collect::<Vec<_>>(), [("L1", "Tasks", true), ("L2", "Groceries", false)]);
-    let tasks = c.tasks("L1").unwrap();
+    let tasks = c.tasks("L1", &November).unwrap();
     assert_eq!(tasks.len(), 2);
     let t = &tasks[0];
     assert_eq!((t.list.as_str(), t.remote.id.as_str(), t.remote.version.as_str(), t.title.as_str()), ("L1", "T1", "W/\"x\"", "Pay rent"));
     assert_eq!((t.notes.as_str(), t.due, t.reminder, t.completed), ("before\nthe 1st", Some(at(2026, 12, 1, 0, 0)), Some(at(2026, 11, 30, 14, 0)), false));
     assert_eq!((tasks[1].completed, tasks[1].completed_at, tasks[1].reminder), (true, Some(at(2026, 11, 20, 0, 0)), None));
     let new = Task { list: "L1".into(), title: "New".into(), due: Some(at(2026, 12, 3, 0, 0)), ..Task::default() };
-    let made = c.create_task("L1", &new).unwrap();
+    let made = c.create_task("L1", &new, &November).unwrap();
     assert_eq!(made.remote.id, "T9");
-    assert!(c.complete_task("L1", "T9", true).unwrap().completed);
-    c.update_task(&Task { remote: Remote::new("T9", ""), notes: "more".into(), ..new.clone() }).unwrap();
+    assert!(c.complete_task("L1", "T9", true, &November).unwrap().completed);
+    c.update_task(&Task { remote: Remote::new("T9", ""), notes: "more".into(), ..new.clone() }, &November).unwrap();
     c.delete_task("L1", "T9").unwrap();
-    assert!(matches!(c.tasks(""), Err(NetError::Invalid(_))));
-    assert!(matches!(c.update_task(&new), Err(NetError::Invalid(_))), "no id");
+    assert!(matches!(c.tasks("", &November), Err(NetError::Invalid(_))));
+    assert!(matches!(c.update_task(&new, &November), Err(NetError::Invalid(_))), "no id");
 
     let seen = seen.join().unwrap();
     assert!(seen[0].starts_with("GET /v1.0/me/todo/lists?$top=100 "), "{}", seen[0]);
@@ -444,13 +444,13 @@ fn recurrences_both_ways() {
 #[test]
 fn sensitivity_is_read_and_written() {
     let mut v = graph_event();
-    assert_eq!(convert::event_of(&v, "C1").unwrap().visibility, Visibility::Default, "none said");
+    assert_eq!(convert::event_of(&v, "C1", &November).unwrap().visibility, Visibility::Default, "none said");
     v["sensitivity"] = json!("personal");
-    assert_eq!(convert::event_of(&v, "C1").unwrap().visibility, Visibility::Private);
+    assert_eq!(convert::event_of(&v, "C1", &November).unwrap().visibility, Visibility::Private);
     v["sensitivity"] = json!("confidential");
-    assert_eq!(convert::event_of(&v, "C1").unwrap().visibility, Visibility::Confidential);
+    assert_eq!(convert::event_of(&v, "C1", &November).unwrap().visibility, Visibility::Confidential);
     v["sensitivity"] = json!("normal");
-    assert_eq!(convert::event_of(&v, "C1").unwrap().visibility, Visibility::Default);
+    assert_eq!(convert::event_of(&v, "C1", &November).unwrap().visibility, Visibility::Default);
     for (visibility, said) in [(Visibility::Default, "normal"), (Visibility::Public, "normal"), (Visibility::Private, "private"), (Visibility::Confidential, "confidential")] {
         let sent = convert::event_json(&Event { visibility, ..new_event() }, &November, false).unwrap();
         assert_eq!(sent["sensitivity"].as_str(), Some(said));
@@ -460,7 +460,7 @@ fn sensitivity_is_read_and_written() {
 /// An event goes into the cache and comes back the same.
 #[test]
 fn events_keep_in_the_cache() {
-    let e = convert::event_of(&graph_event(), "C1").unwrap();
+    let e = convert::event_of(&graph_event(), "C1", &November).unwrap();
     let text = serde_json::to_string(&e).unwrap();
     assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), e);
     let full = new_event();
@@ -486,4 +486,51 @@ fn a_contact_photo_is_asked_by_id() {
     assert!(seen[0].starts_with("GET /v1.0/me/contacts/AAMk%3D1%2F2/photo/$value "), "{}", seen[0]);
     assert!(seen[0].contains("Authorization: Bearer tok-secret-xyz\r\n") && seen[0].contains("IdType=\"ImmutableId\""), "{}", seen[0]);
     assert!(seen[1].starts_with("GET /v1.0/me/contacts/P2/photo/$value "), "{}", seen[1]);
+}
+
+/// Auckland in its summer (UTC+13), the viewer there too; UTC.
+struct Auckland;
+
+impl ZoneRules for Auckland {
+    fn offset(&self, zone: &str, _utc: i64) -> Option<i64> {
+        match zone {
+            "" | "Pacific/Auckland" => Some(13 * 3600),
+            z if mailalm_model::pim::is_utc_name(z) => Some(0),
+            _ => None,
+        }
+    }
+
+    fn viewer_zone(&self) -> Option<String> {
+        Some("Pacific/Auckland".into())
+    }
+}
+
+/// All-day events and tasks' days are written at midnight where the user is, and read back on
+/// their day, from UTC+13 as from UTC−5.
+#[test]
+fn days_are_where_the_user_is() {
+    let holiday = Event { all_day: true, start: at(2026, 12, 25, 0, 0), end: at(2026, 12, 26, 0, 0), recurrence: None, online: None, ..new_event() };
+    let sent = convert::event_json(&holiday, &Auckland, true).unwrap();
+    assert_eq!(sent["start"], json!({"dateTime": "2026-12-25T00:00:00", "timeZone": "New Zealand Standard Time"}));
+    assert_eq!(sent["end"], json!({"dateTime": "2026-12-26T00:00:00", "timeZone": "New Zealand Standard Time"}));
+    assert_eq!(convert::event_json(&holiday, &November, true).unwrap()["start"]["timeZone"], "UTC", "the viewer's zone unknown: UTC");
+    // Graph gives it back in UTC: Auckland's midnight is 11:00 the day before.
+    let back = json!({"id": "A1", "subject": "Holiday", "isAllDay": true, "originalStartTimeZone": "New Zealand Standard Time",
+        "start": {"dateTime": "2026-12-24T11:00:00.0000000", "timeZone": "UTC"}, "end": {"dateTime": "2026-12-25T11:00:00.0000000", "timeZone": "UTC"}});
+    let e = convert::event_of(&back, "C1", &Auckland).unwrap();
+    assert_eq!((e.start, e.end, e.all_day), (at(2026, 12, 25, 0, 0), at(2026, 12, 26, 0, 0), true));
+    // Toronto's midnight said in UTC, and a UTC midnight: their own days.
+    let toronto = json!({"id": "A2", "isAllDay": true, "originalStartTimeZone": "Eastern Standard Time",
+        "start": {"dateTime": "2026-12-25T05:00:00", "timeZone": "UTC"}, "end": {"dateTime": "2026-12-26T05:00:00", "timeZone": "UTC"}});
+    assert_eq!(convert::event_of(&toronto, "C1", &November).map(|e| (e.start, e.end)), Some((at(2026, 12, 25, 0, 0), at(2026, 12, 26, 0, 0))));
+    let utc = json!({"id": "A3", "isAllDay": true, "start": {"dateTime": "2026-12-25T00:00:00", "timeZone": "UTC"}, "end": {"dateTime": "2026-12-26T00:00:00", "timeZone": "UTC"}});
+    assert_eq!(convert::event_of(&utc, "C1", &Auckland).map(|e| e.start), Some(at(2026, 12, 25, 0, 0)));
+
+    // A task due the 10th is due the 10th in To Do.
+    let task = Task { list: "L1".into(), title: "Pay".into(), due: Some(at(2026, 12, 10, 0, 0)), ..Task::default() };
+    assert_eq!(convert::task_json(&task, &Auckland)["dueDateTime"], json!({"dateTime": "2026-12-10T00:00:00", "timeZone": "New Zealand Standard Time"}));
+    let in_utc = json!({"id": "T1", "title": "Pay", "dueDateTime": {"dateTime": "2026-12-09T11:00:00.0000000", "timeZone": "UTC"}});
+    assert_eq!(convert::task_of(&in_utc, "L1", &Auckland).and_then(|t| t.due), Some(at(2026, 12, 10, 0, 0)));
+    let in_zone = json!({"id": "T1", "title": "Pay", "dueDateTime": {"dateTime": "2026-12-10T00:00:00.0000000", "timeZone": "New Zealand Standard Time"}});
+    assert_eq!(convert::task_of(&in_zone, "L1", &Auckland).and_then(|t| t.due), Some(at(2026, 12, 10, 0, 0)));
 }

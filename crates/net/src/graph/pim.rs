@@ -68,8 +68,8 @@ impl GraphClient {
 
     /// The events of a calendar that overlap `[from, to)` (UTC seconds): single events, and each
     /// occurrence of a series on its own (`calendarView`), through every page, at most
-    /// [`MAX_EVENTS`].
-    pub fn events(&mut self, calendar_id: &str, from: i64, to: i64) -> Result<Vec<Event>> {
+    /// [`MAX_EVENTS`]. All-day events' dates are read with `zones`.
+    pub fn events(&mut self, calendar_id: &str, from: i64, to: i64, zones: &dyn ZoneRules) -> Result<Vec<Event>> {
         let id = checked_id(calendar_id, "a calendar")?;
         if to <= from || to.saturating_sub(from) > MAX_WINDOW {
             return Err(NetError::Invalid("not a window of events Microsoft Graph gives".into()));
@@ -82,11 +82,11 @@ impl GraphClient {
             date_time_text(to)
         );
         let items = self.all_with(&url, MAX_EVENTS, PREFER_PIM)?;
-        Ok(items.iter().filter_map(|v| convert::event_of(v, id)).collect())
+        Ok(items.iter().filter_map(|v| convert::event_of(v, id, zones)).collect())
     }
 
     /// One event (a series' master gives its recurrence); `Ok(None)` when it is gone (404).
-    pub fn event(&mut self, calendar_id: &str, event_id: &str) -> Result<Option<Event>> {
+    pub fn event(&mut self, calendar_id: &str, event_id: &str, zones: &dyn ZoneRules) -> Result<Option<Event>> {
         let cal = checked_id(calendar_id, "a calendar")?;
         let id = checked_id(event_id, "an event")?;
         let url = format!("{}/me/events/{}?$select={EVENT_FIELDS}", self.base, seg(id));
@@ -96,7 +96,7 @@ impl GraphClient {
         }
         check(&resp).map_err(|e| self.hide(e))?;
         let v = super::json_of(&resp)?;
-        convert::event_of(&v, cal).map(Some).ok_or_else(|| NetError::Protocol("Microsoft Graph sent an event that isn't one".into()))
+        convert::event_of(&v, cal, zones).map(Some).ok_or_else(|| NetError::Protocol("Microsoft Graph sent an event that isn't one".into()))
     }
 
     /// Make an event in a calendar; Graph invites its guests. A Teams meeting is asked for with
@@ -117,7 +117,7 @@ impl GraphClient {
             return Err(NetError::Server(format!("Microsoft refused the event with a Teams meeting (this account may not offer Teams meetings): {e}")));
         }
         check(&resp).map_err(|e| self.hide(e))?;
-        let made = convert::event_of(&super::json_of(&resp)?, &cal).ok_or_else(|| NetError::Protocol("Microsoft Graph made the event but sent it back unreadable".into()))?;
+        let made = convert::event_of(&super::json_of(&resp)?, &cal, zones).ok_or_else(|| NetError::Protocol("Microsoft Graph made the event but sent it back unreadable".into()))?;
         if teams && made.online.as_ref().is_none_or(|o| o.url.is_empty()) {
             log::info!("Microsoft Graph made the event without a Teams link");
         }
@@ -153,7 +153,7 @@ impl GraphClient {
         let url = format!("{}/me/events/{}", self.base, seg(&id));
         let resp = self.call(json_request("PATCH", &url, &body)?, "application/json", PREFER_PIM)?;
         check(&resp).map_err(|e| self.hide(e))?;
-        convert::event_of(&super::json_of(&resp)?, &event.calendar).ok_or_else(|| NetError::Protocol("Microsoft Graph changed the event but sent it back unreadable".into()))
+        convert::event_of(&super::json_of(&resp)?, &event.calendar, zones).ok_or_else(|| NetError::Protocol("Microsoft Graph changed the event but sent it back unreadable".into()))
     }
 
     /// Delete an event (or one occurrence of a series); for a meeting the user organizes, Graph
@@ -205,7 +205,7 @@ impl GraphClient {
     pub fn free_busy(&mut self, from: i64, to: i64, zones: &dyn ZoneRules) -> Result<Vec<BusyBlock>> {
         let mut events = Vec::new();
         for c in self.calendars()?.into_iter().filter(|c| c.can_edit) {
-            events.extend(self.events(&c.id, from, to)?);
+            events.extend(self.events(&c.id, from, to, zones)?);
             if events.len() >= MAX_EVENTS {
                 break;
             }
@@ -219,42 +219,44 @@ impl GraphClient {
         Ok(items.iter().filter_map(convert::task_list_of).collect())
     }
 
-    /// The tasks of a list, done ones too, at most [`MAX_TASKS`].
-    pub fn tasks(&mut self, list_id: &str) -> Result<Vec<Task>> {
+    /// The tasks of a list, done ones too, at most [`MAX_TASKS`]. Their days are read with
+    /// `zones` (the viewer's), as for every call here that gives tasks back.
+    pub fn tasks(&mut self, list_id: &str, zones: &dyn ZoneRules) -> Result<Vec<Task>> {
         let list = checked_id(list_id, "a task list")?;
         let items = self.all_with(&format!("{}/me/todo/lists/{}/tasks?$top=100", self.base, seg(list)), MAX_TASKS, PREFER_PIM)?;
-        Ok(items.iter().filter_map(|v| convert::task_of(v, list)).collect())
+        Ok(items.iter().filter_map(|v| convert::task_of(v, list, zones)).collect())
     }
 
-    /// Make a task in a list. Not sent again once it went out, unless Graph turned it away unread.
-    pub fn create_task(&mut self, list_id: &str, task: &Task) -> Result<Task> {
+    /// Make a task in a list, its day at midnight where the user is. Not sent again once it went
+    /// out, unless Graph turned it away unread.
+    pub fn create_task(&mut self, list_id: &str, task: &Task, zones: &dyn ZoneRules) -> Result<Task> {
         let list = checked_id(list_id, "a task list")?.to_string();
         let url = format!("{}/me/todo/lists/{}/tasks", self.base, seg(&list));
-        let req = json_request("POST", &url, &convert::task_json(task))?;
+        let req = json_request("POST", &url, &convert::task_json(task, zones))?;
         let resp = self.exchange(req, "application/json", PREFER_PIM, &[429, 503], true).map_err(|f| self.hide(f.error))?;
         check(&resp).map_err(|e| self.hide(e))?;
-        convert::task_of(&super::json_of(&resp)?, &list).ok_or_else(|| NetError::Protocol("Microsoft To Do made the task but sent it back unreadable".into()))
+        convert::task_of(&super::json_of(&resp)?, &list, zones).ok_or_else(|| NetError::Protocol("Microsoft To Do made the task but sent it back unreadable".into()))
     }
 
     /// Change a task (`task.list`, `task.remote.id`): its title, notes, due day, reminder, done.
-    pub fn update_task(&mut self, task: &Task) -> Result<Task> {
+    pub fn update_task(&mut self, task: &Task, zones: &dyn ZoneRules) -> Result<Task> {
         let list = checked_id(&task.list, "a task list")?.to_string();
         let id = checked_id(&task.remote.id, "a task")?.to_string();
-        self.patch_task(&list, &id, &convert::task_json(task))
+        self.patch_task(&list, &id, &convert::task_json(task, zones), zones)
     }
 
     /// Mark a task done, or not done.
-    pub fn complete_task(&mut self, list_id: &str, task_id: &str, done: bool) -> Result<Task> {
+    pub fn complete_task(&mut self, list_id: &str, task_id: &str, done: bool, zones: &dyn ZoneRules) -> Result<Task> {
         let list = checked_id(list_id, "a task list")?.to_string();
         let id = checked_id(task_id, "a task")?.to_string();
-        self.patch_task(&list, &id, &json!({"status": if done { "completed" } else { "notStarted" }}))
+        self.patch_task(&list, &id, &json!({"status": if done { "completed" } else { "notStarted" }}), zones)
     }
 
-    fn patch_task(&mut self, list: &str, id: &str, body: &Value) -> Result<Task> {
+    fn patch_task(&mut self, list: &str, id: &str, body: &Value, zones: &dyn ZoneRules) -> Result<Task> {
         let url = format!("{}/me/todo/lists/{}/tasks/{}", self.base, seg(list), seg(id));
         let resp = self.call(json_request("PATCH", &url, body)?, "application/json", PREFER_PIM)?;
         check(&resp).map_err(|e| self.hide(e))?;
-        convert::task_of(&super::json_of(&resp)?, list).ok_or_else(|| NetError::Protocol("Microsoft To Do changed the task but sent it back unreadable".into()))
+        convert::task_of(&super::json_of(&resp)?, list, zones).ok_or_else(|| NetError::Protocol("Microsoft To Do changed the task but sent it back unreadable".into()))
     }
 
     /// Delete a task. One already gone counts as done.

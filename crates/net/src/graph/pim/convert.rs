@@ -243,20 +243,44 @@ pub(super) fn recurrence_of(r: &Recurrence, start_day: i64) -> Option<Value> {
     Some(json!({"pattern": pattern, "range": range}))
 }
 
+/// The UTC midnight of the day an all-day time is, as Graph gives it in UTC: the midnight of
+/// `zone` (the zone the event was made in, a Windows or IANA name; the viewer's when the rules
+/// don't know it) said in UTC, or a UTC midnight. From UTC+13 or −11, the midnight of the day
+/// is nearer the day before's UTC midnight: the zone's offset tells which day it is.
+fn day_of(t: i64, zone: &str, zones: &dyn ZoneRules) -> i64 {
+    let iana = iana_of_windows(zone).unwrap_or(zone);
+    let named = if zone.trim().is_empty() { None } else { zones.offset(iana, t) };
+    let local = t.saturating_add(named.or_else(|| zones.offset("", t)).unwrap_or(0));
+    if local.rem_euclid(86_400) == 0 {
+        local
+    } else if t.rem_euclid(86_400) == 0 {
+        t
+    } else {
+        nearest_midnight(local)
+    }
+}
+
+/// The zone an all-day event's or a task's day is written in for Graph: the viewer's, by its
+/// Windows name (Outlook's and To Do's own apps show the day there), else UTC.
+fn day_zone(zones: &dyn ZoneRules) -> &'static str {
+    zones.viewer_zone().as_deref().filter(|z| !is_utc_name(z)).and_then(windows_of_iana).unwrap_or("UTC")
+}
+
 /// An event from Graph (a single one, an occurrence or exception of a series, or a series'
-/// master), in calendar `calendar`; `None` without a usable id or start.
-pub(super) fn event_of(v: &Value, calendar: &str) -> Option<Event> {
+/// master), in calendar `calendar`; `None` without a usable id or start. An all-day event's
+/// dates are read with `zones` ([`day_of`]).
+pub(super) fn event_of(v: &Value, calendar: &str, zones: &dyn ZoneRules) -> Option<Event> {
     let id = v.get("id").and_then(Value::as_str).filter(|id| id_ok(id))?;
     let all_day = truth(v.get("isAllDay"));
+    let zone = clean_line(s(v, "originalStartTimeZone"), 100);
     let mut start = when(v.get("start"))?;
     let mut end = when(v.get("end")).unwrap_or(start).max(start);
     if all_day {
         // Dates: a zone's midnight in UTC is that day's.
-        start = nearest_midnight(start);
-        end = nearest_midnight(end).max(start.saturating_add(86_400));
+        start = day_of(start, &zone, zones);
+        end = day_of(end, &zone, zones).max(start.saturating_add(86_400));
     }
     let uid = clean_line(s(v, "iCalUId"), 1000);
-    let zone = clean_line(s(v, "originalStartTimeZone"), 100);
     let kind = s(v, "type");
     let occurrence = matches!(kind, "occurrence" | "exception");
     let is_organizer = truth(v.get("isOrganizer"));
@@ -297,7 +321,7 @@ pub(super) fn event_of(v: &Value, calendar: &str) -> Option<Event> {
         Vec::new()
     };
     let recurrence_id = if occurrence {
-        v.get("originalStart").and_then(Value::as_str).and_then(parse_date_time).map(|t| if all_day { nearest_midnight(t) } else { t })
+        v.get("originalStart").and_then(Value::as_str).and_then(parse_date_time).map(|t| if all_day { day_of(t, &zone, zones) } else { t })
     } else {
         None
     };
@@ -362,9 +386,11 @@ pub(super) fn event_json(e: &Event, zones: &dyn ZoneRules, with_recurrence: bool
     let zone = graph_zone(e, zones);
     let local = |t: i64| zone.map_or(t, |(_, iana)| local_time(zones, iana, t));
     let tz = zone.map_or("UTC", |(w, _)| w);
+    // An all-day event's dates, at midnight where the user is (Graph wants a zone's midnight).
+    let days_in = day_zone(zones);
     let time = |t: i64| {
         if e.all_day {
-            json!({"dateTime": format!("{}T00:00:00", date_text(t.div_euclid(86_400))), "timeZone": "UTC"})
+            json!({"dateTime": format!("{}T00:00:00", date_text(t.div_euclid(86_400))), "timeZone": days_in})
         } else {
             json!({"dateTime": date_time_text(local(t)), "timeZone": tz})
         }
@@ -454,8 +480,16 @@ pub(super) fn task_list_of(v: &Value) -> Option<TaskList> {
     })
 }
 
-/// A To Do task in list `list`; `None` without a usable id.
-pub(super) fn task_of(v: &Value, list: &str) -> Option<Task> {
+/// A task's day as To Do gives it: a date-time in a zone (its date), or in UTC (the viewer's
+/// midnight, said in UTC: [`day_of`]).
+fn due_of(v: Option<&Value>, zones: &dyn ZoneRules) -> Option<i64> {
+    let t = when(v)?;
+    let zone = v.map(|x| s(x, "timeZone")).unwrap_or_default();
+    Some(if zone.is_empty() || is_utc_name(zone) { day_of(t, "", zones) } else { nearest_midnight(t) })
+}
+
+/// A To Do task in list `list`; `None` without a usable id. Its day is read with `zones`.
+pub(super) fn task_of(v: &Value, list: &str, zones: &dyn ZoneRules) -> Option<Task> {
     let id = v.get("id").and_then(Value::as_str).filter(|id| id_ok(id))?;
     let completed = s(v, "status").eq_ignore_ascii_case("completed");
     let etag = s(v, "@odata.etag");
@@ -464,22 +498,23 @@ pub(super) fn task_of(v: &Value, list: &str) -> Option<Task> {
         remote: Remote::new(id, if etag.len() <= 512 && etag.bytes().all(|b| b.is_ascii_graphic()) { etag } else { "" }),
         title: clean_line(s(v, "title"), MAX_LINE),
         notes: clean_text(v.get("body").map(|b| s(b, "content")).unwrap_or_default(), MAX_TEXT),
-        // A day: the midnight nearest to the time To Do gives it.
-        due: when(v.get("dueDateTime")).map(nearest_midnight),
+        due: due_of(v.get("dueDateTime"), zones),
         reminder: if truth(v.get("isReminderOn")) { when(v.get("reminderDateTime")) } else { None },
         completed,
         completed_at: if completed { when(v.get("completedDateTime")) } else { None },
     })
 }
 
-/// A task as To Do's JSON, to make or change it.
-pub(super) fn task_json(t: &Task) -> Value {
+/// A task as To Do's JSON, to make or change it: its day at midnight where the user is (as To
+/// Do's own apps write it; at UTC's midnight it shows the day before west of Greenwich).
+pub(super) fn task_json(t: &Task, zones: &dyn ZoneRules) -> Value {
     let utc = |x: i64| json!({"dateTime": date_time_text(x), "timeZone": "UTC"});
+    let day = |d: i64| json!({"dateTime": format!("{}T00:00:00", date_text(d.div_euclid(86_400))), "timeZone": day_zone(zones)});
     json!({
         "title": t.title,
         "body": {"contentType": "text", "content": t.notes},
         "status": if t.completed { "completed" } else { "notStarted" },
-        "dueDateTime": t.due.map(|d| utc(d.div_euclid(86_400).saturating_mul(86_400))),
+        "dueDateTime": t.due.map(day),
         "isReminderOn": t.reminder.is_some(),
         "reminderDateTime": t.reminder.map(utc),
     })
