@@ -91,6 +91,22 @@ fn a_series_keeps_its_wall_clock_time() {
     assert_eq!(local_time(&Toronto, "Mars/Olympus", at(2026, 7, 1, 13, 0)), at(2026, 7, 1, 9, 0));
 }
 
+/// A wall-clock time summer time skips falls an hour later; one it repeats is the first.
+#[test]
+fn skipped_and_repeated_times() {
+    // 2026-03-08: 02:00 becomes 03:00 in Toronto; 02:30 is 03:30 EDT (07:30 UTC).
+    assert_eq!(utc_time(&Toronto, "America/Toronto", at(2026, 3, 8, 2, 30)), at(2026, 3, 8, 7, 30));
+    assert_eq!(utc_time(&Toronto, "America/Toronto", at(2026, 3, 8, 1, 30)), at(2026, 3, 8, 6, 30));
+    assert_eq!(utc_time(&Toronto, "America/Toronto", at(2026, 3, 8, 3, 30)), at(2026, 3, 8, 7, 30));
+    // 2026-11-01: 01:30 comes twice; the first is EDT (05:30 UTC).
+    assert_eq!(utc_time(&Toronto, "America/Toronto", at(2026, 11, 1, 1, 30)), at(2026, 11, 1, 5, 30));
+    // A daily series at 02:30 lands at 03:30 on the day it doesn't exist.
+    let mut e = ev("dst", at(2026, 3, 7, 7, 30), 1800);
+    e.time_zone = "America/Toronto".into();
+    e.recurrence = Recurrence::parse("FREQ=DAILY;COUNT=3");
+    assert_eq!(starts(&e, at(2026, 3, 1, 0, 0), at(2026, 3, 12, 0, 0), &Toronto), [at(2026, 3, 7, 7, 30), at(2026, 3, 8, 7, 30), at(2026, 3, 9, 6, 30)]);
+}
+
 #[test]
 fn monthly_and_yearly_rules() {
     let mut e = ev("m", at(2026, 1, 30, 10, 0), 3600);

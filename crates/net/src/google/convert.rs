@@ -6,7 +6,7 @@ use mailalm_model::pim::{
     Attendee, AttendeeKind, BusyStatus, Calendar, Contact, ContactOrigin, Event, EventStatus, GuestRights, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES,
     MAX_REMINDERS, MAX_TEXT, MeetingProvider, OnlineMeeting, Remote, Response, Task, TaskList, Until, Visibility, ZoneRules, clean_address, clean_line,
     clean_text, date_text, date_time_text,
-    find_meeting_link, iana_of_windows, is_utc_name, nearest_midnight, parse_date, parse_date_time, parse_hex_color, utc_time,
+    find_meeting_link, ical, iana_of_windows, is_utc_name, nearest_midnight, parse_date, parse_date_time, parse_hex_color, utc_time,
 };
 use serde_json::{Value, json};
 
@@ -16,6 +16,8 @@ use crate::{NetError, Result};
 const MAX_ID: usize = 1024;
 /// The most emails and phone numbers kept on one contact.
 const MAX_CONTACT_ITEMS: usize = 20;
+/// The most occurrences taken out of (or added to) a series that are kept.
+const MAX_SERIES_DATES: usize = 1000;
 /// The most reminders Google takes on one event.
 const MAX_GOOGLE_REMINDERS: usize = 5;
 
@@ -151,7 +153,7 @@ pub(super) fn is_working_location(v: &Value) -> bool {
 /// An event from Google Calendar in calendar `calendar`; `None` without a usable id or start.
 /// A cancelled one may come with its id alone (a deleted event, in a sync), or with its series and
 /// first start alone (a cancelled occurrence): it starts and ends there (at 0 without one).
-pub(super) fn event_of(v: &Value, calendar: &str) -> Option<Event> {
+pub(super) fn event_of(v: &Value, calendar: &str, zones: &dyn ZoneRules) -> Option<Event> {
     let id = v.get("id").and_then(Value::as_str).filter(|id| id_ok(id))?;
     let status = match s(v, "status") {
         "cancelled" => EventStatus::Cancelled,
@@ -182,11 +184,25 @@ pub(super) fn event_of(v: &Value, calendar: &str) -> Option<Event> {
     }
     let reminders = v.get("reminders");
     let uid = clean_line(s(v, "iCalUID"), 1000);
-    let recurrence = v
-        .get("recurrence")
-        .and_then(Value::as_array)
-        .and_then(|lines| lines.iter().take(50).filter_map(Value::as_str).find(|l| l.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("RRULE:"))))
-        .and_then(mailalm_model::pim::Recurrence::parse);
+    // The rule, and the occurrences taken out of the series or added to it beside the rule
+    // (their local times in the zone each line names).
+    let mut recurrence = None;
+    let (mut exdates, mut rdates) = (Vec::new(), Vec::new());
+    for line in v.get("recurrence").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().take(50).filter_map(Value::as_str) {
+        if line.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("RRULE:")) {
+            if recurrence.is_none() {
+                recurrence = mailalm_model::pim::Recurrence::parse(line);
+            }
+            continue;
+        }
+        match ical::read_dates(line, zones) {
+            Some((name, dates)) if name == "EXDATE" => exdates.extend(dates),
+            Some((name, dates)) if name == "RDATE" => rdates.extend(dates),
+            _ => {}
+        }
+    }
+    exdates.truncate(MAX_SERIES_DATES);
+    rdates.truncate(MAX_SERIES_DATES);
     Some(Event {
         uid: if uid.is_empty() { id.to_string() } else { uid },
         calendar: calendar.to_string(),
@@ -200,7 +216,8 @@ pub(super) fn event_of(v: &Value, calendar: &str) -> Option<Event> {
         location,
         description,
         recurrence,
-        exdates: Vec::new(),
+        exdates,
+        rdates,
         series: v.get("recurringEventId").and_then(Value::as_str).filter(|i| id_ok(i)).map(str::to_string),
         recurrence_id: original.map(|(t, _, _)| t),
         organizer: organizer_value.and_then(person),
@@ -342,9 +359,48 @@ pub(super) fn event_json(e: &Event, zones: &dyn ZoneRules, with_recurrence: bool
             (Until::Local(t), false) => Until::At(utc_time(zones, &tz, t)),
             (Until::Date(d), false) => Until::At(utc_time(zones, &tz, d.saturating_mul(86_400).saturating_add(86_399))),
         });
-        v["recurrence"] = json!([format!("RRULE:{}", r.to_rrule())]);
+        // The occurrences taken out or added stay as they were (D-7).
+        let mut lines = vec![format!("RRULE:{}", r.to_rrule())];
+        lines.extend(ical::date_lines(e, zones));
+        v["recurrence"] = json!(lines);
     }
     Ok(v)
+}
+
+/// A meeting the user was invited to by mail, as Google's `events.import` takes it (CAL-4): the
+/// event, under its UID, sequence and organizer, its guests with their answers.
+pub(super) fn import_json(e: &Event, zones: &dyn ZoneRules) -> Result<Value> {
+    let uid = clean_line(&e.uid, 1000);
+    if uid.is_empty() {
+        return Err(NetError::Invalid("a meeting without a UID can't be put in Google Calendar".into()));
+    }
+    let mut v = event_json(e, zones, e.recurrence_id.is_none(), "")?;
+    v["iCalUID"] = json!(uid);
+    v["sequence"] = json!(e.sequence);
+    if let Some(o) = &e.organizer
+        && let Some(address) = clean_address(&o.email)
+    {
+        v["organizer"] = json!({"email": address, "displayName": o.name});
+    }
+    if let Some(guests) = v.get_mut("attendees").and_then(Value::as_array_mut) {
+        for g in guests.iter_mut() {
+            let answer = g.get("email").and_then(Value::as_str).and_then(|a| e.attendee(a)).map(|a| response_text(a.response));
+            if let Some(status) = answer {
+                g["responseStatus"] = json!(status);
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// An answer as Google writes it.
+fn response_text(r: Response) -> &'static str {
+    match r {
+        Response::Accepted => "accepted",
+        Response::Tentative => "tentative",
+        Response::Declined => "declined",
+        Response::NeedsAction => "needsAction",
+    }
 }
 
 /// A task list; `default` for the first one Google lists (its "My Tasks").

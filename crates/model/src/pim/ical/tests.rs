@@ -91,6 +91,21 @@ fn an_outlook_invitation_is_read() {
     assert_eq!((e.start, e.time_zone.as_str()), (at(2026, 11, 25, 14, 0), "America/New_York"));
 }
 
+/// A zone the text alone defines is kept as the zone of the caller's rules that keeps its hours
+/// (its changes to the second); with none such, as written (CAL-7).
+#[test]
+fn a_zone_the_text_alone_defines_is_kept_as_one_that_keeps_its_hours() {
+    let custom = OUTLOOK.replace("Eastern Standard Time", "Customized Time Zone");
+    let e = parse(&custom, &Toronto).events.into_iter().next().unwrap();
+    assert_eq!((e.start, e.time_zone.as_str()), (at(2026, 11, 25, 14, 0), "America/New_York"));
+    let e = parse(&custom, &UtcOnly).events.into_iter().next().unwrap();
+    assert_eq!((e.start, e.time_zone.as_str()), (at(2026, 11, 25, 14, 0), "Customized Time Zone"));
+    // Summer time from March's last Sunday: no zone of the rules keeps those hours.
+    let other = custom.replace("BYDAY=2SU;BYMONTH=3", "BYDAY=-1SU;BYMONTH=3");
+    let e = parse(&other, &Toronto).events.into_iter().next().unwrap();
+    assert_eq!((e.start, e.time_zone.as_str()), (at(2026, 11, 25, 14, 0), "Customized Time Zone"));
+}
+
 #[test]
 fn a_google_invitation_is_read() {
     let inv = parse(GOOGLE, &Toronto);
@@ -179,6 +194,29 @@ fn series() -> Event {
         sequence: 1,
         ..Event::default()
     }
+}
+
+/// Dates added to a series (`RDATE`) are written, read back and shown beside its rule, unless
+/// taken out again; a line alone (as Google Calendar keeps them) reads the same; a period is left
+/// out.
+#[test]
+fn dates_added_to_a_series() {
+    let now = at(2026, 11, 24, 12, 0);
+    let e = Event { rdates: vec![at(2026, 11, 4, 14, 0)], ..series() };
+    let text = request(std::slice::from_ref(&e), &Toronto, now).unwrap();
+    assert!(text.contains("RDATE;TZID=America/Toronto:20261104T090000\r\n"), "{text}");
+    let back = parse(&text, &Toronto);
+    assert_eq!((&back.events[0].rdates, &back.events[0].exdates), (&e.rdates, &e.exdates));
+    let starts: Vec<i64> = occurrences(&back.events, at(2026, 11, 1, 0, 0), at(2026, 11, 17, 0, 0), &Toronto).iter().map(|o| o.start).collect();
+    assert_eq!(starts, [at(2026, 11, 2, 14, 0), at(2026, 11, 4, 14, 0), at(2026, 11, 16, 14, 0)]);
+    let out = Event { exdates: vec![at(2026, 11, 4, 14, 0)], ..e.clone() };
+    let starts: Vec<i64> = occurrences(&[out], at(2026, 11, 1, 0, 0), at(2026, 11, 17, 0, 0), &Toronto).iter().map(|o| o.start).collect();
+    assert_eq!(starts, [at(2026, 11, 2, 14, 0), at(2026, 11, 9, 14, 0), at(2026, 11, 16, 14, 0)]);
+    assert_eq!(read_dates("EXDATE;TZID=America/Toronto:20261109T090000,20261116T090000", &Toronto), Some(("EXDATE".to_string(), vec![at(2026, 11, 9, 14, 0), at(2026, 11, 16, 14, 0)])));
+    assert_eq!(read_dates("EXDATE:20261109T140000Z", &UtcOnly), Some(("EXDATE".to_string(), vec![at(2026, 11, 9, 14, 0)])));
+    assert_eq!(read_dates("RDATE;VALUE=DATE:20261110", &Toronto), Some(("RDATE".to_string(), vec![at(2026, 11, 10, 0, 0)])));
+    assert_eq!(read_dates("RDATE;VALUE=PERIOD:20261110T140000Z/PT1H", &Toronto), Some(("RDATE".to_string(), Vec::new())));
+    assert_eq!(date_lines(&e, &Toronto), ["EXDATE;TZID=America/Toronto:20261109T090000", "RDATE;TZID=America/Toronto:20261104T090000"]);
 }
 
 /// An event's visibility goes as its CLASS and comes back; the calendar's default says nothing.

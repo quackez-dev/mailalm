@@ -17,6 +17,7 @@ use crate::query::{civil_from_days, days_from_civil};
 
 pub mod ical;
 pub mod recurrence;
+pub mod trust;
 mod zones;
 
 pub use recurrence::{Freq, MAX_OCCURRENCES, Occurrence, Recurrence, Until, UtcOnly, Weekday, ZoneRules, local_time, occurrences, starts, utc_time};
@@ -283,6 +284,9 @@ pub struct Event {
     /// Occurrences taken out of the series (their starts).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exdates: Vec<i64>,
+    /// Occurrences added to the series beside its rule (iCalendar's `RDATE`: their starts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rdates: Vec<i64>,
     /// For one occurrence of a series: the series' id with the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series: Option<String>,

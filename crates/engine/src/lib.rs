@@ -86,8 +86,9 @@ pub enum PimCommand {
     Respond { event: Box<CalendarEvent>, answer: Response, send: bool, comment: String, proposal: Option<(i64, i64)> },
     /// Takes in, after the user's confirmation, an update or a cancellation of a meeting, or a
     /// guest's answer, received by mail (an IMAP account's calendar; the providers take them in
-    /// by themselves, and a cancellation removes the event there).
-    ApplyInvitation { method: Method, events: Vec<CalendarEvent> },
+    /// by themselves, and a cancellation removes the event there). `sender`: the message's
+    /// `From` address, which an answer must come from (`mailalm_model::pim::trust`).
+    ApplyInvitation { method: Method, events: Vec<CalendarEvent>, sender: String },
     /// Makes a task (one without a remote id) or changes one (done or not, too).
     SaveTask(Box<Task>),
     DeleteTask(Box<Task>),

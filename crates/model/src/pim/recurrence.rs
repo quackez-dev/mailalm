@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/model/src/pim/ical/recurrence.rs. MIT OR Apache-2.0.
-// Changed: a structured rule (MailALM's `Recurrence`, serialized for the cache) instead of the RRULE text; daily, weekly, monthly and yearly rules only (no hourly, minutely or secondly ones, no BYHOUR, BYMINUTE, BYSECOND: such a rule is not read); no RDATE; time zones through a `ZoneRules` the caller gives (the model keeps no zone database); overrides matched by RECURRENCE-ID and the series' UID or provider id; no work counters.
+// Changed: a structured rule (MailALM's `Recurrence`, serialized for the cache) instead of the RRULE text; daily, weekly, monthly and yearly rules only (no hourly, minutely or secondly ones, no BYHOUR, BYMINUTE, BYSECOND: such a rule is not read); RDATE's dates added (no periods); time zones through a `ZoneRules` the caller gives (the model keeps no zone database); overrides matched by RECURRENCE-ID and the series' UID or provider id; no work counters.
 
 //! How a series repeats: a subset of iCalendar's `RRULE` (RFC 5545 §3.3.10), read, written, and
 //! expanded over a window.
@@ -38,6 +38,12 @@ pub trait ZoneRules {
     /// Seconds east of UTC in `zone` at the UTC instant `utc`; `None` for a zone these rules don't
     /// know. The empty name is the viewer's own zone (where a time without a zone is).
     fn offset(&self, zone: &str, utc: i64) -> Option<i64>;
+
+    /// The IANA name of the viewer's own zone (the empty name's), when these rules know it: the
+    /// zone a provider is told an all-day event's or a task's day is in.
+    fn viewer_zone(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Rules that know UTC alone (and take the viewer to be there): for tests, and for times that
@@ -64,16 +70,20 @@ pub fn local_time(zones: &dyn ZoneRules, zone: &str, utc: i64) -> i64 {
 }
 
 /// The UTC instant of the wall-clock time `local` in `zone`. A time that summer time skips
-/// comes out an hour on; one it repeats, the first of the two.
+/// comes out an hour on (02:30 on the day clocks go from 02:00 to 03:00 is 03:30); one it
+/// repeats, the first of the two.
 pub fn utc_time(zones: &dyn ZoneRules, zone: &str, local: i64) -> i64 {
     let first = local.saturating_sub(offset_at(zones, zone, local));
     let second = local.saturating_sub(offset_at(zones, zone, first));
-    // Of the two guesses, the one that reads back as `local`, the earlier when both do.
+    // Of the two guesses, the one that reads back as `local`, the earlier when both do. When
+    // neither does (a skipped time), the two are the time under the offsets before and after
+    // the change: the later instant is the one read with the offset before, an hour on.
     let back = |t: i64| local_time(zones, zone, t) == local;
     match (back(first), back(second)) {
         (true, true) => first.min(second),
         (true, false) => first,
-        _ => second,
+        (false, true) => second,
+        (false, false) => first.max(second),
     }
 }
 
@@ -539,10 +549,18 @@ impl Walk<'_> {
 
 /// Every start of `e` before `before`, from near `from` (a rule without `COUNT` is looked at from
 /// two periods before the window; with one, from its first start, which `COUNT` counts from): its
-/// own start alone without a rule. Occurrences taken out (`exdates`) are left out.
+/// own start alone without a rule. Occurrences added (`rdates`, which `COUNT` doesn't count) are
+/// in, in order; occurrences taken out (`exdates`) are left out.
 pub fn starts(e: &Event, from: i64, before: i64, zones: &dyn ZoneRules) -> Vec<i64> {
+    let added = |mut out: Vec<i64>| {
+        out.extend(e.rdates.iter().copied().filter(|r| *r < before));
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|s| !e.exdates.contains(s));
+        out
+    };
     let Some(rule) = &e.recurrence else {
-        return if e.start < before && !e.exdates.contains(&e.start) { vec![e.start] } else { Vec::new() };
+        return added(if e.start < before { vec![e.start] } else { Vec::new() });
     };
     // An all-day series repeats on dates; a timed one at its wall-clock time in its zone.
     let local = |t: i64| if e.all_day { t } else { local_time(zones, &e.time_zone, t) };
@@ -579,8 +597,7 @@ pub fn starts(e: &Event, from: i64, before: i64, zones: &dyn ZoneRules) -> Vec<i
             }
         }
     }
-    walk.out.retain(|s| !e.exdates.contains(s));
-    walk.out
+    added(walk.out)
 }
 
 /// One occurrence of an event: which event (an index into the list given) and when.
@@ -621,7 +638,7 @@ pub fn occurrences(events: &[Event], from: i64, to: i64, zones: &dyn ZoneRules) 
         }
         let len = e.duration();
         let overlaps = |s: i64| s < to && s.saturating_add(len.max(1)) > from;
-        if e.recurrence_id.is_some() || e.recurrence.is_none() {
+        if e.recurrence_id.is_some() || (e.recurrence.is_none() && e.rdates.is_empty()) {
             if overlaps(e.start) && !e.exdates.contains(&e.start) {
                 out.push(Occurrence { event: i, start: e.start, end: e.start.saturating_add(len) });
             }

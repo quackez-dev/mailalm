@@ -8,12 +8,12 @@
 //! cancellation shows what changes, and is applied only once confirmed.
 
 use egui::{Align2, Button, Color32, CornerRadius, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
-use mailalm_engine::agenda::Source;
+use mailalm_engine::agenda::{Clash, Source, clashes};
 use mailalm_engine::{Command, PimCommand, is_calendar_part};
 use mailalm_mime::Parsed;
 use mailalm_model::pim::ical::{Invitation, Method};
-use mailalm_model::pim::{Event as CalendarEvent, Response, parse_date};
-use mailalm_model::Provider;
+use mailalm_model::pim::{Event as CalendarEvent, Response, parse_date, trust};
+use mailalm_model::{AccountId, Provider};
 use mailalm_model::query::civil_from_days;
 
 use crate::agenda::{Ctx, Pim, link_domain, look, open_link, sources};
@@ -47,7 +47,24 @@ pub struct Ready {
     problem: Option<String>,
     /// What was done (the panel then only says so).
     done: Option<String>,
+    /// What the calendars hold against it, worked out once for each version of them (CAL-6).
+    seen: Option<Seen>,
 }
+
+/// What every account's calendars hold against an invitation: its clashes (in its first year
+/// at most), and what each account has in the timeline's hours (each block's title, perhaps
+/// empty).
+struct Seen {
+    /// [`Pim::generation`] when worked out.
+    generation: u64,
+    clashes: Vec<Clash>,
+    rows: Vec<(AccountId, Vec<(i64, i64, String)>)>,
+}
+
+/// The hours the timeline shows.
+const TIMELINE_HOURS: i64 = 5;
+/// The longest stretch of an invitation looked at for clashes: a year (CAL-6).
+const MAX_CLASH_SPAN: i64 = 366 * 86_400;
 
 impl InvitationState {
     pub fn read(result: Result<Box<Invitation>, String>) -> InvitationState {
@@ -71,6 +88,7 @@ impl InvitationState {
                     confirm: false,
                     problem: None,
                     done: None,
+                    seen: None,
                 }))
             }
         }
@@ -80,6 +98,24 @@ impl InvitationState {
 /// The event an invitation is about: its series (or single event), else its first.
 fn main_event(inv: &Invitation) -> Option<&CalendarEvent> {
     inv.events.iter().find(|e| e.recurrence_id.is_none()).or_else(|| inv.events.first())
+}
+
+/// The calendar's version of what `ev` is about, from `stored` ([`trust::stored_for`]): the same
+/// event, else, for an occurrence the calendar keeps in its series, that occurrence as the series
+/// has it (CAL-5).
+fn as_stored(stored: &CalendarEvent, ev: &CalendarEvent) -> CalendarEvent {
+    match (ev.recurrence_id, stored.recurrence_id) {
+        (Some(at), None) => CalendarEvent {
+            start: at,
+            end: at.saturating_add(stored.duration()),
+            recurrence: None,
+            exdates: Vec::new(),
+            rdates: Vec::new(),
+            recurrence_id: Some(at),
+            ..stored.clone()
+        },
+        _ => stored.clone(),
+    }
 }
 
 /// What a calendar's update changes, in words.
@@ -119,9 +155,13 @@ impl Pim {
             self.invitations.insert(k.clone(), if asked { InvitationState::Loading } else { InvitationState::Failed(tr("The account is not running.").to_owned()) });
         }
         let me = cx.account(key.account).map(|a| a.address.clone()).unwrap_or_default();
+        // Who sent it: an update or a cancellation is taken from the organizer the calendar has,
+        // an answer from the guest it is for (R-2).
+        let sender = parsed.from.address.clone();
         let provider = cx.provider(key.account);
         let my_color = cx.color(key.account);
         let all = sources(&self.data, cx.ws);
+        let generation = self.generation;
         let mut actions: Vec<Action> = Vec::new();
         ui.add_space(12.0);
         // The card: rounded, outlined, on the second panel colour, as wide as 860 at most.
@@ -148,8 +188,19 @@ impl Pim {
             };
             let Some(ev) = main_event(&r.invitation).cloned() else { return };
             let method = r.invitation.method.unwrap_or(Method::Request);
-            let existing = self.data.get(&key.account).and_then(|d| d.events.iter().find(|e| e.uid == ev.uid && (ev.recurrence_id.is_none() || e.recurrence_id == ev.recurrence_id))).cloned();
+            let stored = self.data.get(&key.account).and_then(|d| trust::stored_for(&d.events, &ev)).cloned();
+            let existing = stored.as_ref().map(|s| as_stored(s, &ev));
             let i_organize = ev.organizer.as_ref().is_some_and(|o| o.is(&me));
+            // Whether it may change the calendar; refused, its buttons are off (R-2).
+            // `verdict.warnings` (a sender who isn't the organizer) is for the interface to say.
+            let verdict = trust::check(method, &ev, stored.as_ref(), Some(sender.as_str()));
+            let allowed = verdict.allowed();
+            let may_answer = verdict.answer_refusal().is_none();
+            // A cancellation shows the meeting as the calendar has it, not as the message says.
+            let shown = match (method, &existing) {
+                (Method::Cancel, Some(old)) => old.clone(),
+                _ => ev.clone(),
+            };
             let heading = match method {
                 Method::Request if existing.is_some() => tr("Meeting update"),
                 Method::Request => tr("Meeting invitation"),
@@ -163,28 +214,28 @@ impl Pim {
             Frame::new().inner_margin(Margin::same(18)).show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
-                    let first_day = if ev.all_day { ev.start.div_euclid(86_400) } else { time::local_day(ev.start) };
+                    let first_day = if shown.all_day { shown.start.div_euclid(86_400) } else { time::local_day(shown.start) };
                     day_tile(ui, first_day, my_color);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(look::caps(heading).color(t::accent_text()));
-                        ui.add(egui::Label::new(RichText::new(if ev.title.is_empty() { tr("(no title)") } else { ev.title.as_str() }).font(fonts::semibold(16.0)).color(t::text())).wrap());
+                        ui.add(egui::Label::new(RichText::new(if shown.title.is_empty() { tr("(no title)") } else { shown.title.as_str() }).font(fonts::semibold(16.0)).color(t::text())).wrap());
                         ui.add_space(4.0);
                         egui::Grid::new(("mailalm-invitation-facts", &key.folder, key.uid, index)).num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
-                            let mut when = time::span(ev.start, ev.end, ev.all_day);
-                            if let Some(rule) = &ev.recurrence {
+                            let mut when = time::span(shown.start, shown.end, shown.all_day);
+                            if let Some(rule) = &shown.recurrence {
                                 when = format!("{when} · {}", repeat_text(rule));
                             }
                             fact(ui, tr("When"));
                             ui.add(egui::Label::new(RichText::new(when).font(fonts::semibold(13.0)).color(t::text())).wrap());
                             ui.end_row();
-                            let online = ev.online.as_ref().map(|o| o.url.clone()).filter(|u| !u.is_empty()).and_then(|u| link_domain(&u).map(|d| (u, d)));
-                            if !ev.location.is_empty() || online.is_some() {
+                            let online = shown.online.as_ref().map(|o| o.url.clone()).filter(|u| !u.is_empty()).and_then(|u| link_domain(&u).map(|d| (u, d)));
+                            if !shown.location.is_empty() || online.is_some() {
                                 fact(ui, tr("Where"));
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    if !ev.location.is_empty() {
-                                        ui.label(RichText::new(&ev.location).size(13.0).color(t::text()));
+                                    if !shown.location.is_empty() {
+                                        ui.label(RichText::new(&shown.location).size(13.0).color(t::text()));
                                     }
                                     if let Some((url, domain)) = &online {
                                         let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -197,15 +248,15 @@ impl Pim {
                                 });
                                 ui.end_row();
                             }
-                            if let Some(o) = &ev.organizer {
+                            if let Some(o) = &shown.organizer {
                                 fact(ui, tr("Organizer"));
                                 ui.add(egui::Label::new(RichText::new(if o.name.is_empty() { o.email.clone() } else { format!("{} <{}>", o.name, o.email) }).size(13.0)).wrap());
                                 ui.end_row();
                             }
-                            if !ev.attendees.is_empty() {
-                                let names: Vec<String> = ev.attendees.iter().take(6).map(|a| if a.name.is_empty() { a.email.clone() } else { a.name.clone() }).collect();
-                                let mut guests = if ev.attendees.len() > 6 { trf!("{names} and {count} more", names = names.join(", "), count = ev.attendees.len() - 6) } else { names.join(", ") };
-                                let accepted = ev.attendees.iter().filter(|a| a.response == Response::Accepted).count();
+                            if !shown.attendees.is_empty() {
+                                let names: Vec<String> = shown.attendees.iter().take(6).map(|a| if a.name.is_empty() { a.email.clone() } else { a.name.clone() }).collect();
+                                let mut guests = if shown.attendees.len() > 6 { trf!("{names} and {count} more", names = names.join(", "), count = shown.attendees.len() - 6) } else { names.join(", ") };
+                                let accepted = shown.attendees.iter().filter(|a| a.response == Response::Accepted).count();
                                 if accepted > 0 {
                                     guests = trf!("{guests} · {count} accepted", guests = guests, count = accepted);
                                 }
@@ -214,7 +265,7 @@ impl Pim {
                                 ui.end_row();
                             }
                             fact(ui, tr("Shows as"));
-                            ui.label(RichText::new(busy_label(ev.busy)).size(13.0));
+                            ui.label(RichText::new(busy_label(shown.busy)).size(13.0));
                             ui.end_row();
                         });
                     });
@@ -242,8 +293,16 @@ impl Pim {
 
             // Clashes with every calendar of every account, and the hours around it.
             if matches!(method, Method::Request | Method::Counter) {
-                let (a, b) = if ev.all_day { (time::day_start(ev.start.div_euclid(86_400)), time::day_start(ev.end.div_euclid(86_400))) } else { (ev.start, ev.end) };
-                let clashes = mailalm_engine::agenda::clashes(&all, a, b, &ev.uid, &TzRules);
+                if r.seen.as_ref().is_some_and(|s| s.generation != generation) {
+                    r.seen = None;
+                }
+                let seen = r.seen.get_or_insert_with(|| {
+                    let (a, b) = if ev.all_day { (time::day_start(ev.start.div_euclid(86_400)), time::day_start(ev.end.div_euclid(86_400))) } else { (ev.start, ev.end) };
+                    // An invitation lasting for ages is looked at for its first year.
+                    let b = b.min(a.saturating_add(MAX_CLASH_SPAN));
+                    Seen { generation, clashes: clashes(&all, a, b, &ev.uid, &TzRules), rows: if ev.all_day { Vec::new() } else { timeline_rows(&all, &ev) } }
+                });
+                let clashes = &seen.clashes;
                 if clashes.is_empty() {
                     band(ui, t::ok_bg(), None, |ui| {
                         notice_line(ui, Icon::CheckCircle, tr("No clash in your calendars, all accounts."), t::ok(), true);
@@ -261,7 +320,7 @@ impl Pim {
                 }
                 if !ev.all_day {
                     Frame::new().inner_margin(Margin { left: 18, right: 18, top: 14, bottom: 4 }).show(ui, |ui| {
-                        timeline(ui, cx, &all, &ev, my_color);
+                        timeline(ui, cx, &seen.rows, &ev, my_color);
                     });
                 }
             }
@@ -282,7 +341,7 @@ impl Pim {
                             ui.add_space(4.0);
                         }
                         if existing.is_some() && matches!(provider, Some(Provider::Imap(_))) {
-                            if look::outline(ui, true, Some(Icon::Refresh), tr("Apply the update to my calendar")).clicked() {
+                            if look::outline(ui, allowed, Some(Icon::Refresh), tr("Apply the update to my calendar")).clicked() {
                                 actions.push(Action::Apply(Method::Request));
                             }
                             ui.add_space(6.0);
@@ -293,16 +352,16 @@ impl Pim {
                         // Accept, Tentative, Decline, Propose a new time.
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            if look::add(ui, true, vec2(14.0, 8.0), Button::new((look::icon(Icon::Check, 15.0, t::on_accent()), RichText::new(tr("Accept")).font(fonts::semibold(13.0)).color(t::on_accent()))).fill(t::accent()).corner_radius(8)).clicked() {
+                            if look::add(ui, may_answer, vec2(14.0, 8.0), Button::new((look::icon(Icon::Check, 15.0, t::on_accent()), RichText::new(tr("Accept")).font(fonts::semibold(13.0)).color(t::on_accent()))).fill(t::accent()).corner_radius(8)).clicked() {
                                 actions.push(Action::Respond(Response::Accepted, None));
                             }
-                            if look::raised(ui, true, Some(Icon::Help), tr("Tentative")).clicked() {
+                            if look::raised(ui, may_answer, Some(Icon::Help), tr("Tentative")).clicked() {
                                 actions.push(Action::Respond(Response::Tentative, None));
                             }
-                            if look::raised(ui, true, Some(Icon::Close), tr("Decline")).clicked() {
+                            if look::raised(ui, may_answer, Some(Icon::Close), tr("Decline")).clicked() {
                                 actions.push(Action::Respond(Response::Declined, None));
                             }
-                            if look::raised(ui, true, Some(Icon::Clock), tr("Propose a new time")).clicked() {
+                            if look::raised(ui, may_answer, Some(Icon::Clock), tr("Propose a new time")).clicked() {
                                 r.proposing = !r.proposing;
                             }
                         });
@@ -326,7 +385,7 @@ impl Pim {
                                     ui.add(look::field(&mut r.proposal_start).desired_width(64.0));
                                     ui.label(tr("to"));
                                     ui.add(look::field(&mut r.proposal_end).desired_width(64.0));
-                                    if look::primary(ui, true, Some(Icon::Send), tr("Send the proposal")).clicked() {
+                                    if look::primary(ui, may_answer, Some(Icon::Send), tr("Send the proposal")).clicked() {
                                         match proposal(&r.proposal_date, &r.proposal_start, &r.proposal_end) {
                                             Some(p) => actions.push(Action::Respond(Response::Tentative, Some(p))),
                                             None => r.problem = Some(tr("Write the day as 2026-11-25 and the times as 14:00, the end after the start.").to_owned()),
@@ -342,7 +401,7 @@ impl Pim {
                     }
                     Method::Cancel => match &existing {
                         Some(_) if !r.confirm => {
-                            if look::outline(ui, true, Some(Icon::Trash), tr("Remove it from my calendar…")).clicked() {
+                            if look::outline(ui, allowed, Some(Icon::Trash), tr("Remove it from my calendar…")).clicked() {
                                 r.confirm = true;
                             }
                         }
@@ -350,7 +409,7 @@ impl Pim {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(RichText::new(tr("Remove this meeting from your calendar?")).color(t::warn()));
-                                if look::primary(ui, true, Some(Icon::Trash), tr("Remove")).clicked() {
+                                if look::primary(ui, allowed, Some(Icon::Trash), tr("Remove")).clicked() {
                                     actions.push(Action::Apply(Method::Cancel));
                                 }
                                 if look::outline(ui, true, None, tr("Keep it")).clicked() {
@@ -363,7 +422,8 @@ impl Pim {
                         }
                     },
                     Method::Reply => {
-                        for a in ev.attendees.iter().take(10) {
+                        // The sender's own answer alone: it answers for no one else.
+                        for a in ev.attendees.iter().filter(|a| a.is(&sender)).take(10) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 look::dot(ui, response_color(a.response), 7.0);
@@ -373,7 +433,7 @@ impl Pim {
                         match (&existing, provider) {
                             (Some(e), Some(Provider::Imap(_))) if e.is_organizer => {
                                 ui.add_space(6.0);
-                                if look::primary(ui, true, Some(Icon::Check), tr("Record the answer in my calendar")).clicked() {
+                                if look::primary(ui, allowed, Some(Icon::Check), tr("Record the answer in my calendar")).clicked() {
                                     actions.push(Action::Apply(Method::Reply));
                                 }
                             }
@@ -400,7 +460,14 @@ impl Pim {
             match a {
                 Action::Respond(answer, proposal) => {
                     let command = PimCommand::Respond { event: Box::new(ev.clone()), answer, send: r.send || proposal.is_some(), comment: r.comment.clone(), proposal };
-                    r.done = Some(if cx.send(key.account, command) {
+                    let sent = cx.send(key.account, command);
+                    // An IMAP calendar keeps the series' changed occurrences the invitation
+                    // carries beside it (CAL-5).
+                    let moved: Vec<CalendarEvent> = r.invitation.events.iter().filter(|e| e.uid == ev.uid && e.recurrence_id.is_some() && e.recurrence_id != ev.recurrence_id).cloned().collect();
+                    if sent && answer != Response::Declined && !moved.is_empty() && matches!(provider, Some(Provider::Imap(_))) {
+                        cx.send(key.account, PimCommand::ApplyInvitation { method: Method::Request, events: moved, sender: sender.clone() });
+                    }
+                    r.done = Some(if sent {
                         match (proposal, r.send) {
                             (Some(_), _) => tr("Your proposal is being sent to the organizer.").to_owned(),
                             (None, true) => trf!("Your answer ({response}) is being sent to the organizer.", response = response_label(answer)),
@@ -412,7 +479,7 @@ impl Pim {
                 }
                 Action::Apply(method) => {
                     let events = r.invitation.events.clone();
-                    r.done = Some(if cx.send(key.account, PimCommand::ApplyInvitation { method, events }) { tr("Your calendar is being updated.").to_owned() } else { tr("The account is not running: nothing was done.").to_owned() });
+                    r.done = Some(if cx.send(key.account, PimCommand::ApplyInvitation { method, events, sender: sender.clone() }) { tr("Your calendar is being updated.").to_owned() } else { tr("The account is not running: nothing was done.").to_owned() });
                 }
                 Action::Open(url) => opened = Some(open_link(&url)),
             }
@@ -478,13 +545,9 @@ fn notice_line(ui: &mut Ui, icon: Icon, text: &str, color: Color32, strong: bool
 
 /// The hours around the invitation: its own row (dashed: not in the calendar), then each
 /// account's row with what takes its time then, in the account's colour.
-fn timeline(ui: &mut Ui, cx: &Ctx<'_>, all: &[Source<'_>], ev: &CalendarEvent, color: Color32) {
-    let hours = 5i64;
-    let day = time::local_day(ev.start);
-    let start_hour = (time::local(ev.start) - day * 86_400).div_euclid(3600);
-    let first = (start_hour - 2).clamp(0, 24 - hours);
-    let from_local = day * 86_400 + first * 3600;
-    let (from, to) = (time::utc_of_local(from_local), time::utc_of_local(from_local + hours * 3600));
+fn timeline(ui: &mut Ui, cx: &Ctx<'_>, taken: &[(AccountId, Vec<(i64, i64, String)>)], ev: &CalendarEvent, color: Color32) {
+    let hours = TIMELINE_HOURS;
+    let (first, from_local) = timeline_hours(ev);
     let name_w = 150.0;
     let width = ui.available_width();
     let grid_w = (width - name_w).max(120.0);
@@ -497,12 +560,9 @@ fn timeline(ui: &mut Ui, cx: &Ctx<'_>, all: &[Source<'_>], ev: &CalendarEvent, c
     }
     let title = if ev.title.is_empty() { tr("(no title)").to_owned() } else { ev.title.clone() };
     let mut rows: Vec<(String, Color32, Vec<(i64, i64, String)>, bool)> = vec![(tr("This invitation").to_owned(), color, vec![(ev.start, ev.end, title)], true)];
-    for s in all {
-        let blocks = mailalm_engine::agenda::clashes(std::slice::from_ref(s), from, to, &ev.uid, &TzRules)
-            .into_iter()
-            .map(|c| (c.start, c.end, if c.title.is_empty() { tr("Busy").to_owned() } else { c.title }))
-            .collect();
-        rows.push((cx.name(s.account), cx.color(s.account), blocks, false));
+    for (account, blocks) in taken {
+        let blocks = blocks.iter().map(|(a, b, title)| (*a, *b, if title.is_empty() { tr("Busy").to_owned() } else { title.clone() })).collect();
+        rows.push((cx.name(*account), cx.color(*account), blocks, false));
     }
     for (label, c, blocks, ghost) in rows {
         ui.add_space(6.0);
@@ -526,6 +586,21 @@ fn timeline(ui: &mut Ui, cx: &Ctx<'_>, all: &[Source<'_>], ev: &CalendarEvent, c
             look::text_cut(&p.with_clip_rect(block), pos2(block.left() + 6.0, block.center().y), Align2::LEFT_CENTER, &text, fonts::regular(11.0), t::text(), block.width() - 8.0);
         }
     }
+}
+
+/// The timeline's first hour around the invitation's start, and that hour as a local time.
+fn timeline_hours(ev: &CalendarEvent) -> (i64, i64) {
+    let day = time::local_day(ev.start);
+    let start_hour = (time::local(ev.start) - day * 86_400).div_euclid(3600);
+    let first = (start_hour - 2).clamp(0, 24 - TIMELINE_HOURS);
+    (first, day * 86_400 + first * 3600)
+}
+
+/// What each account's calendars take in the timeline's hours.
+fn timeline_rows(all: &[Source<'_>], ev: &CalendarEvent) -> Vec<(AccountId, Vec<(i64, i64, String)>)> {
+    let (_, from_local) = timeline_hours(ev);
+    let (from, to) = (time::utc_of_local(from_local), time::utc_of_local(from_local + TIMELINE_HOURS * 3600));
+    all.iter().map(|s| (s.account, clashes(std::slice::from_ref(s), from, to, &ev.uid, &TzRules).into_iter().map(|c| (c.start, c.end, c.title)).collect())).collect()
 }
 
 /// A time proposed: a day and two times, here; `None` when one isn't one, or it ends first.

@@ -66,7 +66,8 @@ impl PimWorker for Outlook {
     }
 
     fn events_in(&mut self, calendar: &Calendar, from: i64, to: i64) -> Result<Vec<CalendarEvent>, NetError> {
-        self.call(|c| c.events(&calendar.id, from, to))
+        let zones = Arc::clone(&self.zones);
+        self.call(|c| c.events(&calendar.id, from, to, &*zones))
     }
 
     fn create_event(&mut self, event: &CalendarEvent) -> Result<CalendarEvent, NetError> {
@@ -89,6 +90,14 @@ impl PimWorker for Outlook {
         self.call(|c| c.respond(&event.remote.id, answer, send, comment, proposal))
     }
 
+    fn copy_invitation(&mut self, event: &CalendarEvent) -> Result<CalendarEvent, NetError> {
+        // Graph takes no UID nor organizer, and invites any guest given: the meeting goes in as
+        // the user's own event, without its guests.
+        let own = CalendarEvent { organizer: None, attendees: Vec::new(), is_organizer: true, ..event.clone() };
+        let zones = Arc::clone(&self.zones);
+        self.call(|c| c.create_event(&own.calendar, &own, &*zones))
+    }
+
     fn send_mail(&mut self, message: &Outgoing) -> Result<(), NetError> {
         let (raw, _) = mailalm_mime::build_for_api(message).map_err(NetError::Invalid)?;
         self.call(|c| c.send_mime(&raw))
@@ -99,15 +108,18 @@ impl PimWorker for Outlook {
     }
 
     fn tasks(&mut self, list: &str) -> Result<Vec<Task>, NetError> {
-        self.call(|c| c.tasks(list))
+        let zones = Arc::clone(&self.zones);
+        self.call(|c| c.tasks(list, &*zones))
     }
 
     fn create_task(&mut self, task: &Task) -> Result<Task, NetError> {
-        self.call(|c| c.create_task(&task.list, task))
+        let zones = Arc::clone(&self.zones);
+        self.call(|c| c.create_task(&task.list, task, &*zones))
     }
 
     fn update_task(&mut self, task: &Task) -> Result<Task, NetError> {
-        self.call(|c| c.update_task(task))
+        let zones = Arc::clone(&self.zones);
+        self.call(|c| c.update_task(task, &*zones))
     }
 
     fn delete_task(&mut self, task: &Task) -> Result<(), NetError> {

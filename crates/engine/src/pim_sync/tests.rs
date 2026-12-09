@@ -117,6 +117,11 @@ impl PimWorker for Fake {
         self.calls.push(format!("respond {} {} {send}", event.remote.id, answer.partstat()));
         Ok(())
     }
+    fn copy_invitation(&mut self, event: &CalendarEvent) -> Result<CalendarEvent, NetError> {
+        self.made += 1;
+        self.calls.push(format!("copy {} {} {}", event.uid, event.calendar, event.my_response.map(|r| r.partstat()).unwrap_or("")));
+        Ok(CalendarEvent { remote: Remote::new(&format!("C{}", self.made), "v1"), ..event.clone() })
+    }
     fn send_mail(&mut self, message: &Outgoing) -> Result<(), NetError> {
         self.calls.push(format!("mail {} {}", message.to.first().map(|p| p.address.as_str()).unwrap_or(""), message.calendar.as_ref().map(|c| c.method.as_str()).unwrap_or("")));
         Ok(())
@@ -233,7 +238,15 @@ fn an_answer_to_an_invitation_the_calendar_lacks_goes_by_mail() {
         ..CalendarEvent::default()
     };
     handle(&mut w, PimCommand::Respond { event: Box::new(invitation.clone()), answer: Response::Accepted, send: true, comment: String::new(), proposal: None });
-    assert_eq!(w.calls, ["mail ann@gmail.example REPLY"]);
+    // Accepted, it is put in the calendar too, telling no one (CAL-4).
+    assert_eq!(w.calls, ["mail ann@gmail.example REPLY", "copy abc@google.com primary ACCEPTED"]);
+    assert_eq!(w.store.events("primary").iter().map(|e| e.remote.id.as_str()).collect::<Vec<_>>(), ["C1"]);
+    assert!(w.store.pim_pending().is_empty());
+    // Declined without telling the organizer: nothing to do.
+    w.store.save_events("primary", &[]).expect("events");
+    w.calls.clear();
+    handle(&mut w, PimCommand::Respond { event: Box::new(invitation.clone()), answer: Response::Declined, send: false, comment: String::new(), proposal: None });
+    assert!(w.calls.is_empty() && w.store.events("primary").is_empty(), "{:?}", w.calls);
 
     // In the calendar: answered there, by its id.
     let cached = CalendarEvent { calendar: "primary".into(), remote: Remote::new("G7", ""), my_response: Some(Response::NeedsAction), ..invitation.clone() };
@@ -247,13 +260,36 @@ fn an_answer_to_an_invitation_the_calendar_lacks_goes_by_mail() {
 #[test]
 fn a_cancellation_removes_the_event_without_telling_the_guests() {
     let mut w = Fake::new("cancel");
-    let e = CalendarEvent { uid: "abc@google.com".into(), calendar: "primary".into(), remote: Remote::new("G7", ""), start: 1, end: 2, ..CalendarEvent::default() };
+    let organizer = Some(Attendee::new("ann@gmail.example", "Ann"));
+    let e = CalendarEvent { uid: "abc@google.com".into(), calendar: "primary".into(), remote: Remote::new("G7", ""), start: 1, end: 2, organizer, ..CalendarEvent::default() };
     w.store.save_events("primary", std::slice::from_ref(&e)).expect("events");
     w.online = true;
     let cancelled = CalendarEvent { remote: Remote::default(), calendar: String::new(), ..e };
-    handle(&mut w, PimCommand::ApplyInvitation { method: Method::Cancel, events: vec![cancelled] });
+    // Not from the organizer the calendar has: nothing happens (R-2).
+    let forged = CalendarEvent { organizer: Some(Attendee::new("eve@elsewhere.example", "")), ..cancelled.clone() };
+    handle(&mut w, PimCommand::ApplyInvitation { method: Method::Cancel, events: vec![forged], sender: "eve@elsewhere.example".into() });
+    assert_eq!(w.store.events("primary").len(), 1);
+    assert!(w.calls.is_empty() && w.errors().iter().any(|t| t.contains("organizer")), "{:?} {:?}", w.calls, w.errors());
+    handle(&mut w, PimCommand::ApplyInvitation { method: Method::Cancel, events: vec![cancelled], sender: "ann@gmail.example".into() });
     assert!(w.store.events("primary").is_empty());
     assert_eq!(w.calls, ["delete G7 false"]);
+}
+
+/// A meeting the user organizes is never cancelled nor answered for by a message received, even
+/// one naming the user's own address (R-2).
+#[test]
+fn a_meeting_the_user_organizes_is_theirs_alone() {
+    let mut w = Fake::new("mine");
+    let me = Some(Attendee::new("me@gmail.example", ""));
+    let e = CalendarEvent { uid: "mine@google.com".into(), calendar: "primary".into(), remote: Remote::new("G8", ""), start: 1, end: 2, organizer: me, is_organizer: true, ..CalendarEvent::default() };
+    w.store.save_events("primary", std::slice::from_ref(&e)).expect("events");
+    w.online = true;
+    let cancelled = CalendarEvent { remote: Remote::default(), calendar: String::new(), is_organizer: false, ..e };
+    handle(&mut w, PimCommand::ApplyInvitation { method: Method::Cancel, events: vec![cancelled.clone()], sender: "me@gmail.example".into() });
+    handle(&mut w, PimCommand::Respond { event: Box::new(cancelled), answer: Response::Declined, send: true, comment: String::new(), proposal: None });
+    assert_eq!(w.store.events("primary").len(), 1);
+    assert!(w.calls.is_empty(), "{:?}", w.calls);
+    assert_eq!(w.errors().len(), 2, "{:?}", w.errors());
 }
 
 #[test]

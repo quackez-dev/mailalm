@@ -144,7 +144,7 @@ impl GoogleClient {
     /// The events of a calendar that overlap `[from, to)` (UTC seconds), each occurrence of a
     /// series on its own (`singleEvents=true`), in order, through every page, at most
     /// [`MAX_EVENTS`].
-    pub fn events(&mut self, calendar_id: &str, from: i64, to: i64) -> Result<Vec<Event>> {
+    pub fn events(&mut self, calendar_id: &str, from: i64, to: i64, zones: &dyn ZoneRules) -> Result<Vec<Event>> {
         let id = checked(calendar_id, "a calendar")?;
         if to <= from || to.saturating_sub(from) > MAX_WINDOW {
             return Err(NetError::Invalid("not a window of events Google Calendar gives".into()));
@@ -157,13 +157,13 @@ impl GoogleClient {
             date_time_text(to)
         );
         let items = self.pages(Api::Calendar, &first, "items", MAX_EVENTS)?;
-        Ok(items.iter().filter(|v| !convert::is_working_location(v)).filter_map(|v| convert::event_of(v, id)).filter(|e| e.status != EventStatus::Cancelled).collect())
+        Ok(items.iter().filter(|v| !convert::is_working_location(v)).filter_map(|v| convert::event_of(v, id, zones)).filter(|e| e.status != EventStatus::Cancelled).collect())
     }
 
     /// What changed in a calendar since `token` (from the last sync); `None`: everything, from
     /// the start (series with their rules, and their changed or cancelled occurrences). A token
     /// Google no longer knows (410) is [`NetError::Resync`]: start again with `None`.
-    pub fn sync_events(&mut self, calendar_id: &str, token: Option<&str>) -> Result<EventSync> {
+    pub fn sync_events(&mut self, calendar_id: &str, token: Option<&str>, zones: &dyn ZoneRules) -> Result<EventSync> {
         let id = checked(calendar_id, "a calendar")?;
         let mut url = format!("{}/calendars/{}/events?maxResults=2500", self.base(Api::Calendar), http::pct(id));
         if let Some(t) = token {
@@ -187,7 +187,7 @@ impl GoogleClient {
             self.checked(&resp)?;
             let v = json_of(&resp)?;
             for item in list(&v, "items")? {
-                let Some(e) = convert::event_of(item, id) else { continue };
+                let Some(e) = convert::event_of(item, id, zones) else { continue };
                 // A deleted event; a cancelled occurrence stays, it takes its place in the series.
                 // A working place ("Office") is never kept: as a deleted one, it goes if it was.
                 if convert::is_working_location(item) || (e.status == EventStatus::Cancelled && e.series.is_none()) {
@@ -212,7 +212,7 @@ impl GoogleClient {
     }
 
     /// One event; `Ok(None)` when it is gone (404, 410).
-    pub fn event(&mut self, calendar_id: &str, event_id: &str) -> Result<Option<Event>> {
+    pub fn event(&mut self, calendar_id: &str, event_id: &str, zones: &dyn ZoneRules) -> Result<Option<Event>> {
         let cal = checked(calendar_id, "a calendar")?;
         let id = checked(event_id, "an event")?;
         let url = format!("{}/calendars/{}/events/{}", self.base(Api::Calendar), http::pct(cal), http::pct(id));
@@ -221,7 +221,7 @@ impl GoogleClient {
             return Ok(None);
         }
         self.checked(&resp)?;
-        convert::event_of(&json_of(&resp)?, cal).map(Some).ok_or_else(|| NetError::Protocol("Google Calendar sent an event that isn't one".into()))
+        convert::event_of(&json_of(&resp)?, cal, zones).map(Some).ok_or_else(|| NetError::Protocol("Google Calendar sent an event that isn't one".into()))
     }
 
     /// Make an event in a calendar; Google invites its guests (`sendUpdates=all`). A Meet link is
@@ -234,7 +234,19 @@ impl GoogleClient {
         let url = format!("{}/calendars/{}/events?conferenceDataVersion=1&sendUpdates=all", self.base(Api::Calendar), http::pct(&cal));
         let resp = self.exchange(Api::Calendar, json_request("POST", &url, &body)?, true, false).map_err(|f| self.hide(f.error))?;
         self.checked(&resp)?;
-        convert::event_of(&json_of(&resp)?, &cal).ok_or_else(|| NetError::Protocol("Google Calendar made the event but sent it back unreadable".into()))
+        convert::event_of(&json_of(&resp)?, &cal, zones).ok_or_else(|| NetError::Protocol("Google Calendar made the event but sent it back unreadable".into()))
+    }
+
+    /// Put a meeting the user was invited to by mail in a calendar (`events.import`: a private
+    /// copy, under its UID and organizer, its guests with their answers); no one hears of it.
+    /// Not sent again once it may have been acted on (CAL-4).
+    pub fn import_event(&mut self, calendar_id: &str, event: &Event, zones: &dyn ZoneRules) -> Result<Event> {
+        let cal = checked(calendar_id, "a calendar")?.to_string();
+        let body = convert::import_json(event, zones)?;
+        let url = format!("{}/calendars/{}/events/import?conferenceDataVersion=0", self.base(Api::Calendar), http::pct(&cal));
+        let resp = self.exchange(Api::Calendar, json_request("POST", &url, &body)?, true, false).map_err(|f| self.hide(f.error))?;
+        self.checked(&resp)?;
+        convert::event_of(&json_of(&resp)?, &cal, zones).ok_or_else(|| NetError::Protocol("Google Calendar took the meeting in but sent it back unreadable".into()))
     }
 
     /// Change an event (`event.calendar`, `event.remote.id`); its guests hear of it. A series'
@@ -247,7 +259,7 @@ impl GoogleClient {
         let url = format!("{}/calendars/{}/events/{}?conferenceDataVersion=1&sendUpdates=all", self.base(Api::Calendar), http::pct(&cal), http::pct(&id));
         let resp = self.call(Api::Calendar, json_request("PATCH", &url, &body)?)?;
         self.checked(&resp)?;
-        convert::event_of(&json_of(&resp)?, &cal).ok_or_else(|| NetError::Protocol("Google Calendar changed the event but sent it back unreadable".into()))
+        convert::event_of(&json_of(&resp)?, &cal, zones).ok_or_else(|| NetError::Protocol("Google Calendar changed the event but sent it back unreadable".into()))
     }
 
     /// Delete an event (or one occurrence); with `notify`, its guests hear of it. One already
@@ -296,7 +308,9 @@ impl GoogleClient {
         }
         let updates = if send { "all" } else { "none" };
         let body = json!({"attendeesOmitted": true, "attendees": [entry]});
-        let resp = self.call(Api::Calendar, json_request("PATCH", &format!("{base}?sendUpdates={updates}"), &body)?)?;
+        // Sent once: with `send`, an answer sent twice is two mails to the organizer. Only an
+        // answer Google turned away unread (429, 503, a rate limit) goes again.
+        let resp = self.exchange(Api::Calendar, json_request("PATCH", &format!("{base}?sendUpdates={updates}"), &body)?, false, false).map_err(|f| self.hide(f.error))?;
         self.checked(&resp)
     }
 

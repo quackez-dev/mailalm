@@ -93,6 +93,11 @@ pub fn iana_of_windows(name: &str) -> Option<&'static str> {
     WINDOWS.iter().find(|(w, _)| w.eq_ignore_ascii_case(name)).map(|(_, iana)| *iana)
 }
 
+/// The table's IANA zones, in its order: the zones a zone a text alone defines is matched with.
+pub(crate) fn iana_names() -> impl Iterator<Item = &'static str> {
+    WINDOWS.iter().map(|(_, iana)| *iana)
+}
+
 /// IANA zones that follow the same rules as a Windows zone, though the table above names another
 /// city for it (CLDR's territory-specific ones, for the places MailALM's users most likely are).
 const ALIASES: [(&str, &str); 24] = [
