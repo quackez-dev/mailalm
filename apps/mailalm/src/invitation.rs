@@ -82,6 +82,24 @@ fn main_event(inv: &Invitation) -> Option<&CalendarEvent> {
     inv.events.iter().find(|e| e.recurrence_id.is_none()).or_else(|| inv.events.first())
 }
 
+/// The calendar's version of what `ev` is about, from `stored` ([`trust::stored_for`]): the same
+/// event, else, for an occurrence the calendar keeps in its series, that occurrence as the series
+/// has it (CAL-5).
+fn as_stored(stored: &CalendarEvent, ev: &CalendarEvent) -> CalendarEvent {
+    match (ev.recurrence_id, stored.recurrence_id) {
+        (Some(at), None) => CalendarEvent {
+            start: at,
+            end: at.saturating_add(stored.duration()),
+            recurrence: None,
+            exdates: Vec::new(),
+            rdates: Vec::new(),
+            recurrence_id: Some(at),
+            ..stored.clone()
+        },
+        _ => stored.clone(),
+    }
+}
+
 /// What a calendar's update changes, in words.
 fn changes(old: &CalendarEvent, new: &CalendarEvent) -> Vec<String> {
     let mut out = Vec::new();
@@ -151,11 +169,11 @@ impl Pim {
             };
             let Some(ev) = main_event(&r.invitation).cloned() else { return };
             let method = r.invitation.method.unwrap_or(Method::Request);
-            let existing = self.data.get(&key.account).and_then(|d| d.events.iter().find(|e| e.uid == ev.uid && (ev.recurrence_id.is_none() || e.recurrence_id == ev.recurrence_id))).cloned();
+            let stored = self.data.get(&key.account).and_then(|d| trust::stored_for(&d.events, &ev)).cloned();
+            let existing = stored.as_ref().map(|s| as_stored(s, &ev));
             let i_organize = ev.organizer.as_ref().is_some_and(|o| o.is(&me));
             // Whether it may change the calendar; refused, its buttons are off (R-2).
             // `verdict.warnings` (a sender who isn't the organizer) is for the interface to say.
-            let stored = self.data.get(&key.account).and_then(|d| trust::stored_for(&d.events, &ev)).cloned();
             let verdict = trust::check(method, &ev, stored.as_ref(), Some(sender.as_str()));
             let allowed = verdict.allowed();
             let may_answer = verdict.answer_refusal().is_none();
@@ -415,7 +433,14 @@ impl Pim {
             match a {
                 Action::Respond(answer, proposal) => {
                     let command = PimCommand::Respond { event: Box::new(ev.clone()), answer, send: r.send || proposal.is_some(), comment: r.comment.clone(), proposal };
-                    r.done = Some(if cx.send(key.account, command) {
+                    let sent = cx.send(key.account, command);
+                    // An IMAP calendar keeps the series' changed occurrences the invitation
+                    // carries beside it (CAL-5).
+                    let moved: Vec<CalendarEvent> = r.invitation.events.iter().filter(|e| e.uid == ev.uid && e.recurrence_id.is_some() && e.recurrence_id != ev.recurrence_id).cloned().collect();
+                    if sent && answer != Response::Declined && !moved.is_empty() && matches!(provider, Some(Provider::Imap(_))) {
+                        cx.send(key.account, PimCommand::ApplyInvitation { method: Method::Request, events: moved, sender: sender.clone() });
+                    }
+                    r.done = Some(if sent {
                         match (proposal, r.send) {
                             (Some(_), _) => tr("Your proposal is being sent to the organizer.").to_owned(),
                             (None, true) => trf!("Your answer ({response}) is being sent to the organizer.", response = response_label(answer)),

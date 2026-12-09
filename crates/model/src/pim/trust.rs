@@ -79,7 +79,7 @@ pub fn stored_for<'a>(events: &'a [Event], received: &Event) -> Option<&'a Event
 ///
 /// An invitation not in the calendar yet may be answered whoever sent it. An update or a
 /// cancellation of one it has is taken from the organizer it has alone, never for a meeting
-/// the user organizes, never with a lower `SEQUENCE`. A guest's answer (or proposal) is taken
+/// the user organizes, never with a lower `SEQUENCE` than the same event's. A guest's answer (or proposal) is taken
 /// only in a meeting the user organizes, from a guest of it, for that guest.
 pub fn check(method: Method, received: &Event, stored: Option<&Event>, sender: Option<&str>) -> Verdict {
     let mut warnings = Vec::new();
@@ -104,7 +104,8 @@ pub fn check(method: Method, received: &Event, stored: Option<&Event>, sender: O
                 None => None,
                 Some(s) if s.is_organizer => Some(Refusal::YouOrganize),
                 Some(s) if !same_organizer(s, received) => Some(Refusal::NotTheOrganizer),
-                Some(s) if received.sequence < s.sequence => Some(Refusal::Outdated),
+                // A sequence counts for its own event: an occurrence's isn't its series'.
+                Some(s) if s.recurrence_id == received.recurrence_id && received.sequence < s.sequence => Some(Refusal::Outdated),
                 Some(_) => None,
             }
         }

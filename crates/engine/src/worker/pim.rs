@@ -80,6 +80,12 @@ fn respond(store: &Store, invitation: &CalendarEvent, answer: Response, me: &str
     let existing = events.iter().find(|x| x.uid == invitation.uid && x.recurrence_id == invitation.recurrence_id).cloned();
     if answer == Response::Declined {
         events.retain(|x| !(x.uid == invitation.uid && (invitation.recurrence_id.is_none() || x.recurrence_id == invitation.recurrence_id)));
+        // One occurrence declined: taken out of its series too (CAL-5).
+        if let Some(at) = invitation.recurrence_id {
+            for x in events.iter_mut().filter(|x| x.uid == invitation.uid && x.recurrence_id.is_none() && !x.exdates.contains(&at)) {
+                x.exdates.push(at);
+            }
+        }
     } else {
         let mut e = match existing {
             // An update answered (a higher sequence): its new details, the user's reminders kept
@@ -127,6 +133,13 @@ fn apply_invitation(store: &Store, method: Method, received: &[CalendarEvent], s
                 let before = events.len();
                 events.retain(|x| !matches(x));
                 changed += before - events.len();
+                // One occurrence cancelled: taken out of its series too (CAL-5).
+                if let Some(at) = r.recurrence_id {
+                    for x in events.iter_mut().filter(|x| x.uid == r.uid && x.recurrence_id.is_none() && !x.exdates.contains(&at)) {
+                        x.exdates.push(at);
+                        changed += 1;
+                    }
+                }
             }
             Method::Reply => {
                 // The answer of the guest who sent it, alone, in the meeting the user organizes.
@@ -145,6 +158,13 @@ fn apply_invitation(store: &Store, method: Method, received: &[CalendarEvent], s
                     let answer = x.my_response;
                     let reminders = x.reminders.clone();
                     *x = CalendarEvent { calendar: LOCAL.into(), remote: Remote::default(), my_response: answer, is_organizer: false, reminders, ..r.clone() };
+                    changed += 1;
+                } else if r.recurrence_id.is_some()
+                    && let Some(series) = events.iter().find(|x| x.uid == r.uid && x.recurrence_id.is_none()).cloned()
+                {
+                    // A changed occurrence of a series the calendar has: kept beside it, with the
+                    // series' answer and reminders (CAL-5).
+                    events.push(CalendarEvent { calendar: LOCAL.into(), remote: Remote::default(), my_response: series.my_response, is_organizer: false, reminders: series.reminders, ..r.clone() });
                     changed += 1;
                 }
             }
@@ -381,6 +401,33 @@ mod tests {
         assert_eq!(apply_invitation(&s, Method::Reply, std::slice::from_ref(&answer), "eve@elsewhere.example"), (0, Some(Refusal::NotFromTheGuest)));
         assert_eq!(apply_invitation(&s, Method::Reply, &[answer], "zoe@studio.example"), (1, None));
         assert_eq!(s.events(LOCAL)[0].attendee("zoe@studio.example").map(|a| a.response), Some(Response::Accepted));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A series' changed occurrence is kept beside it; one occurrence cancelled or declined is
+    /// taken out of it (CAL-5).
+    #[test]
+    fn one_occurrence_of_a_series_is_changed_or_taken_out() {
+        let (s, dir) = store("occurrences");
+        let week = 7 * 86_400;
+        let series = CalendarEvent { recurrence: mailalm_model::pim::Recurrence::parse("FREQ=WEEKLY;COUNT=5"), sequence: 2, ..invitation() };
+        respond(&s, &series, Response::Accepted, "me@videotron.ca").expect("answered");
+        // An occurrence moved an hour, sent with a lower sequence than the series'.
+        let first = series.start;
+        let moved = CalendarEvent { recurrence: None, recurrence_id: Some(first + week), start: first + week + 3600, end: first + week + 5400, sequence: 0, ..invitation() };
+        assert_eq!(apply_invitation(&s, Method::Request, std::slice::from_ref(&moved), "ann@gmail.example"), (1, None));
+        let e = s.events(LOCAL);
+        assert_eq!(e.len(), 2);
+        assert_eq!((e[1].recurrence_id, e[1].start, e[1].my_response, e[1].reminders.clone()), (Some(first + week), first + week + 3600, Some(Response::Accepted), vec![10]));
+        // That occurrence cancelled: gone, and out of the series.
+        let cancelled = CalendarEvent { recurrence: None, recurrence_id: Some(first + week), sequence: 1, ..invitation() };
+        assert_eq!(apply_invitation(&s, Method::Cancel, &[cancelled], "ann@gmail.example"), (2, None));
+        // Another declined: out of the series.
+        let third = CalendarEvent { recurrence: None, recurrence_id: Some(first + 2 * week), start: first + 2 * week, end: first + 2 * week + 1800, sequence: 2, ..invitation() };
+        respond(&s, &third, Response::Declined, "me@videotron.ca").expect("answered");
+        let e = s.events(LOCAL);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].exdates, vec![first + week, first + 2 * week]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
