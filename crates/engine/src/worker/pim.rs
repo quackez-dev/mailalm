@@ -81,7 +81,13 @@ fn respond(store: &Store, invitation: &CalendarEvent, answer: Response, me: &str
     if answer == Response::Declined {
         events.retain(|x| !(x.uid == invitation.uid && (invitation.recurrence_id.is_none() || x.recurrence_id == invitation.recurrence_id)));
     } else {
-        let mut e = existing.unwrap_or_else(|| invitation.clone());
+        let mut e = match existing {
+            // An update answered (a higher sequence): its new details, the user's reminders kept
+            // (CAL-3).
+            Some(old) if invitation.sequence > old.sequence => CalendarEvent { reminders: old.reminders, default_reminders: old.default_reminders, ..invitation.clone() },
+            Some(old) => old,
+            None => invitation.clone(),
+        };
         e.calendar = LOCAL.into();
         e.remote = Remote::default();
         e.is_organizer = false;
@@ -329,6 +335,17 @@ mod tests {
         assert_eq!(e[0].attendee("me@videotron.ca").map(|a| a.response), Some(Response::Tentative));
         respond(&s, &invitation(), Response::Accepted, "me@videotron.ca").expect("answered");
         assert_eq!(s.events(LOCAL).len(), 1, "the same event, answered again");
+        // An update answered: the calendar takes its new time, the user's reminders stay (CAL-3).
+        let mut kept = s.events(LOCAL);
+        kept[0].reminders = vec![30];
+        s.save_events(LOCAL, &kept).expect("events");
+        let moved = CalendarEvent { start: 1_795_603_600, end: 1_795_605_400, sequence: 1, ..invitation() };
+        respond(&s, &moved, Response::Accepted, "me@videotron.ca").expect("answered");
+        let e = s.events(LOCAL);
+        assert_eq!((e.len(), e[0].start, e[0].sequence, e[0].reminders.clone()), (1, 1_795_603_600, 1, vec![30]));
+        // The older invitation answered again leaves the update.
+        respond(&s, &invitation(), Response::Tentative, "me@videotron.ca").expect("answered");
+        assert_eq!((s.events(LOCAL)[0].start, s.events(LOCAL)[0].my_response), (1_795_603_600, Some(Response::Tentative)));
         respond(&s, &invitation(), Response::Declined, "me@videotron.ca").expect("answered");
         assert!(s.events(LOCAL).is_empty(), "declined later: taken out");
         let _ = std::fs::remove_dir_all(dir);
