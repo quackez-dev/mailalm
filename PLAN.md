@@ -158,7 +158,14 @@ Règles de reprise :
 - **Vue unifiée en option** : une section « Favoris » réunit les boîtes de réception, chaque message avec la
   pastille de couleur de son compte. Elle peut être désactivée.
 - À l'envoi, l'expéditeur est toujours affiché en clair, avec sa couleur. Une réponse part du compte qui a reçu le
-  message. Changer d'expéditeur demande une confirmation si le destinataire n'a jamais écrit à ce compte.
+  message. Changer d'expéditeur demande une confirmation si le destinataire n'a jamais écrit à ce compte
+  (« Send from another account? » : ancien et nouveau compte, le destinataire nommé ; « Garder » est le choix par
+  défaut).
+- Un lien `mailto:` ou une réponse dans un courriel « On this PC » (importé) part du compte de travail ; dans la vue
+  unifiée, le menu « New mail » s'ouvre pour choisir l'expéditeur (revue du 2026-12-09, UI-8).
+- **Supprimer un compte** liste d'abord ce qui attend encore dans ce compte (envois en délai d'annulation, envois
+  différés avec leur heure, fenêtres de rédaction ouvertes) : rien de cela n'est envoyé, tout est effacé avec le
+  compte.
 
 ## 5. Fonctions propres à chaque fournisseur
 
@@ -226,7 +233,8 @@ clic.
 - **Portée choisie à chaque recherche** : compte courant, sélection de comptes (cases à cocher), tous les comptes.
   Puis dossier courant, sous-dossiers, ou tout le compte.
 - Opérateurs : `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `is:flagged`, `before:`, `after:`,
-  `in:`, `account:`, `category:`.
+  `in:`, `account:`, `category:`. `before:` et `after:` comptent depuis minuit, heure locale ; une date que le mois
+  n'a pas (31 avril) est refusée.
 - Index local plein texte, par compte : instantané, hors ligne. Une recherche côté serveur complète si besoin
   (Graph `$search`, Gmail `q=`, IMAP `SEARCH`), avec la mention « résultats du serveur ».
 - Les résultats montrent la couleur du compte. Les recherches peuvent être enregistrées (dossiers de recherche).
@@ -264,7 +272,22 @@ clic.
     l'organisateur ;
   - **l'événement n'entre dans l'agenda qu'à la confirmation** (MailCraft, lui, l'ajoute d'office comme
     provisoire) ;
-  - mises à jour et annulations appliquées à l'événement déjà accepté, après un aperçu des changements.
+  - mises à jour et annulations appliquées à l'événement déjà accepté, après un aperçu des changements ;
+  - **règles de confiance** (revue du 2026-12-09, R-2) : une mise à jour ou une annulation n'est acceptée que de
+    l'organisateur connu, jamais pour une réunion que l'utilisateur organise, jamais avec une `SEQUENCE` plus
+    ancienne ; une réponse (`REPLY`) n'est acceptée que d'un invité, pour lui seul. Les boutons refusés sont grisés
+    et un bandeau dit pourquoi ; une invitation envoyée par quelqu'un d'autre que son organisateur porte un
+    avertissement. Un organisateur qui écrit depuis un autre alias (Exchange) est refusé ;
+  - la réponse iMIP ne contient que le titre et l'heure ;
+  - une invitation acceptée qui manque au calendrier du fournisseur y est ajoutée sans prévenir personne : Google
+    `events.import` (UID, organisateur, invités) ; Outlook, un événement personnel sans invités (Graph n'accepte pas
+    d'UID et inviterait les invités) ;
+  - IMAP : les occurrences modifiées sont gardées à côté de la série ; annuler ou refuser une occurrence ajoute un
+    `EXDATE` ; un invité retiré reçoit un `CANCEL`.
+- Répétitions : `RDATE` et `EXDATE` gardés (Gmail compris) ; une règle que Graph ne sait pas exprimer est refusée
+  plutôt qu'approchée. Un fuseau défini seulement dans le `VTIMEZONE` du fichier prend le fuseau connu qui a les
+  mêmes décalages. Une heure sautée au passage à l'heure d'été tombe une heure plus tard. Les événements « toute la
+  journée » et les échéances To Do sont écrits à minuit, heure de l'utilisateur.
 - Agenda local pour les comptes sans CalDAV.
 - **Tâches synchronisées** (A1) : Microsoft To Do et Google Tasks, avec échéance et rappel ; tâches locales pour
   les comptes IMAP.
@@ -279,7 +302,16 @@ clic.
   Taille maximale par fournisseur affichée avant l'envoi.
 - **Annulation d'envoi** (délai réglable de 5 à 30 s) et **envoi différé** à une date et une heure (C1). L'envoi
   différé passe par le serveur quand il le permet, sinon MailALM doit tourner à l'heure prévue.
-- Brouillons enregistrés sur le serveur du compte.
+  - Un message (différé ou en délai d'annulation) est gardé jusqu'à ce que le worker dise qu'il est parti. Un échec
+    le remet dans sa fenêtre ou dans la liste des envois différés, « Not sent » avec la raison ; il ne repart jamais
+    seul. Un message trouvé « en cours d'envoi » au démarrage passe aussi en « Not sent ».
+  - Pendant une synchronisation, un envoi part tout de suite ; à l'arrêt d'un worker, chaque commande en attente
+    reçoit une réponse d'échec.
+  - **Fermer MailALM** alors qu'un message attend (délai d'annulation, fenêtre non enregistrée, brouillon en cours
+    d'enregistrement) ouvre « Close MailALM? » : Revenir, Garder en brouillons et fermer, Envoyer maintenant et
+    fermer. Les envois différés sont gardés.
+- Brouillons enregistrés sur le serveur du compte, un enregistrement à la fois par fenêtre ; sans réponse en 2 min,
+  la fenêtre est prévenue.
 - Vérification avant l'envoi : expéditeur, destinataires externes, pièce jointe oubliée, Antidote (option).
 - Autocomplétion des destinataires depuis les **contacts du compte** (K1).
 
@@ -309,9 +341,14 @@ clic.
     - la taille et l'expéditeur ;
     - le résultat SPF, DKIM et DMARC du message ;
     - les avertissements (double extension, macro, exécutable, archive, raccourci, script).
+  - Le contrôle juge **le nom qui sera écrit sur le disque**, après nettoyage et coupe (150 unités UTF-16 au plus,
+    le chemin complet sous 260) : une coupe ne peut pas faire apparaître une extension dangereuse. La liste des types
+    dangereux reprend la liste bloquée d'Outlook (OneNote, Access, `.rdp`, `.msu`, `.appinstaller`…). Images
+    disque, RAR, 7z, ZIP chiffré et vieux formats Office restent « Prudence » (décision du 2026-12-09).
 - Trois actions possibles, après approbation :
-  1. **Aperçu interne** (images, PDF et texte seulement) : décodé en Rust par MailALM et affiché comme une
-     image. Aucun programme externe n'est lancé.
+  1. **Aperçu interne** (images et texte seulement) : décodé en Rust par MailALM et affiché comme une image. Aucun
+     programme externe n'est lancé. Pas d'aperçu PDF (retiré le 2026-12-09, avec la bibliothèque hayro) : un PDF
+     s'enregistre ou s'ouvre avec Windows.
   2. **Enregistrer sous** : avec la marque « vient d'Internet » (Mark-of-the-Web), dans un dossier choisi.
   3. **Ouvrir avec l'application Windows** : possible seulement pour une **liste d'autorisation** de types
      (PDF, images, documents bureautiques), après une seconde confirmation. Les exécutables et scripts ne
@@ -353,12 +390,31 @@ clic.
   - Thème sombre : la luminosité des couleurs est inversée, teinte et saturation gardées, contraste du texte
     d'au moins 4,5:1. Les images ne sont jamais modifiées. En thème clair, les couleurs sont exactes.
 - Images distantes bloquées par défaut. Chargement par message ou par expéditeur approuvé. Pixels de suivi jamais
-  chargés.
+  chargés. « Toujours charger les images de cet expéditeur » ne s'applique, et n'est proposé, que pour un message
+  hors des Indésirables dont l'expéditeur est vérifié.
 - Liens :
   - le vrai domaine est affiché au survol ;
-  - avertissement si le texte du lien annonce un autre domaine ;
+  - avertissement si le texte du lien annonce un autre domaine : le texte comparé est **tout le texte visible du
+    lien**, tel qu'il est vu (texte presque transparent et `alt` d'une image affichée exclus, morceaux d'une même
+    ligne collés) ;
+  - une barre oblique inverse termine le nom du site, comme dans un navigateur ;
   - détection des domaines sosies (homoglyphes, IDN) ;
   - seuls `http`, `https` et `mailto` sont acceptés.
+- **Vérification de l'expéditeur** (revue du 2026-12-09, R-1 ; décisions de l'utilisateur) : seul l'en-tête
+  `Authentication-Results` écrit par **le fournisseur du compte** compte :
+  - Gmail : `authserv-id` `mx.google.com` ;
+  - Outlook : l'en-tête de Microsoft (sans `authserv-id`, ou un domaine outlook.com, office365.com ou
+    microsoft.com) ;
+  - IMAP : un `authserv-id` du même domaine organisationnel que le serveur IMAP (jamais pour un serveur donné par
+    son adresse IP) ;
+  - courrier importé (« On this PC ») : jamais vérifié.
+
+  Un résultat qui ne vient pas du fournisseur donne « Not verified » (badge gris, avec la raison), sans alerte
+  DMARC. L'alignement DMARC relâché compare les **domaines organisationnels** de la Public Suffix List (copie
+  embarquée, épinglée et vérifiée par SHA-256 en CI, lue par notre propre code). Un message qui nomme plusieurs
+  expéditeurs (plusieurs `From`, un groupe, plusieurs adresses) échoue : badge rouge « Possible forgery » et
+  bandeau. « Sender verified » exige aussi que le domaine vérifié soit celui de l'adresse `From` affichée. Les
+  résultats anciens ont été revérifiés une fois (`DMARC_RULES` 3).
 - Bandeau d'alerte pour un expéditeur qui échoue à DMARC.
 - **Images des expéditeurs** (décisions du 2026-12-07 et du 2026-12-08) : à la place des initiales (liste,
   volet de lecture, popup), la première image trouvée, dans cet ordre, chaque source avec son interrupteur
@@ -371,8 +427,9 @@ clic.
   2. la photo d'une personne de l'annuaire de l'organisation (Google Workspace, portée `directory.readonly`,
      `people:listDirectoryPeople`). Pas pour Outlook : la connexion Microsoft ne sert que les comptes personnels ;
   3. le logo BIMI du domaine : cherché **seulement pour un domaine dont un message a réussi DMARC**, et seulement
-     si sa politique DMARC est appliquée (`quarantine` ou `reject`, `pct=100`), comme BIMI l'exige. `a=`
-     (certificat de marque) n'est pas lu : le logo n'est jamais présenté comme une marque vérifiée ;
+     si sa politique DMARC est appliquée (`p` et, s'il est là, `sp` à `quarantine` ou `reject`, `pct=100`), comme
+     BIMI l'exige. `a=` (certificat de marque) n'est pas lu : le logo n'est jamais présenté comme une marque
+     vérifiée (risque d'hameçonnage noté dans IDEES.md) ;
   4. l'image Gravatar : `https://gravatar.com/avatar/<SHA-256 de l'adresse>?s=96&d=404` ;
   5. l'icône du site de l'expéditeur (domaine organisationnel, puis `www.`) : `/apple-touch-icon.png`,
      `/favicon.ico`, puis les icônes que sa page d'accueil déclare (`<link rel="icon">`, 512 Ko lus au plus), sur
@@ -389,20 +446,45 @@ clic.
     la liste des messages (`Summary::dmarc` ; pour Outlook, seulement un message déjà téléchargé en entier).
     Gravatar et l'icône : `https://`, 1 Mo au plus, redirections suivies seulement sur le même site, PNG, JPEG,
     GIF ou ICO décodés avec limites ; une icône de site en SVG est lue par le lecteur SVG des logos BIMI.
-  - Un message dans Indésirables, ou qui échoue à DMARC (bandeau rouge), n'affiche aucune image, pas même la
-    photo d'un contact.
-  - Requêtes DNS TXT (`_dmarc.<domaine>`, `default._bimi.<domaine>`, puis ceux du domaine organisationnel) par le
+  - **Toute image, photo de contact comprise, exige un expéditeur vérifié** (décision du 2026-12-09) et un message
+    hors des Indésirables ; sinon, les initiales.
+  - Logos et icônes ne sont demandés qu'au **domaine organisationnel** (Public Suffix List) ; un domaine `From` qui
+    est lui-même un suffixe public (github.io…) n'a aucune image d'Internet.
+  - Requêtes DNS TXT (`_dmarc.<domaine organisationnel>`, `default._bimi.<domaine organisationnel>`) par le
     résolveur de Windows (`DnsQuery_W`) ; logo SVG `https://` de 32 Ko au plus, sans cookie ni `Referer`, lu par le
-    lecteur SVG de MailALM (sous-ensemble plafonné : ni script, ni texte, ni image, ni référence externe).
-  - Cache sur le PC : 7 jours, 1 jour après un échec ; « Oublier toutes les images » l'efface. Désactivable dans
-    Réglages, Sécurité (activé par défaut) : rien n'est alors cherché, affiché ni écrit.
+    lecteur SVG de MailALM (sous-ensemble plafonné : ni script, ni texte, ni image, ni référence externe ; coût de
+    dessin plafonné pour tout le logo, au-delà le logo est refusé).
+  - Délais : 15 s par téléchargement (redirections comprises, vérifié à chaque lecture et écriture), 40 s par
+    recherche ; deux files, 3 recherches Internet et 2 lectures locales (photos de contacts) à la fois. Couper une
+    source abandonne ses recherches en attente ; « Oublier » et l'interrupteur général empêchent une recherche en
+    cours d'écrire.
+  - **Recherche de personnes** (destinataires tapés) : seulement les images déjà dans le cache ; rien n'est demandé
+    à Internet pendant la frappe (décision du 2026-12-09).
+  - Cache sur le PC : 7 jours, 1 jour après un échec ; les fichiers de plus de 30 jours, datés dans le futur ou
+    illisibles sont effacés au démarrage. « Oublier toutes les images » l'efface. Désactivable dans Réglages,
+    Sécurité (activé par défaut) : rien n'est alors cherché, affiché ni écrit.
 - **Désabonnement en un clic** (S4) : par `List-Unsubscribe-Post` (RFC 8058) ou par courriel, après
   confirmation. Un lien de désabonnement web n'est jamais suivi automatiquement : il s'ouvre dans le navigateur,
-  après confirmation, comme tout lien.
+  après confirmation, comme tout lien. La confirmation d'un désabonnement par courriel montre l'expéditeur, le
+  destinataire, le sujet et le texte que la liste a choisis. Requête en un clic : 30 s au plus.
 
 ### 10.3 Données et secrets
 
-- Mots de passe et jetons OAuth dans le **trousseau Windows**, jamais dans un fichier.
+- Mots de passe et jetons OAuth dans le **trousseau Windows**, jamais dans un fichier. Un jeton de renouvellement
+  trop long pour une entrée est écrit en alternance dans `oauth-a` ou `oauth-b`, puis un pointeur
+  (`v2 <emplacement> <parties> <longueur> <sha256>`) : il est lu entier ou pas du tout.
+- `settings.json` illisible n'est jamais réécrit pendant la session ; il porte un numéro de version ; les numéros de
+  compte ne sont jamais redonnés (au-delà du plus grand trouvé dans le cache et les envois différés). Un worker
+  arrêté n'écrit plus rien dans le cache ; une suppression de compte interrompue est terminée au démarrage.
+- **Une seule instance** : un verrou sur `%LOCALAPPDATA%\MailALM\instance.lock` ; une deuxième instance ramène la
+  première au premier plan et se termine.
+- Hôtes choisis par un message (images, désabonnement) : port 443 et adresse publique d'Internet seulement (ni
+  boucle locale, ni réseau privé, ni lien local, ni IPv4 cachée dans IPv6), et la connexion se fait à l'adresse
+  vérifiée. Toute requête HTTP a une échéance (15 min pour les API). Après une connexion gardée perdue, seule une
+  requête GET, HEAD ou DELETE est renvoyée.
+- Installation (MSI) : le dossier choisi reçoit des droits comme Program Files (lecture et exécution pour les
+  utilisateurs, ACL protégée) ; « Lancer MailALM » à la fin passe par l'Explorateur, sans les droits
+  d'administrateur. Limite : un dossier créé à l'avance par un utilisateur non administrateur reste à lui.
 - Base locale **non chiffrée** (décision Q8) : la protection du disque repose sur BitLocker et la session Windows.
 - TLS strict, sans option « accepter tout certificat ». STARTTLS exigé quand il est configuré.
 - Aucune télémétrie, aucune mise à jour automatique, aucun rapport de plantage envoyé.
@@ -417,22 +499,39 @@ clic.
 - Un exécutable `mailalm-mcp` (MCP sur stdio), relié à MailALM en marche par un canal local protégé par une clé
   aléatoire. C'est le modèle de WordCraft (`mcp` + `control-key`). Désactivé par défaut.
 - Canal (décision du 2026-11-25) : TCP sur `127.0.0.1` seulement, port choisi par le système, comme WordCraft
-  (pas de tube nommé). MailALM n'écoute que si le MCP est activé dans ses réglages. La clé (256 bits tirés par
-  `ring`) et le port sont dans `%LOCALAPPDATA%\MailALM` ; chaque requête porte la clé, comparée en temps
-  constant ; une clé fausse est refusée et journalisée ; seuls les pairs `127.0.0.1` sont servis.
+  (pas de tube nommé). MailALM n'écoute que si le MCP est activé dans ses réglages. Le port et la clé (256 bits
+  tirés par `ring`) sont dans un seul fichier, `%LOCALAPPDATA%\MailALM\control-channel`, écrit par renommage.
+  **La clé ne circule jamais** (revue du 2026-12-09, MCP-7) : défi-réponse `mailalm-control/1` (nonces de 256 bits,
+  preuves HMAC-SHA256 dans les deux sens) ; le client vérifie la preuve de MailALM avant d'envoyer sa requête. Une
+  preuve fausse, absente ou rejouée est refusée et journalisée ; seuls les pairs `127.0.0.1` sont servis.
+- Un agent qui abandonne (`notifications/cancelled`, fermeture de stdin, connexion fermée) retire sa demande : le
+  dialogue se ferme et un « oui » tardif ne fait rien.
 - Outils :
   - **lecture** : lister comptes et dossiers, chercher, lire un message ou un fil, lister les pièces jointes
     (métadonnées seulement), lire l'agenda, les disponibilités, les tâches, les contacts ;
   - **écriture sans risque** : créer un brouillon, classer, marquer, ajouter une catégorie, créer un événement
     provisoire ou une tâche ;
   - **actions sensibles** : envoyer, supprimer, bloquer, accepter ou refuser une invitation, changer une règle.
-    Elles demandent une **confirmation dans MailALM**, qui montre exactement ce qui sera fait ;
+    Elles demandent une **confirmation dans MailALM**, qui montre exactement ce qui sera fait, d'après le cache :
+    les messages (expéditeur, sujet, dossier, date, compte), l'invitation (titre, heure, organisateur, réponse),
+    la règle (avant et après, avertissement si elle prendrait tout le courrier), le message auquel on répond. Une
+    demande à la fois, avec le nombre de demandes en attente ; « Approuver » n'est actif qu'après 1 s. Ce qui
+    échouerait après l'accord est refusé avant de demander ;
+  - `move_messages` refuse la Corbeille et les Indésirables : l'agent doit passer par `delete_messages` ou
+    `block_sender`, qui demandent une confirmation ;
   - **tri assisté** (M2) : l'agent propose un classement (dossiers, catégories, à supprimer, à bloquer) ; MailALM
     l'affiche comme une liste que l'utilisateur valide ligne par ligne ou en bloc.
-- Les droits se règlent par compte : un compte peut être invisible pour le MCP.
+- Les droits se règlent par compte : un compte peut être invisible pour le MCP. Un nouveau compte est caché par
+  défaut ; à la mise à jour du 2026-12-09, tous les comptes existants ont été cachés une fois. Une réponse tardive
+  suit le réglage du moment.
 - Les courriels sont du contenu non fiable : ils sont renvoyés **marqués comme données externes**, pour limiter
-  l'injection de consignes. Le contenu des pièces jointes n'est jamais transmis.
-- Journal de tous les appels MCP, consultable dans MailALM.
+  l'injection de consignes. Le contenu des pièces jointes n'est jamais transmis : seulement leur type réel et les
+  avertissements de MailALM. `sender_check` n'est donné que s'il vient du fournisseur du compte.
+- Lectures (`search`, `read_thread`, `read_message`, `list_attachments`) sur un thread à part ; `read_thread` rend les
+  50 messages les plus récents avec un budget commun de 2 000 000 caractères (`truncated`) ; une réponse de plus de
+  16 Mio devient une erreur.
+- Journal de tous les appels MCP, consultable dans MailALM, avec les refus du canal (« MCP connection ») et ce que
+  l'utilisateur n'a pas répondu.
 
 ## 12. Interface (pour Claude Design)
 
@@ -533,12 +632,23 @@ mailalm/
 - **Règles** (C5) : un seul éditeur. Chaque règle indique où elle s'exécute : sur le serveur (Graph
   `messageRules`, filtres Gmail, Sieve) ou dans MailALM (quand il tourne). Aperçu des messages existants touchés
   avant l'enregistrement. Actions des règles : déplacer, marquer, catégorie, drapeau, supprimer. Jamais de
-  lancement de programme ; le transfert automatique demande une confirmation explicite à la création.
+  lancement de programme ; le transfert automatique demande une confirmation explicite à la création, qui ne vaut
+  que pour ce compte et ces adresses exactes.
+  - Outlook : une condition « de » ou « à » faite d'adresses complètes devient une correspondance exacte
+    (`fromAddresses`, `sentToAddresses`), pas « contient ».
+  - Gmail : une adresse avec un joker, un opérateur ou un caractère spécial (apostrophe…) ne peut pas faire un filtre.
+  - Les règles de MailALM laissent tranquille un message que l'utilisateur a remis dans la boîte de réception.
 - **Export et import** (C6) : l'import lit des fichiers non fiables (PST, mbox, base eM Client). Il applique les
   mêmes plafonds et les mêmes règles que la réception d'un courriel. Le lecteur PST de MailCraft est un candidat à
   la reprise (audité avant usage). Le format de la base eM Client est à étudier.
+  - PST : un bloc ne peut être nommé deux fois dans un arbre de données ; chaque élément a un budget de lecture
+    (2 × la taille maximale d'un message) vérifié avant chaque bloc ; Annuler est regardé avant chaque pièce jointe.
+  - Les fichiers .eml et .mbox exportés portent la marque « vient d'Internet ».
 - **Hors ligne** (C7) : lecture, recherche, rédaction, classement, agenda et tâches fonctionnent sans réseau. Les
-  changements partent à la reconnexion, dans l'ordre. Un conflit est montré à l'utilisateur.
+  changements partent à la reconnexion, dans l'ordre. Un conflit est montré à l'utilisateur. Un changement fait
+  avant que le dossier soit renuméroté (UIDVALIDITY, resynchronisation) est abandonné, avec un avis, plutôt
+  qu'appliqué à d'autres messages. Un déplacement ou une suppression refusé par le serveur remet le message dans
+  son dossier. IMAP : deux dossiers au nom identique gardent des chemins distincts (« (2) »).
 
 ## 15. Décisions (2026-11-22)
 

@@ -11,6 +11,7 @@ Suggestions proposées le 2026-11-22 et non retenues pour la première version (
 | S2 | Ouverture d'une pièce jointe douteuse dans Windows Sandbox | Seulement si la fonction Windows est activée |
 | S3 | Alertes « premier courriel de cet expéditeur » et « nom affiché d'un contact, adresse inconnue » | Complète le bandeau DMARC déjà prévu |
 | S5 | Verrouillage de MailALM par Windows Hello ou un NIP après inactivité | Utile surtout si la base locale reste non chiffrée |
+| S6 | Logos BIMI vérifiés par leur certificat de marque (VMC/CMC, `a=`) | Revue du 2026-12-09, décision de l'utilisateur : rien ne change pour l'instant. Risque : un domaine sosie qui réussit DMARC (`bank-secure.example`) peut publier le logo d'une vraie marque ; MailALM l'affiche sans le présenter comme vérifié. Pas de faille directe sur le PC (le SVG est lu par notre lecteur plafonné) : c'est un risque d'hameçonnage. Amélioration : n'afficher un logo BIMI qu'avec un certificat valide (chaîne X.509, logo identique), ou le marquer « non vérifié » |
 
 ## Agenda
 

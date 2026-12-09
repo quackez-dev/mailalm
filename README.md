@@ -12,8 +12,8 @@ Gmail accounts report spam to Gmail and block or allow senders with Gmail filter
 Attachments stay locked until they are reviewed one by one: the review shows the file's real
 type (found from its content, compared with its name), its size, the sender and the message's
 SPF, DKIM and DMARC results, and the warnings (double extension, program, script, macros,
-archive, shortcut, disk image…). MailALM can then preview it itself (pictures, the first pages
-of a PDF, text), save it (with Windows' "from the internet" mark), or, for PDFs, pictures, .txt
+archive, shortcut, disk image…). MailALM can then preview it itself (pictures and text only:
+there is no PDF preview), save it (with Windows' "from the internet" mark), or, for PDFs, pictures, .txt
 files and Office documents without macros only, open a marked copy with Windows after a second
 confirmation. Messages are sent with attachments (Attach… or dropped on the window), with a
 warning when the text mentions one that is missing; an Outlook account sends at most 3 MB for

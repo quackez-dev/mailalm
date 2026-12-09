@@ -60,9 +60,8 @@ mise à jour automatique, pas de rapport de plantage, pas d'autoconfiguration pa
 
 Aucun nouveau domaine.
 
-- La revue, l'aperçu (images, pages PDF, texte), l'enregistrement et la copie ouverte avec Windows se font à partir
-  du message déjà en cache : rien n'est téléchargé, et un PDF prévisualisé ne charge rien (hayro ne suit ni lien
-  ni ressource externe).
+- La revue, l'aperçu (images et texte ; pas d'aperçu PDF depuis le 2026-12-09), l'enregistrement et la copie
+  ouverte avec Windows se font à partir du message déjà en cache : rien n'est téléchargé.
 - « Ouvrir avec Windows » remet une copie au programme que Windows associe à son extension. Ce que ce programme
   contacte ensuite relève de lui, pas de MailALM.
 - Envoi depuis un compte Outlook : Graph `sendMail` seulement, comme en phase 3, limité à 3 Mo par message. Les
@@ -157,7 +156,7 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
 
 | Domaine | Port | Protocole | Quand |
 |---|---|---|---|
-| résolveur DNS de Windows (celui que Windows est réglé pour utiliser) | celui de Windows | DNS, enregistrements TXT seulement (`DnsQuery_W`, sans fichier `hosts`, NetBIOS ni multidiffusion) | Un expéditeur s'affiche (liste, volet de lecture, popup), **le message a réussi DMARC** et son domaine aussi dans un message vu : `_dmarc.<domaine>`, sinon `_dmarc.<domaine organisationnel>` ; puis, si la politique est `quarantine` ou `reject` à 100 %, `default._bimi.<domaine>`, sinon `default._bimi.<domaine organisationnel>`. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
+| résolveur DNS de Windows (celui que Windows est réglé pour utiliser) | celui de Windows | DNS, enregistrements TXT seulement (`DnsQuery_W`, sans fichier `hosts`, NetBIOS ni multidiffusion) | Un expéditeur s'affiche (liste, volet de lecture, popup), **le message est vérifié** et son domaine aussi dans un message vu : `_dmarc.<domaine organisationnel>` (Public Suffix List) ; puis, si la politique (`p`, et `sp` s'il est là) est `quarantine` ou `reject` à 100 %, `default._bimi.<domaine organisationnel>`. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
 | **domaine choisi par le domaine expéditeur** (adresse `l=` de son enregistrement BIMI) | 443 (TLS) | HTTPS, une requête `GET` | Le logo SVG du domaine ci-dessus, s'il en publie un : 32 Ko au plus |
 | `graph.microsoft.com` (déjà listé) | 443 (TLS) | HTTPS, `GET /me/contacts/{id}/photo/$value` | Compte Outlook : l'expéditeur affiché est un de vos contacts ; une fois par contact, puis après 7 jours |
 | `*.googleusercontent.com` (en général `lh3.googleusercontent.com`) | 443 (TLS) | HTTPS, une requête `GET` **sans jeton** | Compte Gmail : l'expéditeur affiché est un de vos contacts, un de vos « Autres contacts » ou une personne de l'annuaire, qui a sa propre photo (adresse donnée par l'API People, champ `photos`, déjà sur `people.googleapis.com`) ; une fois par contact, puis après 7 jours |
@@ -175,7 +174,19 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
   téléchargé en entier, Graph ne l'offrant pas dans ses listes sans un coût trop lourd). Le logo BIMI demande en
   plus que le domaine ait réussi DMARC (liste gardée 180 jours dans
   `%LOCALAPPDATA%\MailALM\cache\senders\dmarc.json`). Rien n'est cherché ni affiché dans Indésirables, ni pour un
-  message qui échoue à DMARC (bandeau rouge) : pas même la photo d'un contact.
+  message qui n'est pas vérifié : pas même la photo d'un contact (décision du 2026-12-09).
+- **Vérifié** (revue du 2026-12-09) : seul compte l'en-tête écrit par le fournisseur du compte (Gmail
+  `mx.google.com`, l'en-tête de Microsoft, pour IMAP un `authserv-id` du même domaine organisationnel que le
+  serveur) ; un courriel importé n'est jamais vérifié ; un message qui nomme plusieurs expéditeurs échoue.
+  L'alignement compare les domaines organisationnels de la Public Suffix List (copie embarquée,
+  `crates/safety/data/public_suffix_list.dat`, vérifiée par SHA-256 en CI ; rien n'est téléchargé). Un domaine
+  qui est lui-même un suffixe public (github.io…) n'a aucune image d'Internet.
+- **Destinataires tapés** (recherche de personnes) : seulement les images déjà dans le cache ; rien n'est demandé à
+  Internet pendant la frappe.
+- **Adresses et délais** : un hôte choisi par un message (logo, icône, image distante, désabonnement) n'est joint
+  que sur le port 443 et à une adresse publique d'Internet (ni boucle locale, ni réseau privé, ni lien local, ni
+  IPv4 cachée dans IPv6) ; MailALM se connecte à l'adresse qu'il a vérifiée. 15 s par téléchargement (30 s pour
+  le désabonnement), 40 s par recherche d'image.
 - **Le logo** : `https://` seulement, en TLS vérifié ; une adresse IP, `localhost` ou un nom du réseau local est
   refusé avant tout envoi ; une redirection n'est pas suivie ; seule une réponse `200` est gardée. La requête ne
   porte que `Host`, `User-Agent: MailALM/<version>` et `Accept: image/svg+xml` : ni cookie, ni `Referer`, ni
@@ -246,16 +257,19 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
 
 | Adresse | Port | Protocole | Quand |
 |---|---|---|---|
-| `127.0.0.1` (ce PC) | port libre choisi par le système au démarrage du canal, écrit dans `%LOCALAPPDATA%\MailALM\control-port` | TCP local, une ligne JSON par requête et par réponse | Seulement si l'accès MCP est **activé** dans les réglages de MailALM (il est **désactivé par défaut**) : `mailalm-mcp`, lancé par l'agent, y transmet chaque appel d'outil |
+| `127.0.0.1` (ce PC) | port libre choisi par le système au démarrage du canal, écrit avec la clé dans `%LOCALAPPDATA%\MailALM\control-channel` | TCP local, une ligne JSON par requête et par réponse | Seulement si l'accès MCP est **activé** dans les réglages de MailALM (il est **désactivé par défaut**) : `mailalm-mcp`, lancé par l'agent, y transmet chaque appel d'outil |
 
 - **Aucun nouveau domaine.** Le canal ne sort pas du PC : MailALM n'écoute que sur `127.0.0.1` (jamais `0.0.0.0`
   ni `::1`) et ferme toute connexion dont l'adresse n'est pas `127.0.0.1`. `mailalm-mcp` ne se connecte qu'à
   `127.0.0.1`.
-- **Clé** : à chaque démarrage du canal, MailALM tire 32 octets aléatoires (`ring`) et les écrit en hexadécimal
-  dans `%LOCALAPPDATA%\MailALM\control-key`, dans le profil de l'utilisateur. Chaque requête porte la clé ; elle
-  est comparée en temps constant, et une clé fausse ou absente est refusée et journalisée. Les deux fichiers sont
-  effacés quand l'accès MCP est désactivé ou que MailALM se ferme. Un fichier de clé qui n'a pas exactement
-  64 caractères hexadécimaux est refusé.
+- **Clé** : à chaque démarrage du canal, MailALM tire 32 octets aléatoires (`ring`) et écrit le port et la clé en
+  hexadécimal dans `%LOCALAPPDATA%\MailALM\control-channel` (un seul fichier, écrit par renommage, dans le profil
+  de l'utilisateur ; les anciens `control-key` et `control-port` sont effacés). **La clé ne circule jamais**
+  (revue du 2026-12-09) : le client envoie un nonce, MailALM répond par le sien et une preuve HMAC-SHA256 que le
+  client vérifie avant d'envoyer quoi que ce soit, puis la requête porte la preuve du client, vérifiée en temps
+  constant. Une preuve fausse, absente ou rejouée est refusée et journalisée. Le fichier est effacé quand l'accès
+  MCP est désactivé ou que MailALM se ferme, s'il porte encore la clé de ce canal. Un fichier dont la clé n'a pas
+  exactement 64 caractères hexadécimaux est refusé.
 - **Limites** : une requête par connexion, une ligne de 4 Mio au plus, envoyée en 10 s au plus ; 8 connexions à la
   fois au plus. Une requête que MailALM n'a pas prise en 30 s n'est jamais exécutée ; une action sensible que
   l'utilisateur n'a pas confirmée en 5 minutes non plus.
