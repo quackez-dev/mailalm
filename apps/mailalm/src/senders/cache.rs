@@ -5,7 +5,8 @@
 //!   an address's Gravatar picture, `senders/sites/d-<domain>.pic` for a website's icon (both by
 //!   organizational domain), `<account>/photos/<hash>.pic` for a contact's photo (removed with
 //!   the account's cache). A picture is looked for again after [`KEEP`]; a failure after
-//!   [`RETRY`]; an entry not looked up again for [`PURGE_AFTER`] is deleted ([`purge`]);
+//!   [`RETRY`]; an entry not looked up again for [`PURGE_AFTER`] is deleted ([`purge`]), and so
+//!   is one of an older version (`MAGIC`);
 //! - the organizational domains whose mail passed DMARC, with the last date
 //!   (`senders/dmarc.json`): only they are ever looked up. Forgotten after [`KEEP_PASS`] without
 //!   a message passing again.
@@ -29,7 +30,10 @@ const MAX_PASSES: usize = 5_000;
 const SKEW: i64 = 3_600;
 /// The longest tag kept (a contact's version).
 const MAX_TAG: usize = 512;
-const MAGIC: &[u8; 8] = b"MALMPIC1";
+/// The first bytes of an entry, its format's version with them. `MALMPIC1` held pictures drawn
+/// over white (a logo's or an icon's transparency filled): its entries are not read (looked up
+/// again once, then written over) and [`purge`] deletes those left.
+const MAGIC: &[u8; 8] = b"MALMPIC2";
 
 /// What a lookup found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

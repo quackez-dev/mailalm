@@ -12,12 +12,14 @@
 //!    writes to the user), 404 when there is none;
 //! 3. the logo the sender's organization publishes with BIMI (`senders/bimi.rs`), only when its
 //!    DMARC policy is enforced (`quarantine` or `reject`, for its subdomains too), as BIMI
-//!    requires; an SVG read and drawn by MailALM's own capped reader (`crate::svg`), over white;
+//!    requires; an SVG read and drawn by MailALM's own capped reader (`crate::svg`), on a
+//!    transparent background;
 //! 4. an icon of the sender's own website (its organizational domain, then its `www.` name):
 //!    `/apple-touch-icon.png`, `/favicon.ico`, then the icons its home page declares
 //!    (`<link rel="icon">`, read from the page's first 512 KB, never shown nor run), only on the
 //!    same site, never on another domain; PNG, JPEG, GIF or ICO, or an SVG read and drawn by the
-//!    same capped reader as a BIMI logo (the user's choice of 2026-12-08), drawn over white;
+//!    same capped reader as a BIMI logo (the user's choice of 2026-12-08), on a transparent
+//!    background;
 //!    never for a public mail service (gmail.com, outlook.com, videotron.ca…), whose senders keep
 //!    their initials;
 //! 5. the photo of the sender in Gmail's "Other contacts" (people the user wrote to), asked as 1.
@@ -47,8 +49,9 @@
 //! lookup under way when it was turned off, or when every picture was forgotten, writes nothing:
 //! the [`Gate`]). A source turned off has its lookups waiting dropped.
 //!
-//! Every picture is cut to a disc of [`SIDE`] pixels, kept on disk with its date
-//! (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed;
+//! Every picture is cut to a disc of [`SIDE`] pixels (what it leaves transparent stays so: the
+//! line behind shows through, as in eM Client, the user's choice of 2026-12-09), kept on disk
+//! with its date (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed;
 //! deleted once a session when not looked up again for 30 days. "Forget all pictures" deletes
 //! them. The lookups run on threads of their own, in two lanes: the internet's, [`MAX_RUNNING`]
 //! at a time, each lookup ending within [`LOOKUP_TIME`] (and each request within its own 15 s);
@@ -990,19 +993,37 @@ fn look_up_site(domain: &str, until: Instant) -> (Kind, Vec<u8>) {
     if answered { (Kind::None, Vec::new()) } else { (Kind::Failed, Vec::new()) }
 }
 
-/// A BIMI logo's pixels: the SVG read and drawn on [`SIDE`] pixels, over white, cut to a disc.
+/// A BIMI logo's pixels: the SVG read and drawn on [`SIDE`] pixels, transparent where it draws
+/// nothing, cut to a disc.
 pub(crate) fn logo_pixels(svg: &[u8]) -> Option<Vec<u8>> {
     let logo = crate::svg::parse(svg).ok()?;
     let drawn = crate::svg::render(&logo, SIDE)?;
-    let mut out = Vec::with_capacity(drawn.len());
-    for px in drawn.chunks_exact(4) {
-        let a = f32::from(px[3]) / 255.0;
-        for c in &px[..3] {
-            out.push((f32::from(*c) * a + 255.0 * (1.0 - a)).round().clamp(0.0, 255.0) as u8);
-        }
-        out.push(255);
+    (drawn.len() == (SIDE * SIDE * 4) as usize).then(|| disc(drawn))
+}
+
+/// `picture` scaled to `w` × `h` pixels, RGBA with straight alpha. A picture with transparency
+/// is scaled in premultiplied alpha (what the `image` crate's resizing assumes): the colour its
+/// transparent pixels happen to hold (often black) doesn't bleed into the edges it shows.
+fn scaled(picture: &image::DynamicImage, w: u32, h: u32) -> image::RgbaImage {
+    use image::imageops::{FilterType, resize};
+    if !picture.color().has_alpha() {
+        return picture.resize_exact(w, h, FilterType::Triangle).to_rgba8();
     }
-    Some(disc(out))
+    let mut rgba = picture.to_rgba8();
+    for px in rgba.pixels_mut() {
+        let a = u16::from(px.0[3]);
+        for c in &mut px.0[..3] {
+            *c = ((u16::from(*c) * a + 127) / 255) as u8;
+        }
+    }
+    let mut out = resize(&rgba, w, h, FilterType::Triangle);
+    for px in out.pixels_mut() {
+        let a = u16::from(px.0[3]);
+        for c in &mut px.0[..3] {
+            *c = if a == 0 { 0 } else { ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8 };
+        }
+    }
+    out
 }
 
 /// A picture of one of `formats`, by its content, decoded with limits: at most
@@ -1023,19 +1044,20 @@ fn decoded(bytes: &[u8], formats: &[image::ImageFormat]) -> Option<image::Dynami
 }
 
 /// A contact's photo's (or a Gravatar picture's) pixels: a PNG, JPEG or GIF by its content,
-/// decoded with limits, its middle square scaled to [`SIDE`] pixels, cut to a disc.
+/// decoded with limits, its middle square scaled to [`SIDE`] pixels (its transparency kept), cut
+/// to a disc.
 pub(crate) fn photo_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
     let decoded = decoded(bytes, &[image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::Gif])?;
     let (w, h) = (decoded.width(), decoded.height());
     let s = w.min(h);
     let square = decoded.crop_imm((w - s) / 2, (h - s) / 2, s, s);
-    let pixels = square.resize_exact(SIDE, SIDE, image::imageops::FilterType::Triangle).to_rgba8().into_raw();
+    let pixels = scaled(&square, SIDE, SIDE).into_raw();
     (pixels.len() == (SIDE * SIDE * 4) as usize).then(|| disc(pixels))
 }
 
 /// A website icon's pixels: a PNG, JPEG, GIF or ICO (its largest picture) by its content,
-/// decoded with limits, over white, cut to a disc; else an SVG (some sites serve one under any
-/// name or type: a maker's `/favicon` says `image/x-icon`), read and drawn as a BIMI logo
+/// decoded with limits, on a transparent background, cut to a disc; else an SVG (some sites serve
+/// one under any name or type: a maker's `/favicon` says `image/x-icon`), read and drawn as a BIMI logo
 /// ([`logo_pixels`]: MailALM's own capped reader, no script, nothing external), filling the disc.
 /// A raster one of [`SIDE`] pixels or more (an `apple-touch-icon`, made to fill a rounded square) fills the disc, its middle square scaled
 /// down; a smaller one (a `favicon.ico`, often 16 or 32 pixels) is drawn at most twice its size,
@@ -1048,17 +1070,18 @@ pub(crate) fn icon_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
     if w.min(h) < MIN_ICON {
         return None;
     }
-    let mut canvas = image::RgbaImage::from_pixel(SIDE, SIDE, image::Rgba([255, 255, 255, 255]));
+    // Transparent around it, and where it is transparent itself: the line behind shows.
+    let mut canvas = image::RgbaImage::new(SIDE, SIDE);
     if w.min(h) >= SIDE {
         let s = w.min(h);
-        let square = icon.crop_imm((w - s) / 2, (h - s) / 2, s, s).resize_exact(SIDE, SIDE, image::imageops::FilterType::Triangle).to_rgba8();
-        image::imageops::overlay(&mut canvas, &square, 0, 0);
+        let square = scaled(&icon.crop_imm((w - s) / 2, (h - s) / 2, s, s), SIDE, SIDE);
+        image::imageops::replace(&mut canvas, &square, 0, 0);
     } else {
         let long = w.max(h);
         let target = (long * 2).min(INNER);
         let (nw, nh) = ((w * target / long).max(1), (h * target / long).max(1));
-        let small = icon.resize_exact(nw, nh, image::imageops::FilterType::Triangle).to_rgba8();
-        image::imageops::overlay(&mut canvas, &small, i64::from((SIDE - nw) / 2), i64::from((SIDE - nh) / 2));
+        let small = scaled(&icon, nw, nh);
+        image::imageops::replace(&mut canvas, &small, i64::from((SIDE - nw) / 2), i64::from((SIDE - nh) / 2));
     }
     let pixels = canvas.into_raw();
     (pixels.len() == (SIDE * SIDE * 4) as usize).then(|| disc(pixels))

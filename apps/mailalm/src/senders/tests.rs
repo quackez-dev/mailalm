@@ -155,7 +155,11 @@ fn an_entry_is_read_back_as_written() {
     assert_eq!(cache::decode(&cache::encode(&none)), Some(none));
     let bytes = cache::encode(&picture);
     assert_eq!(cache::decode(&bytes[..bytes.len() - 1]), None, "cut short");
-    assert_eq!(cache::decode(b"MALMPIC1"), None);
+    assert_eq!(cache::decode(b"MALMPIC2"), None);
+    // An entry of the version before (its pictures drawn over white): looked up again.
+    let mut old = bytes.clone();
+    old[..8].copy_from_slice(b"MALMPIC1");
+    assert_eq!(cache::decode(&old), None, "an older version");
     assert_eq!(cache::decode(b"something else entirely"), None);
     let mut other = bytes.clone();
     other[16] = 9;
@@ -242,9 +246,16 @@ fn entries_no_longer_looked_up_are_deleted() {
     std::fs::write(&damaged, b"MALM").expect("written");
     let writing = dir.join("senders").join("logos").join("d-new.example.pic.tmp");
     std::fs::write(&writing, b"MALM").expect("written");
-    assert_eq!(cache::purge(&dir, now), 4);
+    // A recent entry of the version before (its picture drawn over white).
+    let before = cache::site_path(&dir, "before.example");
+    let mut bytes = cache::encode(&entry(now - 60));
+    bytes[..8].copy_from_slice(b"MALMPIC1");
+    std::fs::create_dir_all(before.parent().expect("its folder")).expect("a folder");
+    std::fs::write(&before, &bytes).expect("written");
+    assert_eq!(cache::purge(&dir, now), 5);
     assert!(fresh.is_file(), "still looked up");
     assert!(!old.exists() && !ahead.exists() && !photo.exists() && !damaged.exists());
+    assert!(!before.exists(), "an older version");
     assert!(writing.is_file(), "a file being written is left alone");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -506,14 +517,14 @@ fn a_picture_is_cut_to_a_disc() {
 }
 
 #[test]
-fn a_logo_is_drawn_over_white_in_its_disc() {
+fn a_logo_is_drawn_on_transparency_in_its_disc() {
     let px = logo_pixels(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="0" y="0" width="10" height="5" fill="#ff0000"/></svg>"##).expect("a logo");
     let at = |x: u32, y: u32| -> [u8; 4] {
         let i = ((y * SIDE + x) * 4) as usize;
         [px[i], px[i + 1], px[i + 2], px[i + 3]]
     };
     assert_eq!(at(SIDE / 2, SIDE / 4), [255, 0, 0, 255]);
-    assert_eq!(at(SIDE / 2, SIDE * 3 / 4), [255, 255, 255, 255], "white where it draws nothing");
+    assert_eq!(at(SIDE / 2, SIDE * 3 / 4)[3], 0, "transparent where it draws nothing: the line shows");
     assert_eq!(at(0, 0)[3], 0);
     assert!(logo_pixels(b"<html></html>").is_none());
 }
@@ -535,6 +546,29 @@ fn a_contact_photo_is_a_checked_picture_squared() {
     assert!(photo_pixels(&vec![0; MAX_PHOTO_BYTES + 1]).is_none());
 }
 
+#[test]
+fn a_transparent_edge_keeps_its_colour_when_scaled() {
+    // A favicon: its left half red, its right half transparent (saved as black, as many are).
+    let half = image::RgbaImage::from_fn(16, 16, |x, _| if x < 8 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 0, 0]) });
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(half).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).expect("a PNG");
+    let px = icon_pixels(&png).expect("an icon");
+    let y = SIDE / 2;
+    let mut edge = 0;
+    for x in 0..SIDE {
+        let i = ((y * SIDE + x) * 4) as usize;
+        let (rgb, a) = (&px[i..i + 3], px[i + 3]);
+        if a > 0 {
+            // Red, however transparent: no black fringe.
+            assert!(rgb[0] >= 250 && rgb[1] == 0 && rgb[2] == 0, "{rgb:?} at {x}");
+        }
+        if a > 0 && a < 255 {
+            edge += 1;
+        }
+    }
+    assert!(edge > 0, "its edge, partly transparent");
+}
+
 /// A picture of one colour, `w` by `h`, as a file of `format`.
 fn plain(w: u32, h: u32, colour: [u8; 4], format: image::ImageFormat) -> Vec<u8> {
     let mut out = Vec::new();
@@ -543,16 +577,16 @@ fn plain(w: u32, h: u32, colour: [u8; 4], format: image::ImageFormat) -> Vec<u8>
 }
 
 #[test]
-fn a_website_icon_is_drawn_over_white_in_its_disc() {
+fn a_website_icon_is_drawn_on_transparency_in_its_disc() {
     let at = |px: &[u8], x: u32, y: u32| -> [u8; 4] {
         let i = ((y * SIDE + x) * 4) as usize;
         [px[i], px[i + 1], px[i + 2], px[i + 3]]
     };
-    // A small icon: twice its size in the middle, white around it.
+    // A small icon: twice its size in the middle, transparent around it.
     let px = icon_pixels(&plain(16, 16, [255, 0, 0, 255], image::ImageFormat::Png)).expect("an icon");
     assert_eq!(px.len(), (SIDE * SIDE * 4) as usize);
     assert_eq!(at(&px, SIDE / 2, SIDE / 2), [255, 0, 0, 255]);
-    assert_eq!(at(&px, SIDE / 2, 20), [255, 255, 255, 255], "white around it");
+    assert_eq!(at(&px, SIDE / 2, 20)[3], 0, "transparent around it");
     assert_eq!(at(&px, 0, 0)[3], 0, "cut to a disc");
     // A favicon.ico.
     let px = icon_pixels(&plain(32, 32, [0, 128, 0, 255], image::ImageFormat::Ico)).expect("an ICO");
@@ -571,7 +605,7 @@ fn a_website_icon_is_drawn_over_white_in_its_disc() {
 <path class="st0" d="M0,0v144h144V0H0z M100,40h20v20h-20z"/></svg>"##;
     let px = icon_pixels(maker).expect("an SVG icon");
     assert_eq!(at(&px, 20, SIDE / 2), [0x27, 0x34, 0x8b, 255], "its colour from the style sheet");
-    assert_eq!(at(&px, SIDE * 110 / 144, SIDE * 50 / 144), [255, 255, 255, 255], "the hole of the even-odd rule, white");
+    assert_eq!(at(&px, SIDE * 110 / 144, SIDE * 50 / 144)[3], 0, "the hole of the even-odd rule, transparent");
     assert_eq!(at(&px, 0, 0)[3], 0, "cut to a disc");
     assert!(icon_pixels(b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><script>alert(1)</script></svg>").is_none(), "a script draws nothing");
     assert!(icon_pixels(b"<html></html>").is_none());
