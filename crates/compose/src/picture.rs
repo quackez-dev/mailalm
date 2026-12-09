@@ -141,6 +141,12 @@ impl InlineImage {
         Ok(InlineImage { content_id: content_id.to_owned(), content_type, bytes: bytes.into(), width, height })
     }
 
+    /// The same picture under a new content id (its bytes shared): for a picture brought into a
+    /// document where its content id already names another one.
+    pub fn renamed(&self) -> InlineImage {
+        InlineImage { content_id: new_content_id(), ..self.clone() }
+    }
+
     /// The part the MIME builder writes.
     pub fn to_mime(&self) -> mailalm_mime::InlineImage {
         mailalm_mime::InlineImage { content_id: self.content_id.clone(), content_type: self.content_type.to_owned(), bytes: self.bytes.to_vec() }

@@ -1156,18 +1156,9 @@ impl Editor {
             }
             incoming.push(p.clone());
         }
-        let mut images: Vec<InlineImage> = Vec::new();
-        let mut total = self.doc.images.iter().map(|i| i.bytes.len()).sum::<usize>();
-        for p in &incoming {
-            if let Kind::Image(id) = &p.kind
-                && let Some(image) = fragment.image(id)
-                && !self.doc.images.iter().chain(&images).any(|i| i.content_id == image.content_id)
-                && self.doc.images.len() + images.len() < MAX_IMAGES
-                && total + image.bytes.len() <= MAX_IMAGES_BYTES
-            {
-                total += image.bytes.len();
-                images.push(image.clone());
-            }
+        let (images, left_out) = incoming_pictures(&self.doc, fragment, &mut incoming);
+        if left_out {
+            self.problem = Some(ImageError::TooMany);
         }
         self.edit(EditKind::Other, |ed| {
             ed.take_selection();
@@ -1242,15 +1233,17 @@ impl Editor {
 
     /// Replaces the signature (the paragraphs marked as such) with `signature`, where the old one
     /// was, else where [`signature_slot`] says (above a reply's quoted text, or at the end);
-    /// `None` removes it.
+    /// `None` removes it. Its pictures come in as a fragment's do ([`Self::insert_document`]): a
+    /// new content id for one whose id the message gives another picture, and within the
+    /// message's limits ([`Self::take_problem`] says when one was left out).
     pub fn set_signature(&mut self, signature: Option<&Document>) {
-        let incoming: Vec<Paragraph> = signature
+        let mut incoming: Vec<Paragraph> = signature
             .map(|s| s.paragraphs.iter().cloned().map(|mut p| {
                 p.signature = true;
                 p
             }).collect())
             .unwrap_or_default();
-        let images: Vec<InlineImage> = signature.map(|s| s.images.clone()).unwrap_or_default();
+        let mut left_out = false;
         self.edit(EditKind::Other, |ed| {
             let first = ed.doc.paragraphs.iter().position(|p| p.signature);
             ed.doc.paragraphs.retain(|p| !p.signature);
@@ -1258,14 +1251,17 @@ impl Editor {
                 ed.doc.paragraphs.push(Paragraph::default());
             }
             let at = first.unwrap_or_else(|| signature_slot(&ed.doc)).min(ed.doc.paragraphs.len());
-            for image in images {
-                if !ed.doc.images.iter().any(|i| i.content_id == image.content_id) {
-                    ed.doc.images.push(image);
-                }
+            if let Some(from) = signature {
+                let (images, out) = incoming_pictures(&ed.doc, from, &mut incoming);
+                left_out = out;
+                ed.doc.images.extend(images);
             }
             ed.doc.paragraphs.splice(at..at, incoming);
             ed.sel = Selection { anchor: ed.doc.clamp(ed.sel.anchor), head: ed.doc.clamp(ed.sel.head) };
         });
+        if left_out {
+            self.problem = Some(ImageError::TooMany);
+        }
     }
 
     /// The link on the character at `pos` (its `offset` counts characters), and the text of the
@@ -1339,6 +1335,56 @@ impl Editor {
             assert_eq!(self.doc.clamp(pos), pos, "selection out of the document: {pos:?}");
         }
     }
+}
+
+/// The pictures `incoming` (paragraphs of `from`: a fragment pasted, a template, a signature)
+/// bring into `doc`, each once and within a message's limits ([`MAX_IMAGES`],
+/// [`MAX_IMAGES_BYTES`], counted over the pictures `doc`'s paragraphs show). A picture `doc`
+/// already has under the same content id is shared; one whose content id `doc` gives another
+/// picture comes under a new content id, its paragraphs following, so that it never shows the
+/// other one (two signatures, or a picture quoted from a message, with the same id). Whether any
+/// was left out: its paragraphs then name a picture the document doesn't have, and
+/// [`Document::normalize`] drops them.
+fn incoming_pictures(doc: &Document, from: &Document, incoming: &mut [Paragraph]) -> (Vec<InlineImage>, bool) {
+    let shows = |id: &str| doc.paragraphs.iter().any(|p| matches!(&p.kind, Kind::Image(i) if i == id));
+    let shown: Vec<&InlineImage> = doc.images.iter().filter(|i| shows(&i.content_id)).collect();
+    let mut count = shown.len();
+    let mut total: usize = shown.iter().map(|i| i.bytes.len()).sum();
+    let mut added: Vec<InlineImage> = Vec::new();
+    // Content ids of `from` given a new one: (theirs, the new one).
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    let mut left_out = false;
+    for p in incoming.iter_mut() {
+        let Kind::Image(id) = &p.kind else { continue };
+        let id = id.clone();
+        if let Some((_, new)) = renamed.iter().find(|(old, _)| *old == id) {
+            p.kind = Kind::Image(new.clone());
+            continue;
+        }
+        if added.iter().any(|i| i.content_id == id) {
+            continue;
+        }
+        let Some(image) = from.image(&id) else { continue };
+        let image = match doc.image(&id) {
+            // The same picture: shown twice, sent once.
+            Some(there) if there == image => continue,
+            Some(_) => {
+                let new = image.renamed();
+                renamed.push((id, new.content_id.clone()));
+                p.kind = Kind::Image(new.content_id.clone());
+                new
+            }
+            None => image.clone(),
+        };
+        if count >= MAX_IMAGES || total + image.bytes.len() > MAX_IMAGES_BYTES {
+            left_out = true;
+            continue;
+        }
+        count += 1;
+        total += image.bytes.len();
+        added.push(image);
+    }
+    (added, left_out)
 }
 
 /// Where a new signature goes in `doc` (one without a signature): above the quoted text of a
