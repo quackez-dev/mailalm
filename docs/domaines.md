@@ -156,12 +156,12 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
 
 | Domaine | Port | Protocole | Quand |
 |---|---|---|---|
-| résolveur DNS de Windows (celui que Windows est réglé pour utiliser) | celui de Windows | DNS, enregistrements TXT seulement (`DnsQuery_W`, sans fichier `hosts`, NetBIOS ni multidiffusion) | Un expéditeur s'affiche (liste, volet de lecture, popup), **le message est vérifié** et son domaine aussi dans un message vu : `_dmarc.<domaine organisationnel>` (Public Suffix List) ; puis, si la politique (`p`, et `sp` s'il est là) est `quarantine` ou `reject` à 100 %, `default._bimi.<domaine organisationnel>`. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
+| résolveur DNS de Windows (celui que Windows est réglé pour utiliser) | celui de Windows | DNS, enregistrements TXT seulement (`DnsQuery_W`, sans fichier `hosts`, NetBIOS ni multidiffusion) | Un expéditeur s'affiche (liste, volet de lecture, popup), **le message est vérifié** et son domaine aussi dans un message vu : `_dmarc.<domaine organisationnel>` (Public Suffix List) ; puis, si la politique (`p`, et `sp` s'il est là) est `quarantine` ou `reject` à 100 %, `default._bimi.<domaine organisationnel>`. Une fois par domaine, puis après 7 jours (après un échec : 10 minutes, puis 1 heure, puis 1 jour) |
 | **domaine choisi par le domaine expéditeur** (adresse `l=` de son enregistrement BIMI) | 443 (TLS) | HTTPS, une requête `GET` | Le logo SVG du domaine ci-dessus, s'il en publie un : 32 Ko au plus |
 | `graph.microsoft.com` (déjà listé) | 443 (TLS) | HTTPS, `GET /me/contacts/{id}/photo/$value` | Compte Outlook : l'expéditeur affiché est un de vos contacts ; une fois par contact, puis après 7 jours |
 | `*.googleusercontent.com` (en général `lh3.googleusercontent.com`) | 443 (TLS) | HTTPS, une requête `GET` **sans jeton** | Compte Gmail : l'expéditeur affiché est un de vos contacts, un de vos « Autres contacts » ou une personne de l'annuaire, qui a sa propre photo (adresse donnée par l'API People, champ `photos`, déjà sur `people.googleapis.com`) ; une fois par contact, puis après 7 jours |
-| `gravatar.com` (et, par redirection seulement, un nom sous `gravatar.com`) | 443 (TLS) | HTTPS, une requête `GET /avatar/<SHA-256 de l'adresse>?s=96&d=404` | Un expéditeur s'affiche, **le message a réussi DMARC**, hors Indésirables, et ni vos contacts ni l'annuaire n'ont d'image : 1 Mo au plus. Une fois par adresse, puis après 7 jours (1 jour après un échec) |
-| **domaine organisationnel de l'expéditeur**, puis `www.` + ce domaine (et, par redirection seulement, un nom sous ce domaine) | 443 (TLS) | HTTPS, `GET /apple-touch-icon.png`, `GET /favicon.ico`, puis `GET /` (la page d'accueil, 512 Ko au plus, seulement lue pour y trouver `<link rel="icon">`, jamais affichée ni exécutée) et au plus 3 icônes qu'elle déclare **sur le même site** (jamais un autre domaine, ni un CDN : décision du 2026-12-08) | Mêmes conditions, aucune source précédente n'a d'image, et le domaine n'est **pas un service de courriel public** (gmail.com, outlook.com, hotmail.*, yahoo.*, icloud.com, videotron.ca, bell.net…) : 1 Mo au plus. Une fois par domaine, puis après 7 jours (1 jour après un échec) |
+| `gravatar.com` (et, par redirection seulement, un nom sous `gravatar.com`) | 443 (TLS) | HTTPS, une requête `GET /avatar/<SHA-256 de l'adresse>?s=96&d=404` | Un expéditeur s'affiche, **le message a réussi DMARC**, hors Indésirables, et ni vos contacts ni l'annuaire n'ont d'image : 1 Mo au plus. Une fois par adresse, puis après 7 jours (après un échec : 10 minutes, puis 1 heure, puis 1 jour) |
+| **domaine organisationnel de l'expéditeur**, puis `www.` + ce domaine (et, par redirection seulement, un nom sous ce domaine) | 443 (TLS) | HTTPS, `GET /apple-touch-icon.png`, `GET /favicon.ico`, puis `GET /` (la page d'accueil, 512 Ko au plus, seulement lue pour y trouver `<link rel="icon">`, jamais affichée ni exécutée) et au plus 3 icônes qu'elle déclare **sur le même site** (jamais un autre domaine, ni un CDN : décision du 2026-12-08) | Mêmes conditions, aucune source précédente n'a d'image, et le domaine n'est **pas un service de courriel public** (gmail.com, outlook.com, hotmail.*, yahoo.*, icloud.com, videotron.ca, bell.net…) : 1 Mo au plus. Une fois par domaine, puis après 7 jours (après un échec : 10 minutes, puis 1 heure, puis 1 jour) |
 
 - **Activé par défaut**, chaque source aussi ; désactivable en bloc ou source par source dans Réglages, Sécurité.
   Tout désactivé : rien n'est cherché, affiché ni écrit.
@@ -186,7 +186,10 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
 - **Adresses et délais** : un hôte choisi par un message (logo, icône, image distante, désabonnement) n'est joint
   que sur le port 443 et à une adresse publique d'Internet (ni boucle locale, ni réseau privé, ni lien local, ni
   IPv4 cachée dans IPv6) ; MailALM se connecte à l'adresse qu'il a vérifiée. 15 s par téléchargement (30 s pour
-  le désabonnement), 40 s par recherche d'image.
+  le désabonnement) ; une recherche d'image n'envoie plus de requête à un nom (le site, puis son nom `www.` ; le
+  domaine d'un logo) 90 s après la première : une recherche finit en quelques minutes au plus, sans échouer
+  parce que toute la suite a pris plus d'un seul délai (décision du 2026-12-09). Une recherche qui échoue est
+  refaite après 10 minutes, puis 1 heure, puis 1 jour.
 - **Le logo** : `https://` seulement, en TLS vérifié ; une adresse IP, `localhost` ou un nom du réseau local est
   refusé avant tout envoi ; une redirection n'est pas suivie ; seule une réponse `200` est gardée. La requête ne
   porte que `Host`, `User-Agent: MailALM/<version>` et `Accept: image/svg+xml` : ni cookie, ni `Referer`, ni
@@ -211,7 +214,11 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
   IP du PC demander son icône. PNG, JPEG, GIF ou ICO reconnus par leur contenu, décodés avec limites, ou SVG lu
   par le lecteur SVG plafonné de MailALM, comme un logo BIMI (choix de l'utilisateur du 2026-12-08 : ni script,
   ni texte, ni image, ni référence externe). Dessinée dans un disque, sur fond transparent : la ligne de la liste
-  paraît à travers, comme dans eM Client (choix de l'utilisateur du 2026-12-09).
+  paraît à travers, comme dans eM Client (choix de l'utilisateur du 2026-12-09). Une icône d'une seule couleur
+  qui remplit son carré (un carré blanc : 98 % de ses pixels opaques à moins de 24 niveaux d'une même couleur, et
+  couvrant au moins 90 % du carré) ne compte pas : la suivante est essayée, sinon les initiales (décision du
+  2026-12-09). Un dessin d'une seule couleur sur fond transparent (un logo monochrome, une lettre) reste une
+  icône.
 - **Gravatar et icône** : `https://` seulement, en TLS vérifié, sans cookie, `Referer` ni identifiant ; une adresse
   IP, `localhost` ou un nom du réseau local est refusé ; trois redirections au plus, chacune sur le même site
   (`gravatar.com`, ou le domaine de l'expéditeur et ses sous-domaines), jamais vers un autre ; 1 Mo au plus.
