@@ -111,3 +111,9 @@ pub(crate) fn strong(ui: &mut Ui, text: &str) -> Response {
     let b = Button::new(RichText::new(text).font(fonts::semibold(13.0)).color(t::on_accent())).fill(t::accent()).corner_radius(8);
     look::add(ui, true, vec2(14.0, 8.0), b)
 }
+
+/// An answer that deletes, filled with the danger colour: Remove the account.
+pub(crate) fn danger(ui: &mut Ui, text: &str) -> Response {
+    let b = Button::new(RichText::new(text).font(fonts::semibold(13.0)).color(Color32::from_rgb(0x1a, 0x05, 0x05))).fill(t::danger()).corner_radius(8);
+    look::add(ui, true, vec2(14.0, 8.0), b)
+}

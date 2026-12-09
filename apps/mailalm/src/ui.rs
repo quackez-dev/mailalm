@@ -906,8 +906,15 @@ impl MailApp {
             self.reading = None;
             self.selection.clear();
         }
-        self.composes.retain(|c| c.account != id);
+        // CraftTools: UI-7. What it had waiting is dropped, not sent, as its dialog said: its
+        // windows close (their conversation with Antidote ends), its messages in their undo delay
+        // or handed to its worker and its scheduled messages are forgotten.
+        let dropped = !self.sending.account_waiting(&self.composes, id).lines().is_empty();
+        for c in self.composes.iter_mut().filter(|c| c.account == id) {
+            c.close_antidote();
+        }
         self.forget_sending(id);
+        self.composes.retain(|c| c.account != id);
         if self.review.as_ref().is_some_and(|r| r.key.account == id) {
             self.review = None;
         }
@@ -921,7 +928,11 @@ impl MailApp {
             Some(a) => View::Folder(a.id, None),
             None => View::Unified,
         };
-        self.say(trf!("{name} was removed from MailALM. Its mail on the server is untouched.", name = name));
+        if dropped {
+            self.say(trf!("{name} was removed from MailALM, with what was waiting in it: nothing was sent. Its mail on the server is untouched.", name = name));
+        } else {
+            self.say(trf!("{name} was removed from MailALM. Its mail on the server is untouched.", name = name));
+        }
     }
 }
 
@@ -2338,18 +2349,40 @@ impl MailApp {
         self.account_form_dialog(&ctx);
         if let Some(id) = self.confirm_remove {
             let name = self.account(id).map(|a| a.name.clone()).unwrap_or_default();
+            // CraftTools: UI-7. What the account has waiting, said before it is dropped (the
+            // AppDialogs mockup's "Remove the account …?").
+            let lines = self.sending.account_waiting(&self.composes, id).lines();
             let mut answer: Option<bool> = None;
-            let m = egui::Modal::new(Id::unique("mailalm-confirm-remove")).show(&ctx, |ui| {
-                ui.set_width(420.0);
-                ui.heading(trf!("Remove {name}?", name = name));
-                ui.add_space(6.0);
-                ui.label(tr("MailALM forgets the account, its password or sign-in and its cached mail on this PC. The mail on the server is not touched."));
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui.button(tr("Remove")).clicked() {
+            let m = dialog::modal(Id::unique("mailalm-confirm-remove")).show(&ctx, |ui| {
+                ui.set_width(dialog::WIDTH);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                dialog::heading(ui, Icon::Trash, t::danger(), &trf!("Remove the account {name}?", name = name));
+                if lines.is_empty() {
+                    dialog::paragraph(ui, tr("MailALM forgets the account, its password or sign-in and its cached mail on this PC. The mail on the server is not touched."), 13.0, t::muted(), 14, 0);
+                } else {
+                    dialog::paragraph(ui, tr("Its mail, calendars and settings on this PC are deleted. On the server, nothing changes. Still waiting in this account:"), 13.0, t::muted(), 14, 8);
+                    dialog::list(ui, |ui| {
+                        for (n, (icon, text)) in lines.iter().enumerate() {
+                            if n > 0 {
+                                dialog::rule(ui);
+                            }
+                            Frame::new().inner_margin(Margin::symmetric(0, 9)).show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                                    icons::paint_with(ui.painter(), r, *icon, t::muted(), 1.8);
+                                    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(t::text())).wrap());
+                                });
+                            });
+                        }
+                    });
+                    dialog::paragraph(ui, tr("They are not sent and are deleted with the account."), 12.0, t::faint(), 12, 0);
+                }
+                dialog::footer(ui, 16.0, |ui| {
+                    if dialog::danger(ui, tr("Remove the account")).clicked() {
                         answer = Some(true);
                     }
-                    if ui.button(tr("Cancel")).clicked() {
+                    if dialog::quiet(ui, tr("Cancel")).clicked() {
                         answer = Some(false);
                     }
                 });
