@@ -135,3 +135,14 @@ License 1.1, copied in `apps/mailalm/fonts/Inter-LICENSE.txt`. MailALM embeds th
 | `Inter-Medium.ttf` | `97ad806f526e41546d46365bb3a393145f75b7b1568913db74549ad8b8dba872` |
 | `Inter-SemiBold.ttf` | `78a843fade9d4612a5567302fb595b56976eb5fcebf4fea5a5912d638bafcde3` |
 | `Inter-Bold.ttf` | `288316099b1e0a47a4716d159098005eef7c0066921f34e3200393dbdb01947f` |
+
+## Public Suffix List
+
+`crates/safety/data/public_suffix_list.dat` is the Public Suffix List (https://publicsuffix.org), unchanged, as
+publicsuffix.org served it on 2026-12-09 (`VERSION: 2026-12-08_11-54-28_UTC`, commit
+`d5115742d9ef78a8a001a1b6f8b3daca82a58ed1` of https://github.com/publicsuffix/list, checked identical to the
+file of that commit). It is licensed under the Mozilla Public License 2.0 (its own header says so; the licence
+text is at https://mozilla.org/MPL/2.0/). SHA-256:
+`95467c8889d675b73b7c32c955376487a2403cc3dcd4736cd6ce7a09a89328e2` (checked by the build). MailALM reads it
+with its own code (`crates/safety/src/psl.rs`) for the organizational domain of a sender's domain. It is updated
+only on purpose, never at run time.

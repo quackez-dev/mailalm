@@ -56,6 +56,10 @@ jobs:
           persist-credentials: false
           lfs: false
 
+      # Data embedded in MailALM, checked against the sums recorded with it (ATTRIBUTION.md).
+      - name: Check the embedded data
+        run: sha256sum -c crates/safety/data/public_suffix_list.dat.sha256
+
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal

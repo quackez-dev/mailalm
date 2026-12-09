@@ -1,2 +1,4 @@
 *.ico binary
 *.manifest text eol=crlf
+# The Public Suffix List, embedded as published (LF endings, checked by its SHA-256 in CI).
+crates/safety/data/public_suffix_list.dat -text

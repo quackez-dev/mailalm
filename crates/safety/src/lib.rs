@@ -9,6 +9,7 @@
 //!   always possible.
 //! - [`authentication`] reads the SPF, DKIM and DMARC results of the message from its first
 //!   `Authentication-Results` header (the one the receiving provider added on top).
+//! - [`psl`] gives a host's organizational domain from the embedded Public Suffix List.
 //! - [`files`] writes a saved attachment with Windows' "came from the internet" mark
 //!   (Mark-of-the-Web), and keeps the folder of copies opened with Windows.
 //!
@@ -22,6 +23,7 @@ mod auth;
 mod content;
 pub mod files;
 mod names;
+pub mod psl;
 
 pub use auth::{Authentication, Check, DmarcAlert, SenderCheck, Verdict, authentication, dmarc_alert, sender_dmarc};
 pub use content::{App, ArchiveInfo, ImageFormat, Macros, OfficeFormat, OfficeInfo, ProgramKind, RealType, TextKind, detect};
