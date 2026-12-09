@@ -1759,21 +1759,33 @@ pub(crate) fn paint_avatar(p: &Painter, centre: Pos2, radius: f32, picture: Opti
 
 /// A sender's picture as a disc whose rim egui smooths: a fan of triangles, then a ring one
 /// screen pixel wide fading out. The picture's own cut edge (made on 96 pixels, drawn on far
-/// fewer, which egui's renderer shrinks without mipmaps) is left just outside.
+/// fewer, which egui's renderer shrinks without mipmaps) is left just outside. A white disc of
+/// the same shape goes under it: what the picture leaves transparent (a logo's background, a
+/// photo saved with transparency) shows white, not the list behind (as eM Client does).
 fn picture_disc(p: &Painter, centre: Pos2, radius: f32, id: egui::TextureId) {
-    use egui::epaint::{Mesh, Vertex};
+    p.add(egui::Shape::mesh(disc_mesh(p, centre, radius, None)));
+    p.add(egui::Shape::mesh(disc_mesh(p, centre, radius, Some(id))));
+}
+
+/// The disc of [`picture_disc`]: textured with `texture`'s disc, or plain white (`None`).
+fn disc_mesh(p: &Painter, centre: Pos2, radius: f32, texture: Option<egui::TextureId>) -> egui::epaint::Mesh {
+    use egui::epaint::{Mesh, Vertex, WHITE_UV};
     let pixel = 1.0 / p.pixels_per_point().max(0.1);
     let (inner, outer) = ((radius - pixel * 0.5).max(0.0), radius + pixel * 0.5);
     // The texture's disc, short of its smoothed edge (a texel and a half).
     let half = crate::senders::SIDE as f32 / 2.0;
     let reach = 0.5 * (half - 1.5) / half;
     let segments = ((radius / pixel) as u32).clamp(24, 128);
-    let mut mesh = Mesh::with_texture(id);
-    mesh.vertices.push(Vertex { pos: centre, uv: pos2(0.5, 0.5), color: Color32::WHITE });
+    let mut mesh = match texture {
+        Some(id) => Mesh::with_texture(id),
+        None => Mesh::default(),
+    };
+    let uv_at = |dir: Vec2| if texture.is_some() { pos2(0.5 + dir.x * reach, 0.5 + dir.y * reach) } else { WHITE_UV };
+    mesh.vertices.push(Vertex { pos: centre, uv: uv_at(Vec2::ZERO), color: Color32::WHITE });
     for i in 0..segments {
         let angle = std::f32::consts::TAU * i as f32 / segments as f32;
         let dir = Vec2::angled(angle);
-        let uv = pos2(0.5 + dir.x * reach, 0.5 + dir.y * reach);
+        let uv = uv_at(dir);
         mesh.vertices.push(Vertex { pos: centre + dir * inner, uv, color: Color32::WHITE });
         mesh.vertices.push(Vertex { pos: centre + dir * outer, uv, color: Color32::TRANSPARENT });
     }
@@ -1783,7 +1795,7 @@ fn picture_disc(p: &Painter, centre: Pos2, radius: f32, id: egui::TextureId) {
         mesh.add_triangle(a, a + 1, b + 1);
         mesh.add_triangle(a, b + 1, b);
     }
-    p.add(egui::Shape::mesh(mesh));
+    mesh
 }
 
 impl MailApp {

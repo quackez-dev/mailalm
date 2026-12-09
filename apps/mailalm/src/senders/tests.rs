@@ -502,3 +502,33 @@ fn a_home_page_declares_its_icons_on_its_own_site_only() {
     // `<linkx>` is another element; a page cut in a tag is read up to there.
     assert!(declared_icons(br#"<linkx rel="icon" href="/a.png"><link rel="icon" href="/b"#, "example.com", "example.com").len() <= 1);
 }
+
+/// The people search: the internet's pictures only for a domain whose mail passed DMARC, and a
+/// recipient's Gravatar picture only read from the disk, never asked of Gravatar.
+#[test]
+fn the_people_search_shows_known_pictures_only() {
+    let folder = scratch("people");
+    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    // A domain that never passed: nothing from the internet, no contact: nothing asked.
+    s.want_person("ann@unknown.example");
+    assert!(s.jobs.is_empty());
+    assert!(s.person_picture("ann@unknown.example").is_none());
+    // A domain that passed: Gravatar from the disk only, then the domain's logo looked up.
+    s.passes.record("example.com", crate::time::now());
+    s.want_person("Jo@Example.com");
+    assert_eq!(s.jobs.len(), 2);
+    assert!(matches!(&s.jobs[0], Job::Kept { key: Key::Gravatar(a), .. } if a == "jo@example.com"));
+    assert_eq!(s.jobs[1].key(), &Key::Domain("example.com".to_owned()));
+    // Asked again while under way: nothing more.
+    s.want_person("jo@example.com");
+    assert_eq!(s.jobs.len(), 2);
+    // Gravatar had nothing kept for this address: looked up at once if this person writes.
+    let (key, got) = run(s.jobs.pop_front().expect("the Gravatar job"), 1_800_000_000);
+    assert_eq!(key, Key::Gravatar("jo@example.com".to_owned()));
+    assert!(matches!(got, Got::Nothing(1_800_000_000)));
+    // Off: nothing.
+    s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
+    s.want_person("jo@example.com");
+    assert!(s.person_picture("jo@example.com").is_none());
+    let _ = std::fs::remove_dir_all(&folder);
+}

@@ -192,12 +192,16 @@ enum Job {
     /// A picture from the internet (a domain's logo, a Gravatar picture, a website's icon), from
     /// the disk when it is there, fresh and for the same tag; else looked up.
     Web { key: Key, path: PathBuf, within: PathBuf, tag: String },
+    /// A picture from the internet read from the disk only (a Gravatar picture for the people
+    /// search): none when it isn't there, fresh, and to be looked for again at once, so that a
+    /// sender's lookup isn't held back by it.
+    Kept { key: Key, path: PathBuf, tag: String },
 }
 
 impl Job {
     fn key(&self) -> &Key {
         match self {
-            Job::Cached { key, .. } | Job::Photo { key, .. } | Job::Web { key, .. } => key,
+            Job::Cached { key, .. } | Job::Photo { key, .. } | Job::Web { key, .. } | Job::Kept { key, .. } => key,
         }
     }
 }
@@ -361,6 +365,67 @@ impl Senders {
                 return;
             }
         }
+    }
+
+    /// The picture of a person the people search shows (a recipient typed, a guest), when there is
+    /// one ready: as for a sender, the internet's pictures only for a domain whose mail passed
+    /// DMARC (no message to read it from here), and a Gravatar picture only when one was already
+    /// found for that address (a sender's): a recipient's address is never sent to Gravatar. A
+    /// source not looked up yet is passed over rather than waited for.
+    pub(crate) fn person_picture(&self, address: &str) -> Option<TextureId> {
+        if !self.choice.on {
+            return None;
+        }
+        let address = address.trim().to_ascii_lowercase();
+        let now = crate::time::now();
+        for (source, _) in self.sources(&address, self.person_internet(&address, now), now) {
+            match self.slots.get(&source) {
+                Some(s) if s.texture.is_some() => return s.texture.as_ref().map(TextureHandle::id),
+                Some(s) if s.done => {}
+                // A Gravatar picture never looked for: none, for a recipient.
+                None if matches!(source, Key::Gravatar(_)) => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The picture of a person the people search shows is wanted: its sources looked up as for a
+    /// sender ([`Senders::person_picture`]), but a Gravatar picture only read from the disk, kept
+    /// from a sender's lookup, never asked of Gravatar.
+    pub(crate) fn want_person(&mut self, address: &str) {
+        if !self.choice.on {
+            return;
+        }
+        let now = crate::time::now();
+        let address = address.trim().to_ascii_lowercase();
+        let internet = self.person_internet(&address, now);
+        for (source, tag) in self.sources(&address, internet, now) {
+            if let Key::Gravatar(a) = &source {
+                if !self.slots.contains_key(&source) {
+                    let path = cache::gravatar_path(&self.dir, a);
+                    self.start(source.clone(), Job::Kept { key: source.clone(), path, tag });
+                }
+                if self.slots.get(&source).is_none_or(|s| s.texture.is_none()) {
+                    continue;
+                }
+                return;
+            }
+            let has_none = self.slots.get(&source).is_some_and(|s| s.done && s.texture.is_none());
+            if self.due(&source, now) {
+                let job = self.job_for(source.clone(), tag);
+                self.start(source, job);
+            }
+            if !has_none {
+                return;
+            }
+        }
+    }
+
+    /// Whether the internet's pictures may be shown for a person of the people search: mail from
+    /// that address's domain passed DMARC (as the message list and the reading pane saw it).
+    fn person_internet(&self, address: &str, now: i64) -> bool {
+        bimi::domain_of(address).is_some_and(|d| self.passes.passed(&d, now))
     }
 
     /// Where a sender's picture may come from, in order, each with its tag, as eM Client looks
@@ -630,6 +695,13 @@ fn run(job: Job, now: i64) -> (Key, Got) {
             };
             let old = cache::read(&path);
             (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now)))
+        }
+        Job::Kept { key, path, tag } => {
+            let got = match cache::read(&path) {
+                Some(e) if e.tag == tag && cache::fresh(e.kind, e.at, now) => from_entry(e),
+                _ => Got::Nothing(now),
+            };
+            (key, got)
         }
         Job::Web { key, path, within, tag } => {
             let old = cache::read(&path).filter(|e| e.tag == tag);

@@ -32,7 +32,7 @@ impl MailApp {
         let ctx = ui.ctx().clone();
         let cx = Ctx { ws: &self.ws, engine: &self.engine };
         let senders = &self.senders;
-        let picture = |address: &str| senders.picture(address, None, crate::senders::Dmarc::Unknown, false);
+        let picture = |address: &str| senders.person_picture(address);
         let noted = self.pim.event_windows(&ctx, &cx, &picture);
         self.pim.reminders_tick(&ctx, &cx);
         self.people_noted(noted);
