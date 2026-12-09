@@ -24,9 +24,16 @@ fn when(e: &Event, t: i64, zones: &dyn ZoneRules) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02} ({name})", s / 3600, s % 3600 / 60)
 }
 
-/// What a meeting message's text says of the event.
+/// What an answer's text says of the event: its title and time alone. The place, the link and
+/// the notes are the organizer's (or whoever wrote the invitation): they are not sent back from
+/// the user's account.
+fn short_summary(e: &Event, zones: &dyn ZoneRules) -> String {
+    format!("{}\n\nWhen: {} to {}", if e.title.is_empty() { "(no title)" } else { &e.title }, when(e, e.start, zones), when(e, e.end, zones))
+}
+
+/// What an invitation's or a cancellation's text says of the event (the user organizes it).
 fn summary(e: &Event, zones: &dyn ZoneRules) -> String {
-    let mut out = format!("{}\n\nWhen: {} to {}", if e.title.is_empty() { "(no title)" } else { &e.title }, when(e, e.start, zones), when(e, e.end, zones));
+    let mut out = short_summary(e, zones);
     if !e.location.is_empty() {
         out.push_str(&format!("\nWhere: {}", e.location));
     }
@@ -118,7 +125,7 @@ pub(crate) fn reply(e: &Event, me: &Person, answer: Response, proposal: Option<(
     if !comment.trim().is_empty() {
         body.push_str(&format!("\n\n{}", comment.trim()));
     }
-    body.push_str(&format!("\n\n{}", summary(e, zones)));
+    body.push_str(&format!("\n\n{}", short_summary(e, zones)));
     let subject = if proposal.is_some() { format!("New time proposed: {}", e.title) } else { format!("{what}: {}", e.title) };
     Some(Outgoing { from: me.clone(), to: vec![person(organizer)], subject, text: body, calendar: Some(CalendarPart { method: method.code().to_owned(), text }), ..Outgoing::default() })
 }
@@ -178,6 +185,20 @@ mod tests {
         assert_eq!(cal.method, "REPLY");
         let unfolded = cal.text.replace("\r\n ", "");
         assert!(unfolded.contains("PARTSTAT=ACCEPTED") && unfolded.contains("mailto:zoe@studio.example"), "{unfolded}");
+        assert!(r.text.contains("Mix review") && r.text.contains("See you") && r.text.contains("(UTC)"), "{}", r.text);
+
+        // The invitation's place, link and notes are not sent back.
+        let detailed = Event {
+            location: "Room 9".into(),
+            description: "Bring the stems: https://files.example/x".into(),
+            online: mailalm_model::pim::OnlineMeeting::at("https://meet.example/abc"),
+            ..e.clone()
+        };
+        let r = reply(&detailed, &zoe, Response::Accepted, None, "", &UtcOnly, 0).expect("written");
+        for leaked in ["Room 9", "Bring the stems", "files.example", "meet.example", "Organizer:"] {
+            assert!(!r.text.contains(leaked), "{leaked}: {}", r.text);
+            assert!(!r.calendar.as_ref().is_some_and(|c| c.text.contains(leaked)), "{leaked} in the calendar");
+        }
 
         let counter = reply(&e, &zoe, Response::Tentative, Some((e.start + 3600, e.end + 3600)), "", &UtcOnly, 0).expect("written");
         assert_eq!(counter.calendar.map(|c| c.method), Some("COUNTER".to_owned()));
