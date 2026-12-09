@@ -139,6 +139,10 @@ fn eml_export_writes_the_same_bytes() {
     let to = dir.join("one.eml");
     eml::export(&store, "INBOX", 1, &to).unwrap();
     assert_eq!(fs::read(&to).unwrap(), ONE);
+    if cfg!(windows) {
+        let mark = fs::read_to_string(mailalm_safety::files::zone_stream(&to)).unwrap();
+        assert!(mark.contains("ZoneId=3"), "marked as coming from the internet");
+    }
     assert!(eml::export(&store, "INBOX", 2, &dir.join("two.eml")).is_err(), "not in the cache");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -152,6 +156,10 @@ fn mbox_export_of_a_folder() {
     let done = mbox::export(&store, "INBOX", &to, &Cancel::new(), &mut |n, of| told.push((n, of))).unwrap();
     assert_eq!((done.written, done.missing, done.cancelled), (1, 1, false));
     assert_eq!(told, [(1, 2), (2, 2)]);
+    if cfg!(windows) {
+        let mark = fs::read_to_string(mailalm_safety::files::zone_stream(&to)).unwrap();
+        assert!(mark.contains("ZoneId=3"), "marked as coming from the internet");
+    }
     let (report, items) = collect(|sink| mbox::import_file(&to, &[], sink, &Cancel::new()));
     assert_eq!(report.unwrap().messages, 1);
     assert_eq!(items[0].raw, ONE);

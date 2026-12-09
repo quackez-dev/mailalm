@@ -10,12 +10,16 @@ use mailalm_store::Store;
 use crate::{Cancel, Item, MAX_MESSAGE, Report, Run, Sink, Skip, mbox, walk};
 
 /// Writes message `uid` of `folder`, as the cache keeps it (the source the server sent), to the
-/// file `to`: the same bytes, written beside and renamed over it in one step.
+/// file `to`: the same bytes, written beside and renamed over it in one step. Then the
+/// Mark-of-the-Web, as on a saved attachment: the message came from the internet, and opening
+/// the file hands it to another mail program (a drive that keeps no streams goes without).
 pub fn export(store: &Store, folder: &str, uid: u32, to: &Path) -> io::Result<()> {
     let raw = store
         .message(folder, uid)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "This message is not in the cache yet: open it once, then export it."))?;
-    mailalm_store::write_atomic(to, &raw)
+    mailalm_store::write_atomic(to, &raw)?;
+    mailalm_safety::files::mark(to);
+    Ok(())
 }
 
 /// A file name to suggest for a message saved as `extension` (`eml`, `pdf`): its subject made a

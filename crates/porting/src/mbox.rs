@@ -119,7 +119,8 @@ pub struct Exported {
 
 /// Writes the messages of `folder` that the cache holds to the mbox file `to`, oldest first.
 /// `progress` is told the messages done and their number. The file is written beside `to`, then
-/// renamed over it: a cancelled or failed export leaves no half file.
+/// renamed over it: a cancelled or failed export leaves no half file. The file written gets the
+/// Mark-of-the-Web, as a saved attachment does (its messages came from the internet).
 pub fn export(store: &Store, folder: &str, to: &Path, cancel: &Cancel, progress: &mut dyn FnMut(usize, usize)) -> io::Result<Exported> {
     let summaries = store.summaries(folder);
     let mut tmp = to.as_os_str().to_owned();
@@ -160,6 +161,7 @@ pub fn export(store: &Store, folder: &str, to: &Path, cancel: &Cancel, progress:
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    mailalm_safety::files::mark(to);
     Ok(done)
 }
 
