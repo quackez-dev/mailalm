@@ -7,8 +7,10 @@
 //! keeps, then its attachments: files, and attached messages rebuilt the same way, at most
 //! [`MAX_EMBEDDED`] deep. Everything taken from the file is cleaned before it goes in a header
 //! (control characters, line ends, brackets), and the files of one item are capped in number and
-//! in bytes ([`Budget`]).
+//! in bytes ([`Budget`]): an attachment is read only when the budget has bytes left, and none of
+//! its values may be larger than what is left, refused before its blocks are read.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use mail_builder::MessageBuilder;
@@ -16,9 +18,9 @@ use mail_builder::headers::address::Address;
 use mail_builder::headers::date::Date;
 use mail_builder::mime::MimePart;
 use mailalm_model::{Flags, Person};
-use mailalm_pst::{Attachment, AttachmentData, Message, Properties, PropertyValue, Row, Table};
+use mailalm_pst::{Attachment, AttachmentData, Message, Properties, PropertyValue, PstFile, Row, Table};
 
-use crate::{MAX_MESSAGE, Skip};
+use crate::{Cancel, MAX_MESSAGE, Skip};
 
 // Properties of a message (MS-OXPROPS).
 const MESSAGE_CLASS: u16 = 0x001A;
@@ -69,15 +71,32 @@ const MAX_ID: usize = 900;
 const FILETIME_TO_UNIX: i64 = 11_644_473_600;
 
 /// What the files of one item may still bring: attachments, and their bytes (a third less than
-/// [`MAX_MESSAGE`], what base64 makes of them fits).
+/// [`MAX_MESSAGE`], what base64 makes of them fits). With the file they are read from (what one
+/// value may be is narrowed to `bytes` while an attachment is read), and the import's [`Cancel`],
+/// looked at before each attachment.
 pub(crate) struct Budget {
     parts: usize,
     bytes: usize,
+    file: Rc<PstFile>,
+    cancel: Cancel,
 }
 
 impl Budget {
-    pub(crate) fn new() -> Self {
-        Budget { parts: MAX_PARTS, bytes: MAX_MESSAGE / 4 * 3 }
+    pub(crate) fn new(file: Rc<PstFile>, cancel: Cancel) -> Self {
+        Budget { parts: MAX_PARTS, bytes: MAX_MESSAGE / 4 * 3, file, cancel }
+    }
+
+    /// Attachment `nid` of `m`, read only when the budget has bytes left: no value of it (its
+    /// file, an attached message's text) may be larger than what is left, an error before its
+    /// blocks are read. `None` when it can't be read, or doesn't fit.
+    fn read(&self, m: &Rc<Message>, nid: u32) -> Option<Attachment> {
+        if self.bytes == 0 || self.file.read_left() == Some(0) {
+            return None;
+        }
+        self.file.set_max_value_size(self.bytes.min(MAX_MESSAGE) as u64);
+        let read = Attachment::read(m.clone(), nid);
+        self.file.set_max_value_size(MAX_MESSAGE as u64);
+        read.ok()
     }
 }
 
@@ -279,17 +298,22 @@ fn ids(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// The item's attachments, put on `b`: each file, and each attached message rebuilt.
+/// The item's attachments, put on `b`: each file, and each attached message rebuilt. A row that
+/// names an attachment again is passed over; a cancelled import stops before the next one.
 fn attachments(m: &Rc<Message>, b: &mut MessageBuilder<'static>, has_html: bool, depth: usize, budget: &mut Budget, left_out: &mut u64) {
     let Some(table) = m.attachment_table() else { return };
-    let rows: Vec<u32> = table.rows_matrix().map(|r| r.id()).collect();
-    for nid in rows {
-        if budget.parts == 0 {
+    let mut seen: HashSet<u32> = HashSet::new();
+    for row in table.rows_matrix() {
+        if budget.cancel.is_cancelled() {
+            return;
+        }
+        let nid = row.id();
+        if budget.parts == 0 || !seen.insert(nid) {
             *left_out += 1;
             continue;
         }
         budget.parts -= 1;
-        let Ok(mut a) = Attachment::read(m.clone(), nid) else {
+        let Some(mut a) = budget.read(m, nid) else {
             *left_out += 1;
             continue;
         };
