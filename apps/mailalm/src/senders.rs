@@ -203,9 +203,9 @@ enum Job {
     /// A picture from the internet (a domain's logo, a Gravatar picture, a website's icon), from
     /// the disk when it is there, fresh and for the same tag; else looked up.
     Web { key: Key, path: PathBuf, within: PathBuf, tag: String },
-    /// A picture from the internet read from the disk only (a Gravatar picture for the people
-    /// search): none when it isn't there, fresh, and to be looked for again at once, so that a
-    /// sender's lookup isn't held back by it.
+    /// A picture from the internet read from the disk only (for the people search: nothing is
+    /// asked of the internet while the user types): none when it isn't there, fresh, and to be
+    /// looked for again at once, so that a sender's lookup isn't held back by it.
     Kept { key: Key, path: PathBuf, tag: String },
 }
 
@@ -478,10 +478,10 @@ impl Senders {
     }
 
     /// The picture of a person the people search shows (a recipient typed, a guest), when there is
-    /// one ready: as for a sender, the internet's pictures only for a domain whose mail passed
-    /// DMARC (no message to read it from here), and a Gravatar picture only when one was already
-    /// found for that address (a sender's): a recipient's address is never sent to Gravatar. A
-    /// source not looked up yet is passed over rather than waited for.
+    /// one ready: as for a sender, the internet's pictures only for an organization whose mail
+    /// passed DMARC (no message to read it from here), and only those already found (a sender's,
+    /// in this session or kept on disk): nothing is asked of the internet while the user types. A
+    /// picture of the internet not found yet is passed over rather than waited for.
     pub(crate) fn person_picture(&self, address: &str) -> Option<TextureId> {
         if !self.choice.on {
             return None;
@@ -492,17 +492,18 @@ impl Senders {
             match self.slots.get(&source) {
                 Some(s) if s.texture.is_some() => return s.texture.as_ref().map(TextureHandle::id),
                 Some(s) if s.done => {}
-                // A Gravatar picture never looked for: none, for a recipient.
-                None if matches!(source, Key::Gravatar(_)) => {}
+                // From the internet and not found yet: none, for a person typed.
+                _ if from_internet(&source) => {}
                 _ => return None,
             }
         }
         None
     }
 
-    /// The picture of a person the people search shows is wanted: its sources looked up as for a
-    /// sender ([`Senders::person_picture`]), but a Gravatar picture only read from the disk, kept
-    /// from a sender's lookup, never asked of Gravatar.
+    /// The picture of a person the people search shows is wanted: the photos of the user's
+    /// contacts looked up as for a sender ([`Senders::person_picture`]), but the internet's
+    /// pictures (Gravatar, a logo, a website's icon) only read from the disk, kept from a sender's
+    /// lookup: no DNS question, no request goes out while the user types a recipient or a guest.
     pub(crate) fn want_person(&mut self, address: &str) {
         if !self.choice.on {
             return;
@@ -511,9 +512,9 @@ impl Senders {
         let address = address.trim().to_ascii_lowercase();
         let internet = self.person_internet(&address, now);
         for (source, tag) in self.sources(&address, internet, now) {
-            if let Key::Gravatar(a) = &source {
+            if from_internet(&source) {
                 if !self.slots.contains_key(&source) {
-                    let path = cache::gravatar_path(&self.dir, a);
+                    let path = self.path_of(&source);
                     self.start(source.clone(), Job::Kept { key: source.clone(), path, tag });
                 }
                 if self.slots.get(&source).is_none_or(|s| s.texture.is_none()) {
@@ -573,14 +574,19 @@ impl Senders {
         out
     }
 
-    /// The lookup of a source, with its tag.
-    fn job_for(&self, key: Key, tag: String) -> Job {
-        let path = match &key {
+    /// Where a source's picture is kept on disk.
+    fn path_of(&self, key: &Key) -> PathBuf {
+        match key {
             Key::Contact(account, id) => cache::photo_path(&self.dir, account.0, id),
             Key::Domain(domain) => cache::logo_path(&self.dir, domain),
             Key::Gravatar(address) => cache::gravatar_path(&self.dir, address),
             Key::Site(domain) => cache::site_path(&self.dir, domain),
-        };
+        }
+    }
+
+    /// The lookup of a source, with its tag.
+    fn job_for(&self, key: Key, tag: String) -> Job {
+        let path = self.path_of(&key);
         if matches!(key, Key::Contact(..)) {
             Job::Cached { key, path, tag }
         } else {
@@ -772,6 +778,12 @@ impl Senders {
             }
         }
     }
+}
+
+/// Whether a source's picture comes from the internet (Gravatar, a logo, a website's icon) rather
+/// than the user's accounts.
+fn from_internet(key: &Key) -> bool {
+    !matches!(key, Key::Contact(..))
 }
 
 /// The file of the domains that passed DMARC.

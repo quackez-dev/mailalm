@@ -602,8 +602,9 @@ fn a_home_page_declares_its_icons_on_its_own_site_only() {
     assert!(declared_icons(br#"<linkx rel="icon" href="/a.png"><link rel="icon" href="/b"#, "example.com", "example.com").len() <= 1);
 }
 
-/// The people search: the internet's pictures only for a domain whose mail passed DMARC, and a
-/// recipient's Gravatar picture only read from the disk, never asked of Gravatar.
+/// The people search: the internet's pictures only for an organization whose mail passed DMARC,
+/// and only read from the disk (kept from a sender's lookup): nothing is asked of the internet
+/// while the user types.
 #[test]
 fn the_people_search_shows_known_pictures_only() {
     let folder = scratch("people");
@@ -612,15 +613,18 @@ fn the_people_search_shows_known_pictures_only() {
     s.want_person("ann@unknown.example");
     assert!(s.jobs.is_empty());
     assert!(s.person_picture("ann@unknown.example").is_none());
-    // A domain that passed: Gravatar from the disk only, then the domain's logo looked up.
+    // A domain that passed: Gravatar, the logo and the site's icon, each from the disk only.
     s.passes.record("example.com", crate::time::now());
     s.want_person("Jo@Example.com");
-    assert_eq!(s.jobs.len(), 2);
+    assert_eq!(s.jobs.len(), 3);
+    assert!(s.jobs.iter().all(|j| matches!(j, Job::Kept { .. })), "no lookup on the internet");
     assert!(matches!(&s.jobs[0], Job::Kept { key: Key::Gravatar(a), .. } if a == "jo@example.com"));
-    assert_eq!(s.jobs[1].key(), &Key::Domain("example.com".to_owned()));
+    assert!(matches!(&s.jobs[1], Job::Kept { key: Key::Domain(d), path, .. } if d == "example.com" && *path == cache::logo_path(&folder, "example.com")));
+    assert_eq!(s.jobs[2].key(), &Key::Site("example.com".to_owned()));
+    assert!(s.person_picture("jo@example.com").is_none(), "not read yet: passed over");
     // Asked again while under way: nothing more.
     s.want_person("jo@example.com");
-    assert_eq!(s.jobs.len(), 2);
+    assert_eq!(s.jobs.len(), 3);
     // Gravatar had nothing kept for this address: looked up at once if this person writes.
     let (key, got) = run(s.jobs.pop_front().expect("the Gravatar job"), 1_800_000_000, &s.gate, s.epoch);
     assert_eq!(key, Key::Gravatar("jo@example.com".to_owned()));
