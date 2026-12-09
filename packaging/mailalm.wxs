@@ -15,7 +15,9 @@
     MailALM is uninstalled: removing an account in MailALM removes its data.
   - The UpgradeCode never changes: a newer MSI, or one of the same version (in either language), replaces
     the one installed.
-  - One custom action only: "Launch MailALM" on the end page starts mailalm.exe as the user, if ticked.
+  - The install folder gets Program Files' permissions, explicit and not inherited, wherever the user puts it.
+  - One custom action only: "Launch MailALM" on the end page starts mailalm.exe as the user, if ticked,
+    through the user's own Explorer (never elevated, even from an administrator terminal).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
@@ -67,6 +69,18 @@
         <Component Id="InstallDirValue" Guid="C83D121B-A147-4E99-8175-1A4680256AF9" Bitness="always64">
           <RegistryValue Root="HKLM" Key="Software\quackez-dev\MailALM" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
         </Component>
+        <!-- The folder's permissions, as in Program Files, wherever the user installs MailALM: a folder elsewhere
+             (C:\MailALM) would inherit C:\'s "Authenticated Users: Modify", and any program of any user could
+             replace mailalm.exe. The DACL is protected (P: nothing inherited from the parent) and every entry
+             goes down to the subfolders and files (OICI), so mailalm.exe and mailalm-mcp.exe get it too:
+             SYSTEM and Administrators full control (FA), Users and Authenticated Users read and execute
+             (0x1200a9: read data, attributes and extended attributes, execute, read permissions, synchronize).
+             Applied by CreateFolders (MsiLockPermissionsEx), before the files are installed. -->
+        <Component Id="InstallFolderPermissions" Guid="2F2C316F-B33B-42E6-AA7F-3D18830BE78B">
+          <CreateFolder>
+            <PermissionEx Id="InstallFolderSddl" Sddl="D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;AU)" />
+          </CreateFolder>
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -100,15 +114,20 @@
       <ComponentRef Id="MailALMExe" />
       <ComponentRef Id="MailALMMcpExe" />
       <ComponentRef Id="InstallDirValue" />
+      <ComponentRef Id="InstallFolderPermissions" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
-    <!-- "Launch MailALM" on the end page: runs mailalm.exe as the user (not elevated), without waiting. -->
+    <!-- "Launch MailALM" on the end page, without waiting. The end page runs in the installer's interface
+         process, which is elevated when the MSI was opened from an administrator terminal: started from it,
+         mailalm.exe would read untrusted mail with administrator rights. Explorer, given a file, hands it to
+         the user's own (not elevated) Explorer and exits: MailALM starts as the user. Explorer by its full
+         path ([WindowsFolder], set by Windows Installer), not looked up; the folder is only the working
+         folder of explorer.exe. -->
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.LaunchApp)" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
-    <!-- WiX refuses an empty ExeCommand: an undefined property gives an empty command line. -->
-    <CustomAction Id="LaunchApplication" Impersonate="yes" FileRef="MailALMExeFile" ExeCommand="[MAILALM_LAUNCH_ARGUMENTS]" Return="asyncNoWait" />
+    <CustomAction Id="LaunchApplication" Impersonate="yes" Directory="INSTALLFOLDER" ExeCommand="&quot;[WindowsFolder]explorer.exe&quot; &quot;[#MailALMExeFile]&quot;" Return="asyncNoWait" />
 
     <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <UI>
