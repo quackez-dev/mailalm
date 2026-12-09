@@ -65,6 +65,8 @@ fn main() -> eframe::Result {
     };
     // The rich-text editor's toolbar draws the app's icons.
     mailalm_compose::set_toolbar_look(compose::toolbar_look());
+    // The search's `before:` and `after:` days start at midnight here, not in UTC.
+    mailalm_model::query::set_local_zone(Box::new(zones::TzRules));
     // The theme chosen in the settings is applied by the app as it starts.
     eframe::run_native("MailALM", options, Box::new(|cc| Ok(Box::new(ui::MailApp::new(&cc.egui_ctx)))))
 }

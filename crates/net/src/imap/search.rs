@@ -8,7 +8,7 @@
 
 use std::io::{Read, Write};
 
-use mailalm_model::query::{Term, civil_from_days};
+use mailalm_model::query::{Term, civil_from_days, local_day};
 use mailalm_model::Query;
 
 use super::{Client, Part, mailbox_arg, quote};
@@ -77,7 +77,7 @@ pub(super) fn criteria(query: &Query) -> Option<(Vec<Arg>, bool)> {
 /// A day as IMAP writes it (`1-Feb-1994`).
 fn imap_date(t: i64) -> String {
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let (y, m, d) = civil_from_days(t.div_euclid(86_400));
+    let (y, m, d) = civil_from_days(local_day(t));
     let month = usize::try_from(m - 1).ok().and_then(|i| MONTHS.get(i)).copied().unwrap_or("Jan");
     format!("{d}-{month}-{:04}", y.clamp(1, 9999))
 }

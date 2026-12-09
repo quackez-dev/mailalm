@@ -107,6 +107,7 @@ mod tests {
         assert_eq!(picked("2026-12-01", "7:30", now), Some(at("2026-12-01", 7) + 30 * 60));
         assert_eq!(picked("2026-11-25", "09:00", now), None, "in the past");
         assert_eq!(picked("2026-13-01", "09:00", now), None);
+        assert_eq!(picked("2027-02-31", "09:00", now), None, "February has no 31st");
         assert_eq!(picked("2026-12-01", "25:00", now), None);
     }
 }
