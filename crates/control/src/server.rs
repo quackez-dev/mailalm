@@ -503,8 +503,8 @@ fn serve(stream: TcpStream, shared: &Shared, _slot: Slot) {
 }
 
 /// Whether the client closed the connection (or it broke) while its request waits: a look at
-/// what came in, without waiting and without taking it. The client sends nothing after its
-/// request, so anything there is its end.
+/// what came in, without waiting and without taking it. Its end reads as 0 bytes; a byte there
+/// (the client should send none after its request) is not taken for it.
 fn closed(stream: &TcpStream) -> bool {
     if stream.set_nonblocking(true).is_err() {
         return false;
