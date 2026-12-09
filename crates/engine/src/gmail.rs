@@ -1042,9 +1042,7 @@ impl Gmail {
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path, summaries });
 
-        let mut pending = self.store.pending();
-        pending.push(change);
-        if let Err(e) = self.store.save_pending(&pending) {
+        if let Err(e) = self.store.push_pending(change) {
             self.error(format!("The change could not be kept for the server: {e}"));
         }
     }
@@ -1061,9 +1059,17 @@ impl Gmail {
     /// Sends the waiting changes, in order. A change Gmail refuses is dropped (and said); a
     /// network failure keeps it and the rest for next time.
     fn flush_pending_now(&mut self) {
-        let mut pending = self.store.pending();
-        while let Some(change) = pending.first().cloned() {
-            let path = change.folder().to_owned();
+        let mut pending = self.store.pending_entries();
+        while let Some(entry) = pending.first().cloned() {
+            let path = entry.change.folder().to_owned();
+            // Made before the folder's messages were numbered again: its numbers name others now.
+            if !local::same_numbering(&self.store, &entry) {
+                self.emit(Event::Notice { account: self.id, text: local::renumbered(&path) });
+                pending.remove(0);
+                let _ = self.store.save_pending(&pending);
+                continue;
+            }
+            let change = entry.change;
             let all = self.store.ids(&path);
             let uids: &[u32] = match &change {
                 Change::SetSeen { uids, .. } | Change::SetFlagged { uids, .. } | Change::Move { uids, .. } | Change::Delete { uids, .. } | Change::MarkJunk { uids, .. } => {

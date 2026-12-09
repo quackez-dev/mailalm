@@ -500,6 +500,10 @@ impl Outlook {
         // Newer DMARC rules: the unknown results are worked out again from the cache below.
         let outdated = local::dmarc_outdated(state.dmarc_version, &mut summaries);
         let mut ids = Ids::load(&self.store, &path, state.uidnext);
+        // The numbering's generation (kept as the state's UIDVALIDITY): a resync numbers the
+        // messages again from 1, under the next one, so that a change waiting with the old numbers
+        // is dropped, not sent to other messages.
+        let mut generation = state.uidvalidity.max(1);
         let mut link = state.delta.clone();
         let mut full = link.is_none();
         // Whether the delta brought nothing so far: no message, no other page.
@@ -525,6 +529,8 @@ impl Outlook {
                     // Graph forgot where the last sync ended: start the folder over.
                     restarted = true;
                     let _ = self.store.clear_folder(&path);
+                    generation = generation.checked_add(1).unwrap_or(1);
+                    let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: generation, uidnext: 1, ..FolderState::default() });
                     summaries.clear();
                     ids = Ids::load(&self.store, &path, 1);
                     link = None;
@@ -620,10 +626,10 @@ impl Outlook {
         local::dmarc_from_cache(&self.store, &path, &mut summaries);
         self.save_folder(&path, &mut summaries, &ids);
         if let Some(d) = &done_link {
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: Some(d.clone()), dmarc_read: false, dmarc_version: DMARC_RULES });
+            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: generation, uidnext: ids.next, delta: Some(d.clone()), dmarc_read: false, dmarc_version: DMARC_RULES });
         } else if full {
             // An unfinished first pass starts over next time; the numbers given so far are kept.
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES });
+            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: generation, uidnext: ids.next, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES });
         }
         self.update_counts(&path, &summaries);
         if done_link.is_some() {
@@ -800,9 +806,7 @@ impl Outlook {
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path, summaries });
 
-        let mut pending = self.store.pending();
-        pending.push(change);
-        if let Err(e) = self.store.save_pending(&pending) {
+        if let Err(e) = self.store.push_pending(change) {
             self.error(format!("The change could not be kept for the server: {e}"));
         }
     }
@@ -819,9 +823,17 @@ impl Outlook {
     /// Sends the waiting changes, in order. A change Graph refuses is dropped (and said); a
     /// network failure keeps it and the rest for next time.
     fn flush_pending_now(&mut self) {
-        let mut pending = self.store.pending();
-        while let Some(change) = pending.first().cloned() {
-            let path = change.folder().to_owned();
+        let mut pending = self.store.pending_entries();
+        while let Some(entry) = pending.first().cloned() {
+            let path = entry.change.folder().to_owned();
+            // Made before the folder's messages were numbered again: its numbers name others now.
+            if !local::same_numbering(&self.store, &entry) {
+                self.emit(Event::Notice { account: self.id, text: local::renumbered(&path) });
+                pending.remove(0);
+                let _ = self.store.save_pending(&pending);
+                continue;
+            }
+            let change = entry.change;
             let all = self.store.ids(&path);
             let uids: &[u32] = match &change {
                 Change::SetSeen { uids, .. } | Change::SetFlagged { uids, .. } | Change::Move { uids, .. } | Change::Delete { uids, .. } | Change::MarkJunk { uids, .. } => {

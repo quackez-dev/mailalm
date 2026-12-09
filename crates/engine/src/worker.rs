@@ -920,9 +920,7 @@ impl Worker {
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path.clone(), summaries });
 
-        let mut pending = self.store.pending();
-        pending.push(change);
-        if let Err(e) = self.store.save_pending(&pending) {
+        if let Err(e) = self.store.push_pending(change) {
             self.error(format!("The change could not be kept for the server: {e}"));
         }
     }
@@ -939,9 +937,38 @@ impl Worker {
     }
 
     fn flush_pending_now(&mut self) {
-        let mut pending = self.store.pending();
-        while let Some(change) = pending.first().cloned() {
+        let mut pending = self.store.pending_entries();
+        // Each folder's UIDVALIDITY on the server, as selected for its first change.
+        let mut validity: HashMap<String, u32> = HashMap::new();
+        while let Some(entry) = pending.first().cloned() {
+            let change = entry.change;
             let path = change.folder().to_owned();
+            // Made when the folder's UIDs meant other messages (its UIDVALIDITY changed since):
+            // dropped, never sent to the messages that have those UIDs now.
+            if let Some(made) = entry.generation {
+                let now = match validity.get(&path) {
+                    Some(v) => *v,
+                    None => match self.select(&path) {
+                        Ok(m) => {
+                            validity.insert(path.clone(), m.uidvalidity);
+                            m.uidvalidity
+                        }
+                        Err(e) if self.session.is_some() => {
+                            self.error(format!("The server refused a change in {path}: {e}"));
+                            pending.remove(0);
+                            let _ = self.store.save_pending(&pending);
+                            continue;
+                        }
+                        Err(_) => break,
+                    },
+                };
+                if now != made {
+                    self.emit(Event::Notice { account: self.id, text: local::renumbered(&path) });
+                    pending.remove(0);
+                    let _ = self.store.save_pending(&pending);
+                    continue;
+                }
+            }
             let dest_wire = match &change {
                 Change::Move { to, .. } => Some(self.folder(to).map(|f| f.wire).unwrap_or_else(|| to.clone())),
                 // IMAP has no junk command: the messages are moved to Junk, or back to the Inbox.

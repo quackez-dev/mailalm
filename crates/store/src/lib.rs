@@ -59,6 +59,35 @@ pub struct FolderState {
     pub dmarc_version: u32,
 }
 
+/// A change waiting for the server, with the numbering of its folder when it was made: its
+/// UIDVALIDITY (IMAP), or the generation of an Outlook folder's numbers (a resync numbers its
+/// messages again from 1). A change made under another numbering names other messages: it is
+/// dropped, never sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub change: Change,
+    /// `None`: the folder had no state yet (or the change was kept before MailALM noted it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u32>,
+}
+
+/// An entry of `pending.json`: as written now, or a bare change as written before.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredPending {
+    Now(Pending),
+    Before(Change),
+}
+
+impl From<StoredPending> for Pending {
+    fn from(p: StoredPending) -> Self {
+        match p {
+            StoredPending::Now(p) => p,
+            StoredPending::Before(change) => Pending { change, generation: None },
+        }
+    }
+}
+
 /// Where MailALM's own rules stand in the Inbox: the newest message they have seen (its number).
 /// Messages with a higher one are new to them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,9 +215,17 @@ impl Store {
         write_json(&dir.join("state.json"), state)
     }
 
-    /// Forgets everything kept for a folder (its UIDVALIDITY changed: every UID is new).
+    /// Forgets everything kept for a folder (its UIDVALIDITY changed: every UID is new). The
+    /// Inbox's numbers start over: MailALM's rules start again from where it will stand (they
+    /// never take its old messages for new ones).
     pub fn clear_folder(&self, path: &str) -> io::Result<()> {
         let _open = self.gate.open()?;
+        if self.rules_mark().is_some_and(|m| m.inbox == path) {
+            match fs::remove_file(self.root.join("rules-mark.json")) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
         match fs::remove_dir_all(self.folder_dir(path)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -301,12 +338,26 @@ impl Store {
 
     /// Changes waiting for the server, oldest first.
     pub fn pending(&self) -> Vec<Change> {
-        read_json(&self.root.join("pending.json")).unwrap_or_default()
+        self.pending_entries().into_iter().map(|p| p.change).collect()
     }
 
-    pub fn save_pending(&self, changes: &[Change]) -> io::Result<()> {
+    /// Changes waiting for the server with their folders' numbering, oldest first.
+    pub fn pending_entries(&self) -> Vec<Pending> {
+        read_json::<Vec<StoredPending>>(&self.root.join("pending.json")).unwrap_or_default().into_iter().map(Pending::from).collect()
+    }
+
+    pub fn save_pending(&self, changes: &[Pending]) -> io::Result<()> {
         let _open = self.gate.open()?;
         write_json(&self.root.join("pending.json"), &changes)
+    }
+
+    /// Keeps a change for the server after the others, with its folder's numbering now
+    /// ([`FolderState::uidvalidity`]).
+    pub fn push_pending(&self, change: Change) -> io::Result<()> {
+        let generation = self.folder_state(change.folder()).map(|s| s.uidvalidity);
+        let mut pending = self.pending_entries();
+        pending.push(Pending { change, generation });
+        self.save_pending(&pending)
     }
 
     /// MailALM's own rules of the account, in the order they run.
@@ -560,8 +611,35 @@ mod tests {
             Change::SetSeen { folder: "INBOX".into(), uids: vec![1, 2], seen: true },
             Change::Move { folder: "INBOX".into(), uids: vec![2], to: "Archive".into() },
         ];
-        s.save_pending(&changes).expect("save");
+        for c in &changes {
+            s.push_pending(c.clone()).expect("push");
+        }
         assert_eq!(s.pending(), changes);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Each change keeps its folder's numbering; a file written before (bare changes) reads as
+    /// changes of no known numbering.
+    #[test]
+    fn pending_changes_keep_their_folders_numbering() {
+        let base = temp("pending-generation");
+        let s = Store::open(&base, AccountId(2)).expect("open");
+        s.save_folder_state(&FolderState { path: "INBOX".into(), uidvalidity: 77, uidnext: 5, ..FolderState::default() }).expect("state");
+        let seen = Change::SetSeen { folder: "INBOX".into(), uids: vec![3], seen: true };
+        let moved = Change::Move { folder: "Other".into(), uids: vec![1], to: "INBOX".into() };
+        s.push_pending(seen.clone()).expect("push");
+        s.push_pending(moved.clone()).expect("push");
+        assert_eq!(s.pending_entries(), vec![Pending { change: seen.clone(), generation: Some(77) }, Pending { change: moved.clone(), generation: None }]);
+        let before = serde_json::to_vec(&[seen.clone(), moved]).expect("json");
+        fs::write(s.root().join("pending.json"), before).expect("write");
+        assert_eq!(s.pending_entries().first(), Some(&Pending { change: seen, generation: None }));
+        assert_eq!(s.pending().len(), 2);
+        // The Inbox started over: so do the rules' mark, not another folder's.
+        s.save_rules_mark(&RulesMark { inbox: "INBOX".into(), uid: 42 }).expect("mark");
+        s.clear_folder("Other").expect("clear");
+        assert!(s.rules_mark().is_some());
+        s.clear_folder("INBOX").expect("clear");
+        assert_eq!(s.rules_mark(), None);
         let _ = fs::remove_dir_all(&base);
     }
 

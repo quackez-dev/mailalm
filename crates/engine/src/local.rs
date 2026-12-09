@@ -62,6 +62,24 @@ pub(crate) fn removed_by(change: &Change) -> &[u32] {
     }
 }
 
+/// What the user hears of a change dropped because the folder's messages were numbered again
+/// since it was made (a new UIDVALIDITY, an Outlook folder synced again from the start).
+pub(crate) fn renumbered(path: &str) -> String {
+    format!("A change made in {path} was not sent: that folder's messages were numbered again since, so it would have touched other messages. Make it again if it is still wanted.")
+}
+
+/// Whether a change waiting for the server was made under the folder's numbering now (its
+/// state's generation): one made under another names other messages. A change or a folder
+/// without one is taken as it is.
+pub(crate) fn same_numbering(store: &Store, entry: &mailalm_store::Pending) -> bool {
+    match (entry.generation, store.folder_state(entry.change.folder())) {
+        (Some(made), Some(now)) => made == now.uidvalidity,
+        // The folder was started over (its state cleared) since the change was made.
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
 /// Changes not yet on the server, applied over what it just said.
 pub(crate) fn overlay_pending(store: &Store, path: &str, summaries: &mut Vec<Summary>) {
     for change in store.pending().iter().filter(|c| c.folder() == path) {
