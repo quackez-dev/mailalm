@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/http.rs. MIT OR Apache-2.0.
-// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on; a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused (MailALM's own); a deadline for each request, its connection and its whole answer, and a host a message chose reached only at an address on the internet, on port 443 (MailALM's own).
+// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on (written whole and not idempotent); a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused (MailALM's own); a deadline for each request, its connection and its whole answer, and a host a message chose reached only at an address on the internet, on port 443 (MailALM's own).
 
 //! A small blocking HTTP/1.1 client (RFC 9112) for the web services MailALM talks to: Microsoft's
 //! and Google's sign-in services (OAuth), Microsoft Graph and the Gmail API.
@@ -337,8 +337,11 @@ pub(crate) struct Agent {
 
 impl Agent {
     /// Send `req`. When a kept connection turns out to have been closed by the server before any
-    /// answer came, and `again` allows it, the request goes once more, on a new connection.
-    /// `again` is false for a request that must never go twice (sending mail).
+    /// answer came, and `again` allows it, the request goes once more, on a new connection: when
+    /// it wasn't written whole, or when its method is idempotent ([`idempotent`]). A request
+    /// written whole may have been acted on (an event, a task, a rule made): one that isn't
+    /// idempotent fails rather than being made twice. `again` is false for a request that must
+    /// never go twice (sending mail).
     pub(crate) fn send(&mut self, req: &Request, again: bool) -> std::result::Result<Response, Failure> {
         let url = checked(req).map_err(Failure::unsent)?;
         let deadline = deadline_of(req);
@@ -349,7 +352,7 @@ impl Agent {
             None => Conn::open_until(&url, deadline, req.public).map_err(Failure::unsent)?,
         };
         let answer = match conn.exchange(req, &url, true, deadline) {
-            Err(f) if reused && again && f.stale => {
+            Err(f) if reused && again && f.stale && (!f.sent || idempotent(req.method)) => {
                 log::debug!("{}: the kept connection had been closed; sending again on a new one", url.host);
                 conn = Conn::open_until(&url, deadline, req.public).map_err(Failure::unsent)?;
                 conn.exchange(req, &url, true, deadline)
@@ -366,6 +369,12 @@ impl Agent {
     pub(crate) fn close(&mut self) {
         self.conn = None;
     }
+}
+
+/// Whether a request of this method may go twice with the effect of once (RFC 9110, section
+/// 9.2.2), as MailALM sends them: `GET`, `HEAD`, `DELETE`.
+fn idempotent(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "DELETE")
 }
 
 /// A connection watched for whether any of an answer came, and whether it was found closed

@@ -239,6 +239,20 @@ fn a_kept_connection_is_reused_and_opened_again_once() {
     h.join().unwrap();
     let f = agent.send(&Request::post(&base, "text/plain", b"mail".to_vec(), 100), false).unwrap_err();
     assert!(f.stale, "{:?}", f.error);
+
+    // A request written whole that isn't idempotent (making an event): not sent again, even
+    // where a GET would be; the next request goes on a new connection. Its body is empty, so it
+    // goes in one write, which the closed connection still takes.
+    let (base, h) = serve_sessions(vec![vec![ok("one")], vec![ok("two")]]);
+    let mut agent = Agent::default();
+    assert_eq!(agent.send(&Request::get(&base, 100), true).unwrap().body, b"one");
+    let f = agent.send(&Request::new("POST", &format!("{base}/events"), 100), true).unwrap_err();
+    assert!(f.sent && f.stale, "{:?}", f.error);
+    assert_eq!(agent.send(&Request::get(&format!("{base}/2"), 100), true).unwrap().body, b"two");
+    let seen = h.join().unwrap();
+    assert_eq!(seen.len(), 2, "the POST went once, on the closed connection");
+    assert!(seen[1].starts_with("GET /2 "), "{}", seen[1]);
+    assert!(idempotent("GET") && idempotent("DELETE") && !idempotent("POST") && !idempotent("PATCH"));
 }
 
 /// A request's `Debug` shows no header value and no body: a token never reaches a log.
