@@ -42,6 +42,8 @@ mod actions;
 mod alert;
 mod appearance;
 pub(crate) mod controls;
+// CraftTools: D-1, UI-4, UI-7. The look of the mockups' confirmation dialogs.
+pub(crate) mod dialog;
 mod junk;
 mod later;
 mod listing;
@@ -49,6 +51,8 @@ mod mcp;
 mod message_window;
 mod pim;
 mod porting;
+// CraftTools: D-1. Closing MailALM while mail has not left yet.
+mod quit;
 mod reading;
 mod rules;
 mod search;
@@ -235,6 +239,8 @@ pub struct MailApp {
     /// The senders' pictures: contacts' photos, BIMI logos, Gravatar pictures and website icons
     /// (`senders.rs`).
     senders: crate::senders::Senders,
+    /// CraftTools: D-1. Closing MailALM while mail has not left yet (`ui/quit.rs`).
+    quit: quit::QuitState,
 }
 
 impl MailApp {
@@ -312,6 +318,7 @@ impl MailApp {
             in_window: false,
             window_removed: Vec::new(),
             senders,
+            quit: quit::QuitState::default(),
         };
         app.pim.calendar.set_hidden(&app.settings.hidden_calendars);
         // MCP access left on when MailALM was last closed listens again.
@@ -926,6 +933,9 @@ impl eframe::App for MailApp {
     /// never showed while MailALM was minimized: the mail was taken in only once the window came
     /// back, in front, when the popup is not shown.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // CraftTools: D-1. A close asked for is held while mail has not left (`ui/quit.rs`); here,
+        // so that it is held while the window is minimized too.
+        self.quit_requested(ctx);
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
         if !hidden {
             self.hidden_pass_asked = false;
@@ -988,6 +998,8 @@ impl eframe::App for MailApp {
         self.later_windows(ui);
         self.porting_window(ui);
         self.mcp_dialogs(ui);
+        // CraftTools: D-1. After the windows and the sending: what waits is up to date.
+        self.quit_dialog(ui);
         window::resize_edges(ui);
     }
 }
@@ -1075,6 +1087,7 @@ impl MailApp {
                         let hover = Color32::from_white_alpha(40);
                         let ctx = ui.ctx().clone();
                         if title_button(ui, Icon::Close, size, 14.0, 2.0, Color32::from_rgb(0xc4, 0x2b, 0x1c), tr("Close")).clicked() {
+                            // CraftTools: D-1. Held, and asked about, while mail has not left (`ui/quit.rs`).
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
                         if title_button(ui, Icon::Maximize, size, 13.0, 2.0, hover, tr("Maximize or restore")).clicked() {

@@ -19,7 +19,7 @@ use mailalm_model::AccountId;
 
 use super::MailApp;
 use crate::autocomplete::{Noted, People};
-use crate::compose::{AccountChoice, ButtonLook, Compose, ComposeAction, ComposeCtx, DraftAnswer, draw_button};
+use crate::compose::{self, AccountChoice, ButtonLook, Compose, ComposeAction, ComposeCtx, DraftAnswer, draw_button};
 use crate::fonts;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
@@ -114,6 +114,69 @@ impl Sending {
         }?;
         Some(self.in_flight.remove(at))
     }
+
+    /// CraftTools: D-1. What has not left yet and would be lost if MailALM closed now, in the
+    /// order the closing dialog lists it: the messages in their undo delay, those handed to their
+    /// workers, then the windows (`composes`) whose draft is being saved or that have changes
+    /// their draft lacks. Not the scheduled messages: they are kept on disk.
+    pub(super) fn unsent(&self, composes: &[Compose]) -> Vec<Unsent> {
+        let first = |o: &Outgoing| o.to.iter().chain(&o.cc).chain(&o.bcc).next().map(|p| p.display().to_owned());
+        let mut out = Vec::new();
+        for p in self.undo.iter() {
+            let left = (p.due - self.clock).max(0.0).ceil() as u64;
+            let m = &p.item.message;
+            out.push(Unsent { account: p.item.compose.account, subject: m.subject.trim().to_owned(), to: first(&**m), window: Some(p.item.compose.id), state: UnsentState::Undo(left) });
+        }
+        for f in &self.in_flight {
+            let window = match &f.from {
+                Origin::Window(c) => Some(c.id),
+                Origin::Scheduled { .. } => None,
+            };
+            out.push(Unsent { account: f.account, subject: f.message.subject.trim().to_owned(), to: first(&*f.message), window, state: UnsentState::Sending });
+        }
+        for c in composes {
+            let state = if c.closing || c.draft_saving.is_some() {
+                UnsentState::SavingDraft
+            } else if c.unsaved() {
+                UnsentState::Unsaved
+            } else {
+                continue;
+            };
+            let to = c.first_recipient().map(|p| p.display().to_owned());
+            out.push(Unsent { account: c.account, subject: c.subject().trim().to_owned(), to, window: Some(c.id), state });
+        }
+        out
+    }
+
+    /// CraftTools: D-1. Some messages are scheduled (kept on disk, said by the closing dialog).
+    pub(super) fn has_scheduled(&self) -> bool {
+        !self.schedule.list().is_empty()
+    }
+}
+
+/// CraftTools: D-1. Something that has not left yet, as the closing dialog lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Unsent {
+    pub account: AccountId,
+    pub subject: String,
+    /// The first recipient, for a message without a subject.
+    pub to: Option<String>,
+    /// Its window, if it has one (a scheduled message being sent has none).
+    pub window: Option<u64>,
+    pub state: UnsentState,
+}
+
+/// CraftTools: D-1. Where something that has not left yet is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnsentState {
+    /// In its undo delay: the seconds left.
+    Undo(u64),
+    /// Handed to its account's worker, its answer not in yet.
+    Sending,
+    /// Its draft being saved, the answer not in yet (a window open, or closed).
+    SavingDraft,
+    /// A window open with changes its draft lacks.
+    Unsaved,
 }
 
 impl MailApp {
@@ -259,8 +322,11 @@ impl MailApp {
         let replace = c.draft.as_ref().map(|(_, id)| id.clone());
         let request = self.sending.next_request;
         self.sending.next_request += 1;
+        // CraftTools: D-1. What this save keeps: the window's changes are in its draft once it is.
+        let saving = compose::mark(&message);
         if self.engine.send(account, Command::SaveDraft { compose: request, message, replace }) {
             c.draft_saving = Some((request, self.sending.clock));
+            c.saving_mark = Some(saving);
             self.sending.draft_requests.push((request, c.id));
         } else if c.closing {
             c.reopen_with_error(tr("The account is not running: the draft could not be kept on the server.").to_owned());
@@ -625,6 +691,43 @@ impl MailApp {
         }
     }
 
+    /// CraftTools: D-1. Before MailALM closes: the messages in their undo delay go now (`send`),
+    /// or go back to their windows, kept as drafts; every window with changes its draft lacks, or
+    /// a save under way, is closed and kept as a draft (a window the user did not send is never
+    /// sent). Their answers come as usual: a window kept is forgotten, one not kept comes back.
+    pub(super) fn settle_for_closing(&mut self, send: bool) {
+        // The ids first: the queue's borrow ends before each message is taken out.
+        let ids: Vec<u64> = self.sending.undo.iter().map(|p| p.id).collect();
+        for id in ids {
+            let Some(w) = self.sending.undo.take(id) else { continue };
+            if send {
+                self.send_waiting(w);
+            } else {
+                let Waiting { mut compose, message } = w;
+                // Still closing: forgotten once its draft is kept, back if it is not.
+                compose.close_antidote();
+                self.composes.push(*compose);
+                let n = self.composes.len() - 1;
+                self.save_draft(n, message);
+            }
+        }
+        for n in 0..self.composes.len() {
+            let Some(c) = self.composes.get_mut(n) else { continue };
+            if c.closing || (c.draft_saving.is_none() && !c.unsaved()) {
+                continue;
+            }
+            match c.draft_message() {
+                Ok(o) => {
+                    c.close_antidote();
+                    c.closing = true;
+                    self.save_draft(n, Box::new(o));
+                }
+                // It stays open, with why: MailALM does not close.
+                Err(e) => c.draft_failed(trf!("The draft could not be kept: {error}", error = e)),
+            }
+        }
+    }
+
     /// Forgets what an account removed had waiting.
     pub(super) fn forget_sending(&mut self, account: AccountId) {
         if let Err(e) = self.sending.schedule.forget(account) {
@@ -637,5 +740,75 @@ impl MailApp {
             let Some(id) = next else { break };
             let _ = self.sending.undo.take(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mailalm_model::Person;
+
+    use super::*;
+
+    fn empty() -> Sending {
+        Sending {
+            undo: UndoQueue::default(),
+            schedule: Schedule::default(),
+            in_flight: Vec::new(),
+            draft_requests: Vec::new(),
+            next_request: 1,
+            scheduled_drafts: Vec::new(),
+            clock: 100.0,
+            late: Vec::new(),
+            antidote: false,
+        }
+    }
+
+    fn message(subject: &str, to: &str) -> Outgoing {
+        Outgoing { subject: subject.into(), to: vec![Person { name: String::new(), address: to.into() }], ..Outgoing::default() }
+    }
+
+    /// CraftTools: D-1. What closing MailALM would lose: the messages in their undo delay and
+    /// those handed to their workers, the windows with changes their draft lacks and those
+    /// waiting for their draft's save; not a window untouched, nor one whose draft has it all.
+    #[test]
+    fn what_has_not_left_is_listed_before_closing() {
+        let mut s = empty();
+        let mut waiting = Compose::new(1, AccountId(1), &message("Budget", "sam@example.com"), None, None, true);
+        waiting.closing = true;
+        s.undo.push(Waiting { compose: Box::new(waiting), message: Box::new(message("Budget", "sam@example.com")) }, 96.2, 10.0);
+        let handed = Compose::new(2, AccountId(2), &message("", "zoe@studio.example"), None, None, true);
+        s.in_flight.push(InFlight { account: AccountId(2), message: Box::new(message("", "zoe@studio.example")), from: Origin::Window(Box::new(handed)) });
+        s.in_flight.push(InFlight { account: AccountId(1), message: Box::new(message("Later", "sam@example.com")), from: Origin::Scheduled { id: 4, at: 0, late: false } });
+
+        let fresh = Compose::new(5, AccountId(1), &Outgoing::default(), None, None, true);
+        let written = Compose::new(6, AccountId(1), &message("Notes", "sam@example.com"), Some("Not sent.".into()), None, true);
+        let mut closed = Compose::new(7, AccountId(2), &Outgoing::default(), None, None, true);
+        closed.closing = true;
+        closed.draft_saving = Some((3, 90.0));
+        let mut kept = Compose::new(8, AccountId(1), &message("Kept", "sam@example.com"), Some("Not sent.".into()), None, true);
+        assert!(kept.unsaved(), "nothing kept yet");
+        kept.draft_saving = Some((9, 95.0));
+        kept.saving_mark = Some(compose::mark(&kept.draft_message().expect("a draft")));
+        assert_eq!(kept.draft_answered(AccountId(1), 9, Ok("d-1".into())), DraftAnswer::Current(Ok(())));
+        assert!(!kept.unsaved(), "its draft has it all");
+
+        let item = |account: u32, subject: &str, to: Option<&str>, window: Option<u64>, state: UnsentState| Unsent {
+            account: AccountId(account),
+            subject: subject.to_owned(),
+            to: to.map(str::to_owned),
+            window,
+            state,
+        };
+        assert_eq!(
+            s.unsent(&[fresh, written, closed, kept]),
+            vec![
+                item(1, "Budget", Some("sam@example.com"), Some(1), UnsentState::Undo(7)),
+                item(2, "", Some("zoe@studio.example"), Some(2), UnsentState::Sending),
+                item(1, "Later", Some("sam@example.com"), None, UnsentState::Sending),
+                item(1, "Notes", Some("sam@example.com"), Some(6), UnsentState::Unsaved),
+                item(2, "", None, Some(7), UnsentState::SavingDraft),
+            ]
+        );
+        assert!(!s.has_scheduled());
     }
 }

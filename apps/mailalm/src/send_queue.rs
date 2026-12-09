@@ -2,7 +2,8 @@
 //!
 //! - [`UndoQueue`]: a message sent waits a few seconds (5 to 30, set in Settings) with a countdown
 //!   and an Undo button that brings its window back; then it goes to the account's worker. Kept in
-//!   memory only: a message still waiting when MailALM closes is not sent.
+//!   memory only: MailALM asks before closing while one waits, to send it or keep it as a draft
+//!   (CraftTools: D-1, `ui/quit.rs`).
 //! - [`Schedule`]: a message to send at a date and time, kept in the cache folder
 //!   (`scheduled.json`, attachments included) until then. MailALM sends it at that time if it is
 //!   running; one whose time passed while MailALM was closed is sent at the next start, and the

@@ -198,12 +198,80 @@ pub struct Compose {
     pub draft_saving: Option<(u64, f64)>,
     /// The text to keep next, asked while a save was under way: saved once that one is answered.
     pub draft_next: Option<Box<Outgoing>>,
+    /// CraftTools: D-1. The [`mark`] of the message the save under way keeps, and of the one the
+    /// last save kept: whether the window has changes its draft lacks ([`Compose::unsaved`]).
+    pub saving_mark: Option<u64>,
+    saved_mark: Option<u64>,
     /// Closed: waiting for its draft to be saved, not shown.
     pub closing: bool,
     antidote: Bridge,
     focus: Field,
     /// The plain-text signature put in, to switch it.
     plain_signature: Option<String>,
+}
+
+/// CraftTools: D-1. A fingerprint of a message as a draft keeps it: its sender, recipients,
+/// subject, texts and pictures, and its files by name, type and size (a file attached can't be
+/// changed, only added or taken out). Two drafts with the same mark are the same.
+pub fn mark(o: &Outgoing) -> u64 {
+    let parts = MarkParts {
+        from: &o.from,
+        to: &o.to,
+        cc: &o.cc,
+        bcc: &o.bcc,
+        subject: &o.subject,
+        text: &o.text,
+        html: o.html.as_ref(),
+        attachments: &o.attachments,
+    };
+    parts.mark()
+}
+
+/// What [`mark`] reads, from a message or from a window.
+struct MarkParts<'a> {
+    from: &'a Person,
+    to: &'a [Person],
+    cc: &'a [Person],
+    bcc: &'a [Person],
+    subject: &'a str,
+    text: &'a str,
+    html: Option<&'a mailalm_mime::HtmlBody>,
+    attachments: &'a [OutgoingAttachment],
+}
+
+impl MarkParts<'_> {
+    fn mark(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let people = |h: &mut DefaultHasher, list: &[Person]| {
+            list.len().hash(h);
+            for p in list {
+                p.name.hash(h);
+                p.address.hash(h);
+            }
+        };
+        people(&mut h, std::slice::from_ref(self.from));
+        people(&mut h, self.to);
+        people(&mut h, self.cc);
+        people(&mut h, self.bcc);
+        self.subject.hash(&mut h);
+        self.text.hash(&mut h);
+        match self.html {
+            Some(b) => {
+                b.html.hash(&mut h);
+                for i in &b.images {
+                    i.content_id.hash(&mut h);
+                    i.bytes.len().hash(&mut h);
+                }
+            }
+            None => 0u8.hash(&mut h),
+        }
+        for a in self.attachments {
+            a.name.hash(&mut h);
+            a.content_type.hash(&mut h);
+            a.bytes.len().hash(&mut h);
+        }
+        h.finish()
+    }
 }
 
 /// A new message's text: a line to write on, an empty line (the signature goes below).
@@ -291,6 +359,8 @@ impl Compose {
             draft: None,
             draft_saving: None,
             draft_next: None,
+            saving_mark: None,
+            saved_mark: None,
             closing: false,
             antidote: Bridge::default(),
             focus: Field::Body,
@@ -333,8 +403,10 @@ impl Compose {
     pub fn draft_answered(&mut self, account: AccountId, request: u64, result: Result<String, String>) -> DraftAnswer {
         if self.draft_saving.is_some_and(|(r, _)| r == request) {
             self.draft_saving = None;
+            let mark = self.saving_mark.take();
             return DraftAnswer::Current(result.map(|id| {
                 self.draft = Some((account, id));
+                self.saved_mark = mark;
                 self.notice = Some(trf!("Draft saved in Drafts at {clock}.", clock = time::clock(time::now())));
             }));
         }
@@ -376,6 +448,43 @@ impl Compose {
 
     pub fn subject(&self) -> &str {
         &self.subject
+    }
+
+    /// CraftTools: D-1. Something was written that the window's draft lacks: nothing kept yet,
+    /// or changed since the last draft kept.
+    pub fn unsaved(&self) -> bool {
+        self.has_content() && self.saved_mark != Some(self.current_mark())
+    }
+
+    /// CraftTools: D-1. The message as a draft keeps it (what isn't an address left out).
+    pub fn draft_message(&self) -> Result<Outgoing, String> {
+        self.outgoing(true)
+    }
+
+    /// CraftTools: D-1. The first recipient typed, for a message without a subject.
+    pub fn first_recipient(&self) -> Option<Person> {
+        [&self.to, &self.cc, &self.bcc].iter().find_map(|f| mailalm_mime::parse_recipients_lenient(f).0.into_iter().next())
+    }
+
+    /// The [`mark`] of the message as written now, without copying its attachments.
+    fn current_mark(&self) -> u64 {
+        let parse = |field: &str| mailalm_mime::parse_recipients_lenient(field).0;
+        let (text, html) = match &self.body {
+            Body::Rich(r) => (plain_text(r.editor.document()), Some(html_body(r.editor.document()))),
+            Body::Plain(s) => (s.clone(), None),
+        };
+        let (to, cc, bcc) = (parse(&self.to), parse(&self.cc), parse(&self.bcc));
+        let parts = MarkParts {
+            from: &self.from,
+            to: &to,
+            cc: &cc,
+            bcc: &bcc,
+            subject: self.subject.trim(),
+            text: &text,
+            html: html.as_ref(),
+            attachments: &self.attachments,
+        };
+        parts.mark()
     }
 
     fn has_content(&self) -> bool {
