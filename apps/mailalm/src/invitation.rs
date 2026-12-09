@@ -8,12 +8,12 @@
 //! cancellation shows what changes, and is applied only once confirmed.
 
 use egui::{Align2, Button, Color32, CornerRadius, Frame, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
-use mailalm_engine::agenda::Source;
+use mailalm_engine::agenda::{Clash, Source, clashes};
 use mailalm_engine::{Command, PimCommand, is_calendar_part};
 use mailalm_mime::Parsed;
 use mailalm_model::pim::ical::{Invitation, Method};
 use mailalm_model::pim::{Event as CalendarEvent, Response, parse_date, trust};
-use mailalm_model::Provider;
+use mailalm_model::{AccountId, Provider};
 use mailalm_model::query::civil_from_days;
 
 use crate::agenda::{Ctx, Pim, link_domain, look, open_link, sources};
@@ -47,7 +47,24 @@ pub struct Ready {
     problem: Option<String>,
     /// What was done (the panel then only says so).
     done: Option<String>,
+    /// What the calendars hold against it, worked out once for each version of them (CAL-6).
+    seen: Option<Seen>,
 }
+
+/// What every account's calendars hold against an invitation: its clashes (in its first year
+/// at most), and what each account has in the timeline's hours (each block's title, perhaps
+/// empty).
+struct Seen {
+    /// [`Pim::generation`] when worked out.
+    generation: u64,
+    clashes: Vec<Clash>,
+    rows: Vec<(AccountId, Vec<(i64, i64, String)>)>,
+}
+
+/// The hours the timeline shows.
+const TIMELINE_HOURS: i64 = 5;
+/// The longest stretch of an invitation looked at for clashes: a year (CAL-6).
+const MAX_CLASH_SPAN: i64 = 366 * 86_400;
 
 impl InvitationState {
     pub fn read(result: Result<Box<Invitation>, String>) -> InvitationState {
@@ -71,6 +88,7 @@ impl InvitationState {
                     confirm: false,
                     problem: None,
                     done: None,
+                    seen: None,
                 }))
             }
         }
@@ -143,6 +161,7 @@ impl Pim {
         let provider = cx.provider(key.account);
         let my_color = cx.color(key.account);
         let all = sources(&self.data, cx.ws);
+        let generation = self.generation;
         let mut actions: Vec<Action> = Vec::new();
         ui.add_space(12.0);
         // The card: rounded, outlined, on the second panel colour, as wide as 860 at most.
@@ -274,8 +293,16 @@ impl Pim {
 
             // Clashes with every calendar of every account, and the hours around it.
             if matches!(method, Method::Request | Method::Counter) {
-                let (a, b) = if ev.all_day { (time::day_start(ev.start.div_euclid(86_400)), time::day_start(ev.end.div_euclid(86_400))) } else { (ev.start, ev.end) };
-                let clashes = mailalm_engine::agenda::clashes(&all, a, b, &ev.uid, &TzRules);
+                if r.seen.as_ref().is_some_and(|s| s.generation != generation) {
+                    r.seen = None;
+                }
+                let seen = r.seen.get_or_insert_with(|| {
+                    let (a, b) = if ev.all_day { (time::day_start(ev.start.div_euclid(86_400)), time::day_start(ev.end.div_euclid(86_400))) } else { (ev.start, ev.end) };
+                    // An invitation lasting for ages is looked at for its first year.
+                    let b = b.min(a.saturating_add(MAX_CLASH_SPAN));
+                    Seen { generation, clashes: clashes(&all, a, b, &ev.uid, &TzRules), rows: if ev.all_day { Vec::new() } else { timeline_rows(&all, &ev) } }
+                });
+                let clashes = &seen.clashes;
                 if clashes.is_empty() {
                     band(ui, t::ok_bg(), None, |ui| {
                         notice_line(ui, Icon::CheckCircle, tr("No clash in your calendars, all accounts."), t::ok(), true);
@@ -293,7 +320,7 @@ impl Pim {
                 }
                 if !ev.all_day {
                     Frame::new().inner_margin(Margin { left: 18, right: 18, top: 14, bottom: 4 }).show(ui, |ui| {
-                        timeline(ui, cx, &all, &ev, my_color);
+                        timeline(ui, cx, &seen.rows, &ev, my_color);
                     });
                 }
             }
@@ -518,13 +545,9 @@ fn notice_line(ui: &mut Ui, icon: Icon, text: &str, color: Color32, strong: bool
 
 /// The hours around the invitation: its own row (dashed: not in the calendar), then each
 /// account's row with what takes its time then, in the account's colour.
-fn timeline(ui: &mut Ui, cx: &Ctx<'_>, all: &[Source<'_>], ev: &CalendarEvent, color: Color32) {
-    let hours = 5i64;
-    let day = time::local_day(ev.start);
-    let start_hour = (time::local(ev.start) - day * 86_400).div_euclid(3600);
-    let first = (start_hour - 2).clamp(0, 24 - hours);
-    let from_local = day * 86_400 + first * 3600;
-    let (from, to) = (time::utc_of_local(from_local), time::utc_of_local(from_local + hours * 3600));
+fn timeline(ui: &mut Ui, cx: &Ctx<'_>, taken: &[(AccountId, Vec<(i64, i64, String)>)], ev: &CalendarEvent, color: Color32) {
+    let hours = TIMELINE_HOURS;
+    let (first, from_local) = timeline_hours(ev);
     let name_w = 150.0;
     let width = ui.available_width();
     let grid_w = (width - name_w).max(120.0);
@@ -537,12 +560,9 @@ fn timeline(ui: &mut Ui, cx: &Ctx<'_>, all: &[Source<'_>], ev: &CalendarEvent, c
     }
     let title = if ev.title.is_empty() { tr("(no title)").to_owned() } else { ev.title.clone() };
     let mut rows: Vec<(String, Color32, Vec<(i64, i64, String)>, bool)> = vec![(tr("This invitation").to_owned(), color, vec![(ev.start, ev.end, title)], true)];
-    for s in all {
-        let blocks = mailalm_engine::agenda::clashes(std::slice::from_ref(s), from, to, &ev.uid, &TzRules)
-            .into_iter()
-            .map(|c| (c.start, c.end, if c.title.is_empty() { tr("Busy").to_owned() } else { c.title }))
-            .collect();
-        rows.push((cx.name(s.account), cx.color(s.account), blocks, false));
+    for (account, blocks) in taken {
+        let blocks = blocks.iter().map(|(a, b, title)| (*a, *b, if title.is_empty() { tr("Busy").to_owned() } else { title.clone() })).collect();
+        rows.push((cx.name(*account), cx.color(*account), blocks, false));
     }
     for (label, c, blocks, ghost) in rows {
         ui.add_space(6.0);
@@ -566,6 +586,21 @@ fn timeline(ui: &mut Ui, cx: &Ctx<'_>, all: &[Source<'_>], ev: &CalendarEvent, c
             look::text_cut(&p.with_clip_rect(block), pos2(block.left() + 6.0, block.center().y), Align2::LEFT_CENTER, &text, fonts::regular(11.0), t::text(), block.width() - 8.0);
         }
     }
+}
+
+/// The timeline's first hour around the invitation's start, and that hour as a local time.
+fn timeline_hours(ev: &CalendarEvent) -> (i64, i64) {
+    let day = time::local_day(ev.start);
+    let start_hour = (time::local(ev.start) - day * 86_400).div_euclid(3600);
+    let first = (start_hour - 2).clamp(0, 24 - TIMELINE_HOURS);
+    (first, day * 86_400 + first * 3600)
+}
+
+/// What each account's calendars take in the timeline's hours.
+fn timeline_rows(all: &[Source<'_>], ev: &CalendarEvent) -> Vec<(AccountId, Vec<(i64, i64, String)>)> {
+    let (_, from_local) = timeline_hours(ev);
+    let (from, to) = (time::utc_of_local(from_local), time::utc_of_local(from_local + TIMELINE_HOURS * 3600));
+    all.iter().map(|s| (s.account, clashes(std::slice::from_ref(s), from, to, &ev.uid, &TzRules).into_iter().map(|c| (c.start, c.end, c.title)).collect())).collect()
 }
 
 /// A time proposed: a day and two times, here; `None` when one isn't one, or it ends first.
