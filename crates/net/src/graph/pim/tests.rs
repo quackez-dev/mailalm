@@ -257,16 +257,19 @@ fn events_are_written() {
 /// without telling; what Graph doesn't take is refused before anything is sent.
 #[test]
 fn invitations_are_answered() {
-    let (base, seen) = serve(vec![answer("202 Accepted", ""), answer("202 Accepted", ""), answer("202 Accepted", "")]);
+    let (base, seen) = serve(vec![answer("202 Accepted", ""), answer("202 Accepted", ""), answer("202 Accepted", ""), answer("504 Gateway Timeout", "")]);
     let (_, mut c) = client(&base);
     c.respond("E1", Response::Accepted, true, "See you\u{7} there", None).unwrap();
     c.respond("E1", Response::Tentative, false, "", Some((at(2026, 11, 26, 15, 0), at(2026, 11, 26, 16, 0)))).unwrap();
     c.respond("E1", Response::Declined, false, "", None).unwrap();
+    // A 504 may come after the answer went: it is not sent again.
+    assert!(c.respond("E1", Response::Accepted, true, "", None).is_err());
     assert!(matches!(c.respond("E1", Response::Accepted, true, "", Some((1, 2))), Err(NetError::Invalid(_))));
     assert!(matches!(c.respond("E1", Response::Declined, true, "", Some((2, 1))), Err(NetError::Invalid(_))));
     assert!(matches!(c.respond("E1", Response::NeedsAction, true, "", None), Err(NetError::Invalid(_))));
     assert!(matches!(c.respond("", Response::Accepted, true, "", None), Err(NetError::Invalid(_))));
     let seen = seen.join().unwrap();
+    assert_eq!(seen.len(), 4, "the answer that met a 504 went once");
     assert!(seen[0].starts_with("POST /v1.0/me/events/E1/accept "), "{}", seen[0]);
     assert_eq!(body(&seen[0]), json!({"sendResponse": true, "comment": "See you there"}));
     assert!(seen[1].starts_with("POST /v1.0/me/events/E1/tentativelyAccept "), "{}", seen[1]);

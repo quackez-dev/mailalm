@@ -296,7 +296,9 @@ impl GoogleClient {
         }
         let updates = if send { "all" } else { "none" };
         let body = json!({"attendeesOmitted": true, "attendees": [entry]});
-        let resp = self.call(Api::Calendar, json_request("PATCH", &format!("{base}?sendUpdates={updates}"), &body)?)?;
+        // Sent once: with `send`, an answer sent twice is two mails to the organizer. Only an
+        // answer Google turned away unread (429, 503, a rate limit) goes again.
+        let resp = self.exchange(Api::Calendar, json_request("PATCH", &format!("{base}?sendUpdates={updates}"), &body)?, false, false).map_err(|f| self.hide(f.error))?;
         self.checked(&resp)
     }
 

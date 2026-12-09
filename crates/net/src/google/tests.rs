@@ -285,14 +285,18 @@ fn invitations_are_answered() {
         ok(&json!({"attendees": [{"email": "me@gmail.example", "self": true, "responseStatus": "needsAction"}]})),
         ok(&google_event()),
         ok(&json!({"attendees": [{"email": "zoe@gmail.example", "organizer": true}]})),
+        ok(&json!({"attendees": [{"email": "me@gmail.example", "self": true, "responseStatus": "needsAction"}]})),
+        answer("504 Gateway Timeout", "{}"),
     ]);
     let mut c = GoogleClient::with_base(&base, "tok");
     c.respond("primary", "ev1", Response::Accepted, true, "See you\u{7} there", None).unwrap();
     assert!(matches!(c.respond("primary", "ev1", Response::Declined, false, "", None), Err(NetError::Server(_))));
     assert!(matches!(c.respond("primary", "ev1", Response::Tentative, true, "", Some((1, 2))), Err(NetError::Invalid(_))));
     assert!(matches!(c.respond("primary", "ev1", Response::NeedsAction, true, "", None), Err(NetError::Invalid(_))));
+    // A 504 may come after the answer went: it is not sent again.
+    assert!(matches!(c.respond("primary", "ev1", Response::Accepted, true, "", None), Err(NetError::Protocol(_))));
     let seen = seen.join().unwrap();
-    assert_eq!(seen.len(), 3);
+    assert_eq!(seen.len(), 5, "the answer that met a 504 went once");
     assert!(seen[0].starts_with("GET /calendar/v3/calendars/primary/events/ev1?maxAttendees=1&fields=attendees "), "{}", seen[0]);
     assert!(seen[1].starts_with("PATCH /calendar/v3/calendars/primary/events/ev1?sendUpdates=all "), "{}", seen[1]);
     assert_eq!(body(&seen[1]), json!({"attendeesOmitted": true, "attendees": [{"email": "me@gmail.example", "responseStatus": "accepted", "comment": "See you there"}]}));

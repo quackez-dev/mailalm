@@ -170,7 +170,8 @@ impl GraphClient {
 
     /// Answer an invitation: accept, accept tentatively, or decline; with `send`, the organizer
     /// hears of it, with `comment`. `proposal` (a new start and end) proposes another time, with
-    /// a tentative answer or a refusal only (Graph's rule), and is always sent.
+    /// a tentative answer or a refusal only (Graph's rule), and is always sent. Not sent again
+    /// once it may have been acted on.
     pub fn respond(&mut self, event_id: &str, answer: Response, send: bool, comment: &str, proposal: Option<(i64, i64)>) -> Result<()> {
         let id = checked_id(event_id, "an event")?;
         let action = match answer {
@@ -193,7 +194,9 @@ impl GraphClient {
             });
         }
         let url = format!("{}/me/events/{}/{action}", self.base, seg(id));
-        let resp = self.call(json_request("POST", &url, &body)?, "application/json", PREFER_PIM)?;
+        // Sent once: an answer sent twice is two mails to the organizer. Only an answer Graph
+        // turned away unread (429, 503) goes again.
+        let resp = self.exchange(json_request("POST", &url, &body)?, "application/json", PREFER_PIM, &[429, 503], false).map_err(|f| self.hide(f.error))?;
         check(&resp).map_err(|e| self.hide(e))
     }
 
