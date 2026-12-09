@@ -1,5 +1,6 @@
 //! MailALM's settings: the accounts (without their passwords, which are in the system's keychain)
-//! in `%APPDATA%\MailALM\settings.json`; the cache in `%LOCALAPPDATA%\MailALM\cache`.
+//! in `%APPDATA%\MailALM\settings.json`, the pictures of the signatures and templates beside it
+//! (`writing-pictures`, `signatures::pictures`); the cache in `%LOCALAPPDATA%\MailALM\cache`.
 
 use std::path::{Path, PathBuf};
 
@@ -150,6 +151,25 @@ impl Settings {
         Self::dir().map(|d| d.join("settings.json"))
     }
 
+    /// The folder of the signatures' and templates' pictures, beside the settings file (each
+    /// account's in a folder of its own, `signatures::pictures`).
+    pub fn writing_pictures_dir() -> Option<PathBuf> {
+        Self::dir().map(|d| d.join("writing-pictures"))
+    }
+
+    /// Reads the pictures of each account's signature and templates; a warning when some could
+    /// not be (they are left out).
+    fn load_writing_pictures(&mut self) -> Option<String> {
+        let base = Self::writing_pictures_dir()?;
+        let mut unread = 0usize;
+        for w in &mut self.writing {
+            let (pictures, missing) = crate::signatures::pictures::load(&base, w);
+            w.pictures = pictures;
+            unread += missing;
+        }
+        (unread > 0).then(|| trf!("{count} pictures of the signatures and templates could not be read: they are left out.", count = unread))
+    }
+
     /// MailALM's folder on this PC (`%LOCALAPPDATA%\MailALM`): the cache, and what only this PC
     /// needs.
     pub fn local_dir() -> PathBuf {
@@ -179,6 +199,7 @@ impl Settings {
         };
         match serde_json::from_slice::<Settings>(&bytes) {
             Ok(mut s) => {
+                let pictures = s.load_writing_pictures();
                 let max = s.accounts.iter().map(|a| a.id.0.saturating_add(1)).max().unwrap_or(0);
                 s.next_id = s.next_id.max(max).max(used.saturating_add(1)).max(1);
                 if s.upgrade() {
@@ -189,7 +210,7 @@ impl Settings {
                         return (s, Some(tr("MCP access: every account is now hidden from MCP agents until you show it again (Settings, MCP server).").to_owned()));
                     }
                 }
-                (s, None)
+                (s, pictures)
             }
             Err(e) => {
                 let mut aside = path.clone().into_os_string();

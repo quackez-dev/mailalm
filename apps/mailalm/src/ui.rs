@@ -895,8 +895,16 @@ impl MailApp {
             self.warn(e);
         }
         self.settings.remove(id);
-        if let Err(e) = self.settings.save() {
-            self.warn(e);
+        match self.settings.save() {
+            Err(e) => self.warn(e),
+            // Its signature's and templates' pictures, once the settings no longer name them.
+            Ok(()) => {
+                if let Some(base) = Settings::writing_pictures_dir()
+                    && let Err(e) = crate::signatures::pictures::remove_account(&base, id)
+                {
+                    log::warn!("the pictures of a removed account's signature could not be deleted: {e}");
+                }
+            }
         }
         self.ws.remove_account(id);
         self.boxes.forget(id);

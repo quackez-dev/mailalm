@@ -396,7 +396,7 @@ impl Compose {
         let html = writing.map(|w| w.signature.as_str()).unwrap_or("");
         match &mut self.body {
             Body::Rich(r) => {
-                r.editor.set_signature(signatures::signature_document(html).as_ref());
+                r.editor.set_signature(writing.and_then(Writing::signature_document).as_ref());
                 let doc = r.editor.document().clone();
                 r.editor.set_document(doc);
             }
@@ -642,12 +642,9 @@ impl Compose {
 
     /// A picture from the computer, in the rich text at the caret.
     fn insert_picture(&mut self) {
-        let Some(path) = rfd::FileDialog::new().set_title(tr("Insert a picture")).add_filter(tr("Pictures"), &["png", "jpg", "jpeg", "gif"]).pick_file() else { return };
+        let Some(picked) = pick_picture() else { return };
         let Body::Rich(r) = &mut self.body else { return };
-        let result = read_file(&path, MAX_IMAGE_BYTES as u64)
-            .and_then(|(_, bytes)| InlineImage::new(bytes).map_err(|e| e.to_string()))
-            .and_then(|image| r.editor.insert_image(image).map_err(|e| e.to_string()));
-        if let Err(e) = result {
+        if let Err(e) = picked.and_then(|image| r.editor.insert_image(image).map_err(|e| e.to_string())) {
             self.error = Some(e);
         }
     }
@@ -767,17 +764,17 @@ impl Compose {
         let Some(a) = cx.account(id) else { return };
         self.account = id;
         self.from = Person { name: String::new(), address: a.address.clone() };
-        let html = cx.writing(id).map(|w| w.signature.as_str()).unwrap_or("");
-        self.set_signature_html(html);
+        self.switch_signature(cx.writing(id));
         self.touched = true;
         self.error = None;
     }
 
-    /// The signature in place of the one there (an edit Ctrl+Z undoes in rich text); an empty
-    /// `html` takes it out.
-    fn set_signature_html(&mut self, html: &str) {
+    /// `writing`'s signature, with its pictures, in place of the one there (an edit Ctrl+Z undoes
+    /// in rich text); `None`, or an empty signature, takes it out.
+    fn switch_signature(&mut self, writing: Option<&Writing>) {
+        let html = writing.map(|w| w.signature.as_str()).unwrap_or("");
         match &mut self.body {
-            Body::Rich(r) => r.editor.set_signature(signatures::signature_document(html).as_ref()),
+            Body::Rich(r) => r.editor.set_signature(writing.and_then(Writing::signature_document).as_ref()),
             Body::Plain(s) => {
                 let new = signatures::signature_text(html);
                 *s = signatures::place_plain(s, self.plain_signature.as_deref(), new.as_deref());
@@ -834,7 +831,8 @@ impl Compose {
 
     /// Rich text to plain text (formatting and pictures go) or back.
     fn switch_mode(&mut self, cx: &ComposeCtx<'_>) {
-        let html = cx.writing(self.account).map(|w| w.signature.as_str()).unwrap_or("");
+        let writing = cx.writing(self.account);
+        let html = writing.map(|w| w.signature.as_str()).unwrap_or("");
         let body = std::mem::replace(&mut self.body, Body::Plain(String::new()));
         self.body = match body {
             Body::Rich(r) => {
@@ -848,7 +846,7 @@ impl Compose {
                 let text = signatures::place_plain(&s, had.as_deref(), None);
                 let mut rich = Rich { editor: Editor::from_document(Document::from_text(&text)), toolbar: ToolbarState::default() };
                 if had.is_some() {
-                    rich.editor.set_signature(signatures::signature_document(html).as_ref());
+                    rich.editor.set_signature(writing.and_then(Writing::signature_document).as_ref());
                 }
                 Body::Rich(Box::new(rich))
             }
@@ -1116,7 +1114,7 @@ impl Compose {
                 ui.label(RichText::new(tr("TEMPLATES")).font(fonts::semibold(11.0)).color(t::faint()));
                 for tpl in templates {
                     if ui.button(&tpl.name).clicked() {
-                        chosen = Some((tpl.subject.clone(), import_html(&tpl.html, &[])));
+                        chosen = Some((tpl.subject.clone(), writing.map_or_else(Document::new, |w| w.template_document(tpl))));
                         ui.close();
                     }
                 }
@@ -1138,12 +1136,12 @@ impl Compose {
 
     /// Signature: put the account's signature in, back as written, or out.
     fn signature_menu(&mut self, ui: &mut Ui, cx: &ComposeCtx<'_>) {
-        let html = cx.writing(self.account).map(|w| w.signature.as_str()).unwrap_or("");
+        let writing = cx.writing(self.account);
         let has = self.has_signature();
         let mut put: Option<bool> = None;
         let button = draw_button(ui, Some(Icon::Signature), tr("Signature"), false, &ButtonLook::tool());
         let _ = egui::Popup::menu(&button).show(|ui| {
-            if signatures::signature_document(html).is_none() {
+            if writing.and_then(Writing::signature_document).is_none() {
                 ui.label(RichText::new(tr("No signature for this account yet: write it in Settings, Writing.")).color(t::faint()));
                 return;
             }
@@ -1158,8 +1156,7 @@ impl Compose {
             }
         });
         if let Some(on) = put {
-            let html = if on { html.to_owned() } else { String::new() };
-            self.set_signature_html(&html);
+            self.switch_signature(if on { writing } else { None });
             self.touched = true;
         }
     }
@@ -1214,7 +1211,7 @@ impl Compose {
                 for tpl in templates {
                     let preview = preview_of(previews, &tpl.html);
                     if card(ui, &tpl.name, &preview, dot).clicked() {
-                        chosen = Some((tpl.subject.clone(), import_html(&tpl.html, &[])));
+                        chosen = Some((tpl.subject.clone(), writing.map_or_else(Document::new, |w| w.template_document(tpl))));
                     }
                 }
                 for q in replies {
@@ -1961,6 +1958,13 @@ fn select_chars(ctx: &egui::Context, id: Id, text: &str, range: Range<usize>) {
     ctx.memory_mut(|m| m.request_focus(id));
 }
 
+/// A picture chosen in the system's dialog (Insert a picture), read and checked; `None` when none
+/// was chosen.
+pub(crate) fn pick_picture() -> Option<Result<InlineImage, String>> {
+    let path = rfd::FileDialog::new().set_title(tr("Insert a picture")).add_filter(tr("Pictures"), &["png", "jpg", "jpeg", "gif"]).pick_file()?;
+    Some(read_file(&path, MAX_IMAGE_BYTES as u64).and_then(|(_, bytes)| InlineImage::new(bytes).map_err(|e| e.to_string())))
+}
+
 /// A file from the computer: its name and its bytes, at most `max`.
 fn read_file(path: &Path, max: u64) -> Result<(String, Vec<u8>), String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".to_owned());
@@ -2120,12 +2124,55 @@ mod tests {
             assert!(!c.has_signature());
             c.put_signature(Some(&w));
             assert!(c.has_signature(), "plain: {plain}");
-            c.set_signature_html("");
+            c.switch_signature(None);
             assert!(!c.has_signature(), "plain: {plain}");
             assert!(c.body.text().contains("Hi") && !c.body.text().contains("Alex"), "plain: {plain}: {:?}", c.body.text());
-            c.set_signature_html(&w.signature);
+            c.switch_signature(Some(&w));
             assert!(c.has_signature() && c.body.text().contains("Alex"), "plain: {plain}");
         }
+    }
+
+    /// A signature's pictures go in the message with it, at their chosen width, and are sent as
+    /// its parts. One under the content id of another picture of the message (a picture quoted)
+    /// comes under a new one; the same picture is shared.
+    #[test]
+    fn a_signatures_pictures_go_in_the_message() {
+        let id = "img00000000000000c1.1@mailalm";
+        let png = |w: u32| {
+            let mut v = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            v.extend(w.to_be_bytes());
+            v.extend(10u32.to_be_bytes());
+            v.extend([8, 6, 0, 0, 0]);
+            v
+        };
+        let logo = InlineImage::with_content_id(png(100), id).expect("a picture");
+        let quoted = InlineImage::with_content_id(png(50), id).expect("a picture");
+        let signature = |width: u32| format!("<p>Alex</p><p><img src=\"cid:{id}\" alt=\"\" style=\"width:{width}px\"></p>");
+        let home = Writing { signature: signature(40), pictures: vec![logo.clone()], ..Writing::new(AccountId(1)) };
+        let work = Writing { signature: signature(30), pictures: vec![quoted.clone()], ..Writing::new(AccountId(2)) };
+
+        // A reply quoting a picture under the same content id.
+        let original = Document::from_parts(vec![Paragraph::image(id)], vec![quoted.clone()]);
+        let mut c = Compose::new(9, AccountId(1), &Outgoing::default(), None, Some(reply_document("On Mon, Zoe wrote:", original)), false);
+        c.put_signature(Some(&home));
+        let Body::Rich(r) = &mut c.body else { panic!("rich") };
+        assert!(r.editor.take_problem().is_none());
+        let d = r.editor.document();
+        let sig = d.paragraphs.iter().find(|p| p.signature && p.kind.is_image()).expect("the signature's picture");
+        assert_eq!(sig.width, Some(40));
+        let Kind::Image(sig_id) = &sig.kind else { panic!("a picture") };
+        assert_ne!(sig_id, id, "the quoted picture keeps its id");
+        assert_eq!(d.image(sig_id).map(|i| i.bytes.clone()), Some(logo.bytes.clone()));
+        assert_eq!(d.image(id), Some(&quoted));
+        assert_eq!(html_body(d).images.len(), 2);
+
+        // Another account's signature, whose picture is the one quoted: shared, sent once.
+        c.switch_signature(Some(&work));
+        let Body::Rich(r) = &c.body else { panic!("rich") };
+        let d = r.editor.document();
+        assert!(d.paragraphs.iter().any(|p| p.signature && p.kind == Kind::Image(id.to_owned()) && p.width == Some(30)));
+        assert_eq!(d.images, [quoted]);
+        assert_eq!(html_body(d).images.len(), 1);
     }
 
     #[test]

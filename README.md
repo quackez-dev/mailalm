@@ -96,7 +96,8 @@ docs/             the domains MailALM contacts; registering MailALM with Microso
 
 Passwords and Microsoft sign-ins (refresh tokens) are kept in the Windows Credential Manager, never
 in a file. The settings are in
-`%APPDATA%\MailALM`, the cache in `%LOCALAPPDATA%\MailALM\cache` (not encrypted: BitLocker and the
+`%APPDATA%\MailALM` (the pictures of the signatures and templates beside them, in
+`writing-pictures`), the cache in `%LOCALAPPDATA%\MailALM\cache` (not encrypted: BitLocker and the
 Windows session protect it).
 
 ## Building
