@@ -1,7 +1,7 @@
 //! MailALM's settings: the accounts (without their passwords, which are in the system's keychain)
 //! in `%APPDATA%\MailALM\settings.json`; the cache in `%LOCALAPPDATA%\MailALM\cache`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mailalm_model::{Account, AccountId};
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,32 @@ use crate::i18n::{Language, tr, trf};
 use crate::signatures::Writing;
 use crate::theme::ThemeChoice;
 
+/// The settings file's format. 1: every account is hidden from the MCP until the user shows it
+/// (a file without a version was written before, and its accounts are hidden once as it is read:
+/// [`Settings::upgrade`]).
+const VERSION: u32 = 1;
+
+/// A settings file's format ([`VERSION`]); new settings are of the current one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Version(u32);
+
+impl Default for Version {
+    fn default() -> Self {
+        Version(VERSION)
+    }
+}
+
+/// The format of a file written before the versions.
+fn unversioned() -> Version {
+    Version(0)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Settings {
+    /// The file's format.
+    #[serde(default = "unversioned")]
+    pub version: Version,
     #[serde(default)]
     pub accounts: Vec<Account>,
     /// The next account's id (ids are never reused: a cache left behind is never mistaken for a
@@ -65,6 +89,10 @@ pub struct Settings {
     /// The senders' pictures instead of their initials (Settings, Security).
     #[serde(default)]
     pub sender_pictures: SenderPictures,
+    /// Why nothing is written in the settings file in this session: it could not be read as
+    /// MailALM started, and writing would replace every account it holds.
+    #[serde(skip)]
+    read_only: Option<String>,
 }
 
 /// The senders' pictures (`senders.rs`): where they may be looked for, each source with its own
@@ -122,36 +150,76 @@ impl Settings {
         Self::dir().map(|d| d.join("settings.json"))
     }
 
+    /// MailALM's folder on this PC (`%LOCALAPPDATA%\MailALM`): the cache, and what only this PC
+    /// needs.
+    pub fn local_dir() -> PathBuf {
+        dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("MailALM")
+    }
+
     /// The cache's folder.
     pub fn cache_dir() -> PathBuf {
-        dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("MailALM").join("cache")
+        Self::local_dir().join("cache")
     }
 
     /// The settings saved, or none. A damaged file is kept aside (`settings.json.damaged`) so
-    /// nothing is lost, and MailALM starts without accounts.
+    /// nothing is lost, and MailALM starts without accounts. A file that could not be read (held
+    /// by another program, say) is never written over in this session. Either way the next
+    /// account id stays above every id the cache still knows ([`highest_id_used`]).
     pub fn load() -> (Self, Option<String>) {
         let Some(path) = Self::file() else { return (Self::default(), None) };
+        let used = highest_id_used(&Self::cache_dir());
+        let fresh = || Self { next_id: used.saturating_add(1), ..Self::default() };
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
-            Err(e) => return (Self::default(), Some(trf!("The settings could not be read: {error}", error = e))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (fresh(), None),
+            Err(e) => {
+                let s = Self { read_only: Some(tr("The settings were not saved: their file could not be read when MailALM started. Close MailALM and start it again.").to_owned()), ..fresh() };
+                return (s, Some(trf!("The settings could not be read: {error}. MailALM starts without them and doesn't write their file until it is started again.", error = e)));
+            }
         };
         match serde_json::from_slice::<Settings>(&bytes) {
             Ok(mut s) => {
-                let max = s.accounts.iter().map(|a| a.id.0 + 1).max().unwrap_or(0);
-                s.next_id = s.next_id.max(max).max(1);
+                let max = s.accounts.iter().map(|a| a.id.0.saturating_add(1)).max().unwrap_or(0);
+                s.next_id = s.next_id.max(max).max(used.saturating_add(1)).max(1);
+                if s.upgrade() {
+                    if let Err(e) = s.save() {
+                        return (s, Some(e));
+                    }
+                    if s.mcp_enabled && !s.accounts.is_empty() {
+                        return (s, Some(tr("MCP access: every account is now hidden from MCP agents until you show it again (Settings, MCP server).").to_owned()));
+                    }
+                }
                 (s, None)
             }
             Err(e) => {
                 let mut aside = path.clone().into_os_string();
                 aside.push(".damaged");
                 let _ = std::fs::rename(&path, PathBuf::from(aside));
-                (Self { next_id: 1, ..Self::default() }, Some(trf!("The settings file was damaged and was set aside: {error}", error = e)))
+                (fresh(), Some(trf!("The settings file was damaged and was set aside: {error}", error = e)))
             }
         }
     }
 
+    /// Brings settings read from an older file to the current format; whether anything changed.
+    /// A file without a version was written before accounts were hidden from the MCP by
+    /// default: every account it has is hidden, once; the user shows those wanted, and that
+    /// choice is kept.
+    fn upgrade(&mut self) -> bool {
+        if self.version.0 >= VERSION {
+            return false;
+        }
+        let ids: Vec<AccountId> = self.accounts.iter().map(|a| a.id).collect();
+        for id in ids {
+            self.set_mcp_visible(id, false);
+        }
+        self.version = Version(VERSION);
+        true
+    }
+
     pub fn save(&self) -> Result<(), String> {
+        if let Some(why) = &self.read_only {
+            return Err(why.clone());
+        }
         let dir = Self::dir().ok_or(tr("The settings folder is unknown."))?;
         std::fs::create_dir_all(&dir).map_err(|e| trf!("The settings could not be saved: {error}", error = e))?;
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| trf!("The settings could not be saved: {error}", error = e))?;
@@ -250,11 +318,101 @@ impl Settings {
     }
 }
 
+/// The highest account id the cache folder still knows: its accounts' folders (`cache/<id>`)
+/// and the messages scheduled (`scheduled.json`); 0 when none. A new account's id is above it,
+/// so that it never takes an old account's cache, changes waiting or scheduled messages.
+fn highest_id_used(cache: &Path) -> u32 {
+    let mut high = 0;
+    for entry in std::fs::read_dir(cache).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Some(id) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok())
+        {
+            high = high.max(id);
+        }
+    }
+    if let Ok(bytes) = std::fs::read(cache.join("scheduled.json"))
+        && let Ok(file) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        let items = file.get("items").and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        for item in items {
+            if let Some(id) = item.get("account").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+                high = high.max(id);
+            }
+        }
+    }
+    high
+}
+
 #[cfg(test)]
 mod tests {
-    use mailalm_model::{FolderScope, SavedSearch, SearchScope};
+    use mailalm_model::{FolderScope, Provider, SavedSearch, SearchScope};
 
     use super::*;
+
+    fn account(id: u32) -> Account {
+        Account {
+            id: AccountId(id),
+            name: format!("Account {id}"),
+            address: format!("me{id}@example.com"),
+            provider: Provider::Outlook,
+            color: mailalm_model::account_color(0),
+            username: String::new(),
+            imap: None,
+            smtp: None,
+        }
+    }
+
+    /// A file written before the versions has its accounts hidden from the MCP, once; the
+    /// user's choice after that is kept. New settings are of the current format.
+    #[test]
+    fn old_accounts_are_hidden_from_the_mcp_once() {
+        assert_eq!(Settings::default().version, Version(VERSION));
+        let mut before = Settings { accounts: vec![account(1), account(2)], next_id: 3, ..Settings::default() };
+        before.set_mcp_visible(AccountId(1), true);
+        let mut json = serde_json::to_value(&before).expect("written");
+        if let Some(map) = json.as_object_mut() {
+            map.remove("version");
+        }
+        let mut old: Settings = serde_json::from_value(json).expect("old file");
+        assert_eq!(old.version, Version(0));
+        assert!(old.mcp_visible(AccountId(1)) && old.mcp_visible(AccountId(2)), "visible, as before the rule");
+        assert!(old.upgrade());
+        assert!(!old.mcp_visible(AccountId(1)) && !old.mcp_visible(AccountId(2)));
+        // The user shows one again: it stays shown.
+        old.set_mcp_visible(AccountId(2), true);
+        let mut again: Settings = serde_json::from_slice(&serde_json::to_vec(&old).expect("written")).expect("read");
+        assert!(!again.upgrade());
+        assert!(again.mcp_visible(AccountId(2)) && !again.mcp_visible(AccountId(1)));
+    }
+
+    /// Settings whose file could not be read are never written: that would replace every
+    /// account of the file.
+    #[test]
+    fn settings_not_read_are_not_written() {
+        let s = Settings { read_only: Some("not read".into()), ..Settings::default() };
+        assert_eq!(s.save(), Err("not read".to_owned()));
+        let json = serde_json::to_string(&s).expect("written");
+        assert!(!json.contains("not read") && !json.contains("read_only"), "never in the file");
+    }
+
+    /// A new account's id is above every account the cache folder knows, and every account of
+    /// the messages scheduled.
+    #[test]
+    fn ids_left_in_the_cache_are_not_given_again() {
+        let dir = std::env::temp_dir().join(format!("mailalm-settings-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(highest_id_used(&dir), 0, "no cache yet");
+        for sub in ["0", "3", "7", "open", "senders"] {
+            std::fs::create_dir_all(dir.join(sub)).expect("made");
+        }
+        std::fs::write(dir.join("12"), b"a file, not an account").expect("written");
+        assert_eq!(highest_id_used(&dir), 7);
+        std::fs::write(dir.join("scheduled.json"), br#"{"items":[{"id":1,"account":9,"at":0},{"id":2,"account":4,"at":0}]}"#).expect("written");
+        assert_eq!(highest_id_used(&dir), 9);
+        std::fs::write(dir.join("scheduled.json"), b"{damaged").expect("written");
+        assert_eq!(highest_id_used(&dir), 7, "a damaged file says nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Saved searches, the theme, the language and the MCP choices are kept in the settings file;
     /// a file written before them reads with their defaults.
