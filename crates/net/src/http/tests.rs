@@ -264,6 +264,33 @@ fn a_silent_server_is_a_closed_connection() {
     h.join().unwrap();
 }
 
+/// A server that sends its answer a byte now and then, each well within a read's own timeout,
+/// can't hold a request past its time: the whole of it has a deadline.
+#[test]
+fn a_request_has_a_deadline_for_its_whole_answer() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let h = std::thread::spawn(move || {
+        let mut s = accept_within(&l, TEST_SERVER_WAIT).unwrap();
+        let mut reader = BufReader::new(s.try_clone().unwrap());
+        let _ = read_request(&mut reader);
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(50));
+            if s.write_all(b"x").is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    let r = send(&Request { time: Duration::from_millis(400), ..Request::get(&base, 1000) });
+    assert!(matches!(r, Err(NetError::Io(_))), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    h.join().unwrap();
+    // A picture and a provider's service have their own times.
+    assert_eq!((PICTURE_TIME, Request::get("https://h/", 1).time), (Duration::from_secs(15), API_TIME));
+}
+
 /// RFC 8058's one-click unsubscription: exactly its body, POSTed once, nothing else sent; a
 /// redirect is an error, never followed.
 #[test]

@@ -46,8 +46,10 @@
 //! Every picture is cut to a disc of [`SIDE`] pixels, kept on disk with its date
 //! (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed;
 //! deleted once a session when not looked up again for 30 days. "Forget all pictures" deletes
-//! them. The lookups run on threads of their own, [`MAX_RUNNING`]
-//! at a time; the window is woken when one ends.
+//! them. The lookups run on threads of their own, in two lanes: the internet's, [`MAX_RUNNING`]
+//! at a time, each lookup ending within [`LOOKUP_TIME`] (and each request within its own 15 s);
+//! the user's accounts' and the disk's, [`MAX_RUNNING_LOCAL`] at a time, which slow websites
+//! can't hold up. The window is woken when one ends.
 
 mod bimi;
 mod cache;
@@ -78,8 +80,14 @@ pub(crate) use mailalm_model::SenderDmarc as Dmarc;
 
 /// A picture's side, in pixels (the largest avatar is 44 points).
 pub(crate) const SIDE: u32 = 96;
-/// The lookups running at once.
+/// The lookups from the internet running at once (Gravatar, a logo, a website's icon).
 const MAX_RUNNING: usize = 3;
+/// The lookups of the user's accounts and of the disk running at once (a contact's photo, a
+/// picture kept): a lane of their own, which slow websites can't hold up.
+const MAX_RUNNING_LOCAL: usize = 2;
+/// How long one lookup from the internet may go on: no request starts after it (one under way
+/// ends within its own time, 15 s).
+const LOOKUP_TIME: Duration = Duration::from_secs(40);
 /// The largest contact photo taken.
 const MAX_PHOTO_BYTES: usize = 4 << 20;
 /// The largest picture decoded, in pixels on a side.
@@ -210,6 +218,40 @@ impl Job {
             Job::Cached { key, .. } | Job::Photo { key, .. } | Job::Web { key, .. } | Job::Kept { key, .. } => key,
         }
     }
+
+    /// The lane it runs in: the internet's, or the accounts' and the disk's.
+    fn lane(&self) -> Lane {
+        match self {
+            Job::Web { .. } => Lane::Web,
+            Job::Cached { .. } | Job::Photo { .. } | Job::Kept { .. } => Lane::Local,
+        }
+    }
+}
+
+/// Where a lookup runs: each lane has its own room ([`MAX_RUNNING_LOCAL`], [`MAX_RUNNING`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    /// The user's accounts (a contact's photo) and the disk.
+    Local,
+    /// The internet.
+    Web,
+}
+
+impl Lane {
+    fn index(self) -> usize {
+        match self {
+            Lane::Local => 0,
+            Lane::Web => 1,
+        }
+    }
+
+    /// The lookups of this lane running at once.
+    fn most(self) -> usize {
+        match self {
+            Lane::Local => MAX_RUNNING_LOCAL,
+            Lane::Web => MAX_RUNNING,
+        }
+    }
 }
 
 /// What a lookup found.
@@ -222,9 +264,9 @@ enum Got {
     Ask,
 }
 
-/// A lookup's end: the session's count of "Forget all pictures" when it started, what it was of,
-/// what it found.
-type Done = (u64, Key, Got);
+/// A lookup's end: the session's count of "Forget all pictures" when it started, its lane, what
+/// it was of, what it found.
+type Done = (u64, Lane, Key, Got);
 
 /// The sender pictures of the session.
 pub(crate) struct Senders {
@@ -242,7 +284,8 @@ pub(crate) struct Senders {
     generation: Option<u64>,
     slots: HashMap<Key, Slot>,
     jobs: VecDeque<Job>,
-    running: usize,
+    /// The lookups running, by lane ([`Lane::index`]).
+    running: [usize; 2],
     /// The contacts' photos asked of the workers: where to keep them, and their tag.
     asked: HashMap<Key, (PathBuf, String)>,
     /// What to ask of the workers at the next tick.
@@ -271,7 +314,7 @@ impl Senders {
             generation: None,
             slots: HashMap::new(),
             jobs: VecDeque::new(),
-            running: 0,
+            running: [0; 2],
             asked: HashMap::new(),
             asks: Vec::new(),
             epoch: 0,
@@ -527,8 +570,8 @@ impl Senders {
                 log::warn!("the sender pictures no longer shown could not be deleted: {e}");
             }
         }
-        while let Ok((epoch, key, got)) = self.rx.try_recv() {
-            self.running = self.running.saturating_sub(1);
+        while let Ok((epoch, lane, key, got)) = self.rx.try_recv() {
+            self.running[lane.index()] = self.running[lane.index()].saturating_sub(1);
             // Off, or started before every picture was forgotten: dropped.
             if !self.choice.on || epoch != self.epoch {
                 continue;
@@ -558,8 +601,12 @@ impl Senders {
                 }
             }
         }
-        while self.choice.on && self.running < MAX_RUNNING {
-            let Some(job) = self.jobs.pop_front() else { break };
+        // The first job of each lane with room: a contact's photo isn't held up behind websites.
+        while self.choice.on {
+            let running = self.running;
+            let Some(i) = self.jobs.iter().position(|j| running[j.lane().index()] < j.lane().most()) else { break };
+            let Some(job) = self.jobs.remove(i) else { break };
+            let lane = job.lane();
             let key = job.key().clone();
             let tx = self.tx.clone();
             let ctx = ctx.clone();
@@ -569,11 +616,11 @@ impl Senders {
                 let now = crate::time::now();
                 // A lookup that panics ends as one that found nothing: its slot is freed.
                 let (key, got) = std::panic::catch_unwind(move || run(job, now)).unwrap_or((mine, Got::Nothing(now + cache::KEEP)));
-                let _ = tx.send((epoch, key, got));
+                let _ = tx.send((epoch, lane, key, got));
                 ctx.request_repaint();
             });
             match spawned {
-                Ok(_) => self.running += 1,
+                Ok(_) => self.running[lane.index()] += 1,
                 Err(e) => {
                     log::warn!("a sender picture could not be looked up: {e}");
                     let slot = self.slots.entry(key).or_default();
@@ -732,10 +779,11 @@ fn run(job: Job, now: i64) -> (Key, Got) {
             if let Some(e) = old.clone().filter(|e| cache::fresh(e.kind, e.at, now)) {
                 return (key, from_entry(e));
             }
+            let until = Instant::now().checked_add(LOOKUP_TIME).unwrap_or_else(Instant::now);
             let (kind, pixels) = match &key {
-                Key::Domain(domain) => look_up_logo(domain),
+                Key::Domain(domain) => look_up_logo(domain, until),
                 Key::Gravatar(address) => look_up_gravatar(address),
-                Key::Site(domain) => look_up_site(domain),
+                Key::Site(domain) => look_up_site(domain, until),
                 Key::Contact(..) => (Kind::None, Vec::new()),
             };
             (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now)))
@@ -779,12 +827,13 @@ fn picture_or_none(pixels: Option<Vec<u8>>) -> (Kind, Vec<u8>) {
 
 /// An organization's logo (`org`: its organizational domain): its records read, its SVG
 /// fetched, read and drawn. A DNS or network failure is tried again sooner; a logo MailALM won't
-/// take counts as none.
-fn look_up_logo(org: &str) -> (Kind, Vec<u8>) {
+/// take counts as none; past `until` (the DNS slow to answer), the logo isn't fetched: failed.
+fn look_up_logo(org: &str, until: Instant) -> (Kind, Vec<u8>) {
     let mut txt = |name: &str| mailalm_net::dns::txt_records(name).map_err(|e| e.to_string());
     match bimi::find_logo(org, &mut txt) {
         Err(_) => (Kind::Failed, Vec::new()),
         Ok(None) => (Kind::None, Vec::new()),
+        Ok(Some(_)) if Instant::now() >= until => (Kind::Failed, Vec::new()),
         Ok(Some(url)) => match mailalm_net::fetch_bimi_logo(&url) {
             Ok(svg) => picture_or_none(logo_pixels(&svg)),
             Err(NetError::Invalid(_) | NetError::TooLarge(_)) => (Kind::None, Vec::new()),
@@ -805,9 +854,10 @@ fn look_up_gravatar(address: &str) -> (Kind, Vec<u8>) {
 
 /// A website's icon, on the site itself, then on its `www.` name: [`SITE_ICONS`] asked in turn,
 /// then the icons its home page declares on the same site ([`site::declared_icons`]); the first
-/// that is a picture MailALM takes is kept. None when none is; failed (tried again sooner) only
-/// when neither name answered.
-fn look_up_site(domain: &str) -> (Kind, Vec<u8>) {
+/// that is a picture MailALM takes is kept. None when none is; failed (tried again sooner) when
+/// neither name answered, or when `until` came before a picture did (no request starts after it).
+fn look_up_site(domain: &str, until: Instant) -> (Kind, Vec<u8>) {
+    let late = || Instant::now() >= until;
     let mut answered = false;
     // What one answer says: a picture, or whether the site answered at all.
     let mut take = |got: Result<Option<Vec<u8>>, NetError>| -> Option<Vec<u8>> {
@@ -825,9 +875,15 @@ fn look_up_site(domain: &str) -> (Kind, Vec<u8>) {
     };
     for host in [domain.to_owned(), format!("www.{domain}")] {
         for path in SITE_ICONS {
+            if late() {
+                return (Kind::Failed, Vec::new());
+            }
             if let Some(p) = take(mailalm_net::fetch_site_icon_on(domain, &host, path)) {
                 return (Kind::Picture, p);
             }
+        }
+        if late() {
+            return (Kind::Failed, Vec::new());
         }
         let page = match mailalm_net::fetch_site_page(domain, &host) {
             Ok(Some(page)) => {
@@ -840,6 +896,9 @@ fn look_up_site(domain: &str) -> (Kind, Vec<u8>) {
             }
         };
         for icon in site::declared_icons(&page, domain, &host) {
+            if late() {
+                return (Kind::Failed, Vec::new());
+            }
             if let Some(p) = take(mailalm_net::fetch_site_icon_on(domain, &icon.host, &icon.path)) {
                 return (Kind::Picture, p);
             }

@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/stream.rs. MIT OR Apache-2.0.
-// Changed: one strict TLS check for every connection (no certificate trusted by hand), IDLE's short read timeouts on the socket under TLS (`ReadTimeout`, a `&mut` trait), no "internet only" connections for web pictures; the STARTTLS check for early data is done by the IMAP client.
+// Changed: one strict TLS check for every connection (no certificate trusted by hand), IDLE's short read timeouts on the socket under TLS (`ReadTimeout`, a `&mut` trait), no "internet only" connections for web pictures; the STARTTLS check for early data is done by the IMAP client; a deadline for the connection, the handshake and what follows, checked before every read and write of the socket under TLS (MailALM's own).
 
 //! Connections: TCP with timeouts, wrapped in TLS checked against Mozilla's roots and the
 //! system's, less what the system distrusts ([`trust`]).
@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
@@ -28,16 +28,66 @@ const SHORT_TRY: Duration = Duration::from_secs(3);
 /// Set the first time an IPv4 address connects after an IPv6 one of the same host didn't.
 static V4_LEADS: AtomicBool = AtomicBool::new(false);
 
+/// The time left before `deadline` for one read or write, at most [`IO_TIMEOUT`] (all of it
+/// without a deadline); a `TimedOut` error once it has passed.
+pub(crate) fn time_left(deadline: Option<Instant>) -> io::Result<Duration> {
+    let Some(deadline) = deadline else { return Ok(IO_TIMEOUT) };
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(left) if !left.is_zero() => Ok(left.min(IO_TIMEOUT)),
+        _ => Err(io::Error::new(io::ErrorKind::TimedOut, "the server took too long")),
+    }
+}
+
+/// The socket under TLS, and the time by which what goes on it now must be done. rustls reads a
+/// record whole, socket read after socket read, within one read of the connection: the deadline
+/// is checked before each of them (and each waits no longer than what is left), so a server
+/// trickling a record a byte at a time can't hold the connection past it. Without a deadline,
+/// the socket's own timeouts hold ([`IO_TIMEOUT`], IDLE's slices).
+pub(crate) struct Sock {
+    tcp: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.deadline.is_some() {
+            self.tcp.set_read_timeout(Some(time_left(self.deadline)?))?;
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.deadline.is_some() {
+            self.tcp.set_write_timeout(Some(time_left(self.deadline)?))?;
+        }
+        self.tcp.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
 /// A connection: in the clear only until STARTTLS, then TLS.
 pub(crate) enum Stream {
     Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Tls(Box<StreamOwned<ClientConnection, Sock>>),
 }
 
 impl Stream {
     /// Whether the connection is encrypted.
     pub(crate) fn is_tls(&self) -> bool {
         matches!(self, Stream::Tls(_))
+    }
+
+    /// The time by which what goes on the connection from now must be done, checked before every
+    /// read and write of the socket under TLS (none: the socket's own timeouts). A connection in
+    /// the clear has no layer under it: its reader checks the deadline itself (HTTP's).
+    pub(crate) fn set_deadline(&mut self, deadline: Option<Instant>) {
+        if let Stream::Tls(s) = self {
+            s.sock.deadline = deadline;
+        }
     }
 }
 
@@ -53,7 +103,7 @@ impl ReadTimeout for Stream {
             Stream::Plain(s) => s.set_read_timeout(Some(t)),
             // TLS reads from the socket under it: the timeout is the socket's. A read that times
             // out keeps what came of a record in rustls' buffer, to be finished by the next one.
-            Stream::Tls(s) => s.sock.set_read_timeout(Some(t)),
+            Stream::Tls(s) => s.sock.tcp.set_read_timeout(Some(t)),
         }
     }
 }
@@ -113,6 +163,11 @@ fn attempt_order(addrs: Vec<SocketAddr>, prefer_v4: bool) -> Vec<SocketAddr> {
 
 /// Open a TCP connection, trying each resolved address in turn, with read and write timeouts.
 pub(crate) fn tcp(host: &str, port: u16) -> Result<TcpStream> {
+    tcp_until(host, port, None)
+}
+
+/// [`tcp`], given up at `deadline`: each address tried no longer than what is left.
+pub(crate) fn tcp_until(host: &str, port: u16, deadline: Option<Instant>) -> Result<TcpStream> {
     // A name that doesn't resolve is almost always a mistyped or guessed server name.
     let addrs = (host, port).to_socket_addrs().map_err(|e| {
         NetError::Io(format!("no server called {host} could be found: check the server name, and that this computer is online ({e})"))
@@ -125,6 +180,13 @@ pub(crate) fn tcp(host: &str, port: u16) -> Result<TcpStream> {
     for a in &candidates {
         left -= 1;
         let budget = if left == 0 { CONNECT_TIMEOUT } else { SHORT_TRY };
+        let budget = match time_left(deadline) {
+            Ok(time) => budget.min(time),
+            Err(e) => {
+                last = e;
+                break;
+            }
+        };
         match TcpStream::connect_timeout(a, budget) {
             Ok(s) => {
                 if v6_missed && a.is_ipv4() {
@@ -147,9 +209,15 @@ pub(crate) fn tcp(host: &str, port: u16) -> Result<TcpStream> {
 /// Wrap a TCP connection in TLS, verifying the certificate against `host`. The handshake is
 /// finished here, so a certificate problem is a TLS error, not a later I/O one.
 pub(crate) fn tls(sock: TcpStream, host: &str) -> Result<Stream> {
+    tls_until(sock, host, None)
+}
+
+/// [`tls`], the handshake done by `deadline`, which then holds for what goes on the connection
+/// until it is set again ([`Stream::set_deadline`]).
+pub(crate) fn tls_until(sock: TcpStream, host: &str, deadline: Option<Instant>) -> Result<Stream> {
     let name = ServerName::try_from(host.to_string()).map_err(|e| NetError::Tls(format!("{host}: {e}")))?;
     let conn = ClientConnection::new(tls_config()?, name).map_err(|e| NetError::Tls(e.to_string()))?;
-    let mut s = StreamOwned::new(conn, sock);
+    let mut s = StreamOwned::new(conn, Sock { tcp: sock, deadline });
     while s.conn.is_handshaking() {
         if let Err(e) = s.conn.complete_io(&mut s.sock) {
             return Err(NetError::Tls(handshake_failed(host, &e)));
@@ -203,5 +271,18 @@ mod tests {
         // Resolver led with A: unchanged lead.
         assert_eq!(attempt_order(vec![x1, y1, y2], false), vec![x1, y1, y2]);
         assert_eq!(attempt_order(vec![], true), Vec::<SocketAddr>::new());
+    }
+
+    #[test]
+    fn the_time_left_is_capped_and_runs_out() {
+        assert_eq!(time_left(None).unwrap(), IO_TIMEOUT);
+        let soon = time_left(Some(Instant::now() + Duration::from_secs(5))).unwrap();
+        assert!(soon <= Duration::from_secs(5) && soon > Duration::from_secs(4), "{soon:?}");
+        assert_eq!(time_left(Some(Instant::now() + Duration::from_secs(3600))).unwrap(), IO_TIMEOUT);
+        assert_eq!(time_left(Some(Instant::now())).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // Gone by when it is asked: no connection is tried.
+        let past = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(matches!(tcp_until("127.0.0.1", 9, Some(past)), Err(NetError::Io(_))));
     }
 }
