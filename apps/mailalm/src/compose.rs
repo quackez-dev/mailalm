@@ -27,7 +27,7 @@ use egui::{
 };
 use mailalm_antidote::Tool;
 use mailalm_compose::{
-    Document, Editor, InlineImage, MAX_IMAGE_BYTES, Paragraph, RichEditor, Run, ToolbarIcon, ToolbarLook, ToolbarRequest, ToolbarState, html_body, import_html, plain_text,
+    Document, Editor, InlineImage, MAX_IMAGE_BYTES, Paragraph, RichEditor, Run, ToolbarIcon, ToolbarLook, ToolbarRequest, ToolbarState, html_body, html_body_to_send, import_html, plain_text,
     toolbar_with,
 };
 use mailalm_engine::SizeLimit;
@@ -504,8 +504,10 @@ impl Compose {
         self.touched || self.editor_revision() != self.revision
     }
 
-    /// The message as written. `draft`: it may have no recipient yet, and what is typed in the
-    /// recipients that isn't an address ([`Compose::not_addresses`]) is left out of it.
+    /// The message as written. `draft`: it may have no recipient yet, what is typed in the
+    /// recipients that isn't an address ([`Compose::not_addresses`]) is left out of it, and its
+    /// pictures are kept as they are (one made smaller can be made larger again); else the
+    /// pictures made smaller are sent at the size chosen (`html_body_to_send`).
     fn outgoing(&self, draft: bool) -> Result<Outgoing, String> {
         let parse = |field: &str| if draft { Ok(mailalm_mime::parse_recipients_lenient(field).0) } else { parse_recipients(field) };
         let to = parse(&self.to)?;
@@ -515,7 +517,10 @@ impl Compose {
             return Err(tr("Add at least one recipient.").to_owned());
         }
         let (text, html) = match &self.body {
-            Body::Rich(r) => (plain_text(r.editor.document()), Some(html_body(r.editor.document()))),
+            Body::Rich(r) => {
+                let doc = r.editor.document();
+                (plain_text(doc), Some(if draft { html_body(doc) } else { html_body_to_send(doc) }))
+            }
             Body::Plain(s) => (s.clone(), None),
         };
         Ok(Outgoing {

@@ -522,6 +522,10 @@ impl Builder<'_> {
             p.quote = around.quote;
             p.continued = around.continued;
             p.level = around.level;
+            // The width chosen for it, in pixels, from its style only (as MailALM writes it; the
+            // plain `width` attribute every picture has is not a choice): kept narrower than the
+            // picture and not too narrow, anything else (a percentage, 0) its own width.
+            p.width = dimension(None, attr("style"), "width").and_then(|w| image.fit_width(w));
             if self.paragraphs.len() >= MAX_IMPORT_PARAGRAPHS {
                 self.full = true;
                 return;
