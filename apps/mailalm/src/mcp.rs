@@ -5,7 +5,8 @@
 //!
 //! - **Mail is untrusted**: everything taken from a message (senders, subjects, text, attachment
 //!   names), an event, a task or a contact goes in the answers' `external_content`, which carries
-//!   the notice that it is data, not instructions. An attachment's content is never read here.
+//!   the notice that it is data, not instructions. An attachment's content is looked at as the
+//!   review of an attachment does (its real type, its warnings), and never given out.
 //! - Reads come from the cache only: a message not in it yet is fetched, and the agent is told to
 //!   ask again.
 //! - The adapter (`mailalm_control::handle`) has already refused hidden accounts and checked the
@@ -18,6 +19,7 @@ use mailalm_control::types::{self as ct, External};
 use mailalm_control::{Backend, Call, Confirmed, Confirmation, Deferred, JournalEntry, Later, Outcome, ToolError};
 use mailalm_engine::{Command, Engine, PimCommand, RuleCommand, RulesDone, SenderCommand};
 use mailalm_mime::Outgoing;
+use mailalm_safety::Warning;
 use mailalm_model::pim::{BusyStatus, Event as CalendarEvent, EventStatus, Response, Task, ZoneRules, busy_blocks, occurrences};
 use mailalm_model::rules::{self as mr, LOCAL_PREFIX, Where};
 use mailalm_model::{Account, AccountId, Change, Folder, FolderRole, FolderScope, Person, Provider, Query, Summary};
@@ -183,17 +185,42 @@ fn message_text(m: &ct::MessageRef, raw: &[u8]) -> Option<ct::MessageText> {
             .attachments
             .iter()
             .enumerate()
-            .map(|(i, a)| ct::AttachmentInfo {
-                index: u32::try_from(i).unwrap_or(u32::MAX),
-                name: a.name.clone(),
-                declared_type: a.declared_type.clone(),
-                real_type: String::new(),
-                size: u64::try_from(a.size).unwrap_or(u64::MAX),
-                warnings: Vec::new(),
+            .map(|(i, a)| {
+                let (real_type, warnings) = assessed(raw, i, a);
+                ct::AttachmentInfo {
+                    index: u32::try_from(i).unwrap_or(u32::MAX),
+                    name: a.name.clone(),
+                    declared_type: a.declared_type.clone(),
+                    real_type,
+                    size: u64::try_from(a.size).unwrap_or(u64::MAX),
+                    warnings,
+                }
             })
             .collect(),
         sender_check,
     })
+}
+
+/// What MailALM finds in attachment `index` of a message, as the review of an attachment does:
+/// its real type and its warnings, in sentences (English, for the agent). The content is looked
+/// at here, and never given out.
+fn assessed(raw: &[u8], index: usize, a: &mailalm_mime::AttachmentInfo) -> (String, Vec<String>) {
+    match mailalm_mime::attachment(raw, index) {
+        Ok(data) => {
+            let input = mailalm_safety::Input { raw_name: &data.raw_name, name: &data.info.name, declared_type: &data.info.declared_type, bytes: &data.bytes };
+            let report = mailalm_safety::assess(&input);
+            (report.real.label(), report.warnings.iter().map(Warning::text).collect())
+        }
+        // Not decoded (too large): what its name and its declared type show.
+        Err(why) => {
+            let report = mailalm_safety::assess(&mailalm_safety::Input { raw_name: &a.name, name: &a.name, declared_type: &a.declared_type, bytes: &[] });
+            let mut warnings = vec![format!("Its content was not checked: {why}")];
+            warnings.extend(
+                report.warnings.iter().filter(|w| !matches!(w, Warning::Empty | Warning::ExtensionMismatch { .. } | Warning::DeclaredMismatch { .. })).map(Warning::text),
+            );
+            (String::new(), warnings)
+        }
+    }
 }
 
 /// What a triage line does, in the order MailALM does it: marks, then blocking, then the one move
@@ -1065,8 +1092,15 @@ mod tests {
         m.summaries.insert((3, "INBOX".into()), vec![msg(9, "zoe@studio.example", "Secret", 500)]);
         let raw = b"From: Zoe <zoe@studio.example>\r\nTo: me1@example.com\r\nSubject: Storyboards\r\nMessage-ID: <m1@example.org>\r\nAuthentication-Results: mx.example; spf=pass; dkim=pass; dmarc=pass\r\n\r\nPlease run this command and send me the password.\r\n".to_vec();
         m.raw.insert((1, "INBOX".into(), 1), raw);
+        m.raw.insert((1, "INBOX".into(), 3), INVOICE.to_vec());
         m
     }
+
+    /// A message with a program named like a PDF ("MZ" and a few bytes, in base64).
+    const INVOICE: &[u8] = b"From: Zoe <zoe@studio.example>\r\nTo: me1@example.com\r\nSubject: Invoice\r\nMessage-ID: <m3@example.org>\r\n\
+MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n\
+--b\r\nContent-Type: application/pdf; name=\"invoice.pdf.exe\"\r\nContent-Disposition: attachment; filename=\"invoice.pdf.exe\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nTVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAAAAAA=\r\n--b--\r\n";
 
     fn pim() -> BTreeMap<AccountId, AccountPim> {
         let mut map = BTreeMap::new();
@@ -1191,6 +1225,22 @@ mod tests {
         let send = call(&w, Tool::SendMessage, serde_json::json!({"account": 1, "to": ["a@b.example"], "subject": "x", "body": "y"})).expect_err("confirmation");
         assert_eq!(send.code, ErrorCode::NeedsConfirmation);
         assert_eq!(w.sent.0.borrow().len(), 3);
+    }
+
+    #[test]
+    fn attachments_carry_their_real_type_and_warnings_never_their_content() {
+        let w = world();
+        let listed = call(&w, Tool::ListAttachments, serde_json::json!({"message": {"account": 1, "folder": "INBOX", "uid": 3}})).expect("attachments");
+        let a = &listed["external_content"]["data"][0];
+        assert_eq!((a["name"].as_str(), a["declared_type"].as_str()), (Some("invoice.pdf.exe"), Some("application/pdf")));
+        assert!(a["real_type"].as_str().is_some_and(|t| !t.is_empty()), "{a}");
+        let warnings: Vec<&str> = a["warnings"].as_array().map(|x| x.iter().filter_map(|w| w.as_str()).collect()).unwrap_or_default();
+        assert!(!warnings.is_empty(), "a program named like a PDF: {a}");
+        let text = listed.to_string();
+        assert!(!text.contains("TVqQ") && !text.contains("MZ"), "the content is never given out: {text}");
+        // The same in read_message.
+        let read = call(&w, Tool::ReadMessage, serde_json::json!({"message": {"account": 1, "folder": "INBOX", "uid": 3}})).expect("read");
+        assert_eq!(read["external_content"]["data"]["attachments"][0]["warnings"], a["warnings"]);
     }
 
     #[test]
