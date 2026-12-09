@@ -163,6 +163,7 @@ pub(super) const FRENCH: &[(&str, &str)] = &[
     ("Open the event in its window (or double-click it)", "Ouvrir l'événement dans sa fenêtre (ou double-cliquer dessus)"),
     ("Open window, changes not saved", "Fenêtre ouverte, modifications non enregistrées"),
     ("Optional", "Facultatif"),
+    ("Original", "Taille d'origine"),
     ("Outlook checked this sender when the message arrived", "Outlook a vérifié cet expéditeur à l'arrivée du message"),
     ("PNG, JPEG, GIF and ICO decoded with size limits; SVG logos drawn by MailALM's own reader; nothing else is taken.", "PNG, JPEG, GIF et ICO décodés avec des limites de taille\u{a0}; logos SVG dessinés par le propre lecteur de MailALM\u{a0}; rien d'autre n'est accepté."),
     ("Participants", "Participants"),

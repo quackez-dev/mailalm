@@ -18,7 +18,7 @@ use egui::text::{CCursor, CCursorRange, Galley, LayoutJob, TextFormat};
 use egui::text_selection::visuals::{paint_text_cursor, paint_text_selection};
 use egui::{
     Align2, Button, Color32, ColorImage, CursorIcon, Event, EventFilter, FontFamily, FontId, IMEPurpose, Id, ImeChangeCause, ImeEvent, Key,
-    Modifiers, Pos2, Rect, Response, RichText, Sense, Stroke, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+    Modifiers, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
 
 use crate::editor::{Editor, ListKind};
@@ -33,6 +33,7 @@ pub struct LinkHit {
     pub text: String,
 }
 use crate::picture;
+use crate::picture::MIN_PICTURE_WIDTH;
 
 /// How far a quote level moves the text right.
 const QUOTE_INDENT: f32 = 14.0;
@@ -48,6 +49,83 @@ const MAX_IMAGE_HEIGHT: f32 = 480.0;
 const MAX_TEXTURE_SIDE: u32 = 2048;
 /// How far the faux bold copy is drawn to the right (when no bold font is given).
 const FAUX_BOLD_OFFSET: f32 = 0.55;
+/// The side of a selected picture's corner handle (the mockup's 9 points).
+const HANDLE: f32 = 9.0;
+/// The side of the square around a handle the pointer takes it in: a little larger than it.
+const HANDLE_GRIP: f32 = 15.0;
+/// The size bar's text size.
+const BAR_TEXT: f32 = 12.0;
+/// The space between the size bar and the picture.
+const BAR_GAP: f32 = 6.0;
+
+/// A corner of a picture, by which it is resized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Corner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    const ALL: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
+
+    fn of(self, r: Rect) -> Pos2 {
+        match self {
+            Corner::TopLeft => r.left_top(),
+            Corner::TopRight => r.right_top(),
+            Corner::BottomLeft => r.left_bottom(),
+            Corner::BottomRight => r.right_bottom(),
+        }
+    }
+
+    fn right(self) -> bool {
+        matches!(self, Corner::TopRight | Corner::BottomRight)
+    }
+
+    fn bottom(self) -> bool {
+        matches!(self, Corner::BottomLeft | Corner::BottomRight)
+    }
+
+    fn cursor(self) -> CursorIcon {
+        match self {
+            Corner::TopLeft | Corner::BottomRight => CursorIcon::ResizeNwSe,
+            Corner::TopRight | Corner::BottomLeft => CursorIcon::ResizeNeSw,
+        }
+    }
+}
+
+/// A picture being resized by a corner, until the pointer is released: then its width goes in
+/// the document, as one undo step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Resize {
+    para: usize,
+    corner: Corner,
+    /// The picture's rectangle when the drag started, from the widget's top left.
+    start: Rect,
+    /// The width it is shown at now, in pixels (the document keeps its own until the end).
+    width: u32,
+    /// The widest it can be made: its own width, and the text's.
+    max: f32,
+    /// The pointer moved it: a click on a corner changes nothing.
+    moved: bool,
+}
+
+/// What a press of the pointer on a picture is doing, until it is released.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PicturePress {
+    /// Nothing pressed.
+    #[default]
+    Idle,
+    /// The picture of this paragraph was pressed: it is selected, and stays so while the
+    /// pointer is on it.
+    Picture(usize),
+    /// A corner is being dragged.
+    Resize(Resize),
+    /// A button of the size bar was pressed (or a resize given up with Escape): nothing else
+    /// until the pointer is released.
+    Done,
+}
 
 /// What the widget keeps between frames (inside the [`Editor`]).
 #[derive(Clone, Default)]
@@ -68,11 +146,22 @@ pub(crate) struct ViewState {
     hovered_link: Option<LinkHit>,
     /// Read-only: the link clicked, until the window takes it.
     clicked_link: Option<LinkHit>,
+    /// What the pointer pressed on a picture is doing.
+    press: PicturePress,
 }
 
 impl fmt::Debug for ViewState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ViewState").field("id", &self.id).field("textures", &self.textures.len()).finish_non_exhaustive()
+    }
+}
+
+/// The picture shown at a width the document doesn't have yet (its paragraph, the width): the
+/// one a corner of which is being dragged.
+fn preview(view: &ViewState) -> Option<(usize, u32)> {
+    match view.press {
+        PicturePress::Resize(r) => Some((r.para, r.width)),
+        _ => None,
     }
 }
 
@@ -167,6 +256,8 @@ struct Block {
     bold_overlay: Option<Arc<Galley>>,
     /// A picture's size on screen.
     image: Option<Vec2>,
+    /// The width its text (or picture) can take: a picture is never made wider.
+    avail: f32,
     row_height: f32,
     /// Its length in characters.
     len: usize,
@@ -182,7 +273,21 @@ pub(crate) fn galley_len(g: &Galley) -> usize {
     g.rows.iter().map(|r| r.char_count_including_newline().0).sum()
 }
 
-fn layout(ui: &Ui, doc: &Document, width: f32, look: &Look) -> Layout {
+/// A picture's size on screen: at the width chosen (`None`: its own, and never taller than
+/// [`MAX_IMAGE_HEIGHT`]), its height following, never wider than `avail`.
+fn picture_size(image: Option<&picture::InlineImage>, chosen: Option<u32>, avail: f32) -> Vec2 {
+    let (w, h) = image.map_or((64.0, 64.0), |im| (im.width as f32, im.height as f32));
+    let fit = (avail / w.max(1.0)).min(1.0);
+    let scale = match chosen {
+        Some(c) => (c as f32 / w.max(1.0)).min(fit),
+        None => fit.min(MAX_IMAGE_HEIGHT / h.max(1.0)),
+    };
+    vec2((w * scale).max(8.0), (h * scale).max(8.0))
+}
+
+/// The document laid out `width` wide; `preview`: a picture (its paragraph) shown at a width
+/// the document doesn't have yet (a corner being dragged).
+fn layout(ui: &Ui, doc: &Document, width: f32, look: &Look, preview: Option<(usize, u32)>) -> Layout {
     let mut blocks = Vec::with_capacity(doc.paragraphs.len());
     let mut y = 0.0f32;
     for (i, p) in doc.paragraphs.iter().enumerate() {
@@ -199,15 +304,17 @@ fn layout(ui: &Ui, doc: &Document, width: f32, look: &Look) -> Layout {
         let row_height = ui.fonts_mut(|f| f.row_height(&font));
         let block = match &p.kind {
             Kind::Image(id) => {
-                let (w, h) = doc.image(id).map_or((64.0, 64.0), |im| (im.width as f32, im.height as f32));
-                let scale = (avail / w.max(1.0)).min(MAX_IMAGE_HEIGHT / h.max(1.0)).min(1.0);
-                let size = vec2((w * scale).max(8.0), (h * scale).max(8.0));
-                Block { top: y, height: size.y, left, galley: None, bold_overlay: None, image: Some(size), row_height, len: 1 }
+                let chosen = match preview {
+                    Some((para, w)) if para == i => Some(w),
+                    _ => p.width,
+                };
+                let size = picture_size(doc.image(id), chosen, avail);
+                Block { top: y, height: size.y, left, galley: None, bold_overlay: None, image: Some(size), avail, row_height, len: 1 }
             }
             _ => {
                 let (galley, overlay) = layout_paragraph(ui, p, avail, look);
                 let height = galley.size().y.max(row_height);
-                Block { top: y, height, left, galley: Some(galley), bold_overlay: overlay, image: None, row_height, len: p.len() }
+                Block { top: y, height, left, galley: Some(galley), bold_overlay: overlay, image: None, avail, row_height, len: p.len() }
             }
         };
         y += block.height;
@@ -236,6 +343,12 @@ fn layout_paragraph(ui: &Ui, p: &Paragraph, width: f32, look: &Look) -> (Arc<Gal
 }
 
 impl Layout {
+    /// The picture under `point` (relative to the widget's top left), if it is on one: its
+    /// paragraph.
+    fn picture_at(&self, point: Vec2) -> Option<usize> {
+        self.blocks.iter().position(|b| b.image.is_some_and(|size| Rect::from_min_size(pos2(b.left, b.top), size).contains(point.to_pos2())))
+    }
+
     /// The character under `point` (relative to the widget's top left), if it is on one: its
     /// paragraph and its offset.
     fn char_at(&self, point: Vec2) -> Option<Pos> {
@@ -332,6 +445,157 @@ impl Layout {
     }
 }
 
+impl Resize {
+    /// The width the drag gives with the pointer at `point` (from the widget's top left),
+    /// keeping the proportions: from the way the pointer went furthest, the picture's top left
+    /// staying where it is, between [`MIN_PICTURE_WIDTH`] and its `max`.
+    fn width_at(&self, point: Vec2) -> u32 {
+        let start = self.start;
+        let ratio = (start.height() / start.width().max(1.0)).max(0.001);
+        let from_x = if self.corner.right() { point.x - start.left() } else { start.right() - point.x };
+        let tall = if self.corner.bottom() { point.y - start.top() } else { start.bottom() - point.y };
+        let from_y = tall / ratio;
+        let w = if (from_x - start.width()).abs() >= (from_y - start.width()).abs() { from_x } else { from_y };
+        let lo = MIN_PICTURE_WIDTH as f32;
+        w.max(lo).min(self.max.max(lo)).round() as u32
+    }
+}
+
+/// What the pointer is on in a selected picture's overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlayHit {
+    Corner(Corner),
+    /// A button of the size bar: the width it gives (`None`: the picture's own).
+    Size(Option<u32>),
+    /// The size bar between its buttons.
+    Bar,
+}
+
+/// A button of the size bar.
+struct SizeButton {
+    width: Option<u32>,
+    rect: Rect,
+    label: Arc<Galley>,
+    /// The picture has that width.
+    current: bool,
+}
+
+/// What a selected picture shows over it, from the widget's top left: an accent frame, a
+/// handle at each corner, and a size bar above it (25 %, 50 %, 75 %, its own size).
+struct Overlay {
+    para: usize,
+    image: Rect,
+    /// The widest it can be made: its own width, and the text's.
+    max: f32,
+    bar: Rect,
+    buttons: Vec<SizeButton>,
+}
+
+impl Overlay {
+    fn hit(&self, point: Vec2) -> Option<OverlayHit> {
+        let p = point.to_pos2();
+        if let Some(c) = Corner::ALL.into_iter().find(|c| Rect::from_center_size(c.of(self.image), Vec2::splat(HANDLE_GRIP)).contains(p)) {
+            return Some(OverlayHit::Corner(c));
+        }
+        if let Some(b) = self.buttons.iter().find(|b| b.rect.contains(p)) {
+            return Some(OverlayHit::Size(b.width));
+        }
+        self.bar.contains(p).then_some(OverlayHit::Bar)
+    }
+}
+
+/// The width the size bar's `percent` button gives `image`, at most `max` (the text's width):
+/// `None` when that is its own.
+fn preset_width(image: &picture::InlineImage, percent: u32, max: f32) -> Option<u32> {
+    let wanted = u64::from(image.width) * u64::from(percent) / 100;
+    let wanted = u32::try_from(wanted).unwrap_or(u32::MAX).min(max.max(1.0) as u32);
+    image.fit_width(wanted)
+}
+
+/// The overlay of the picture of paragraph `para`, as laid out in `lay`; the size bar goes above
+/// it when it can be seen there (below `top_seen`, from the widget's top), else inside it.
+fn picture_overlay(ui: &Ui, doc: &Document, lay: &Layout, para: usize, look: &Look, top_seen: f32) -> Option<Overlay> {
+    let block = lay.blocks.get(para)?;
+    let size = block.image?;
+    let p = doc.paragraph(para)?;
+    let Kind::Image(id) = &p.kind else { return None };
+    let image = doc.image(id)?;
+    let rect = Rect::from_min_size(pos2(block.left, block.top), size);
+    let mut choices: Vec<(Option<u32>, String)> = [25u32, 50, 75].into_iter().map(|k| (preset_width(image, k, block.avail), format!("{k}\u{a0}%"))).collect();
+    choices.push((None, tr("Original").to_owned()));
+    // The button of the width it has (the first, when two give the same).
+    let current = match p.width {
+        None => Some(choices.len() - 1),
+        Some(w) => choices.iter().position(|(c, _)| *c == Some(w)),
+    };
+    let font = FontId::new(BAR_TEXT, look.family.clone());
+    let labels: Vec<Arc<Galley>> = choices.iter().map(|(_, text)| ui.painter().layout_no_wrap(text.clone(), font.clone(), Color32::PLACEHOLDER)).collect();
+    let button_h = labels.iter().map(|g| g.size().y).fold(0.0f32, f32::max) + 6.0;
+    let bar_w = labels.iter().map(|g| g.size().x + 18.0).sum::<f32>() + 2.0 * labels.len().saturating_sub(1) as f32 + 6.0;
+    let bar_h = button_h + 6.0;
+    let above = rect.top() - BAR_GAP - bar_h;
+    let bar_min = if above >= top_seen { pos2(rect.left(), above) } else { rect.left_top() + vec2(BAR_GAP, BAR_GAP) };
+    let bar = Rect::from_min_size(bar_min, vec2(bar_w, bar_h));
+    let mut x = bar.left() + 3.0;
+    let mut buttons = Vec::with_capacity(labels.len());
+    for (i, ((width, _), label)) in choices.into_iter().zip(labels).enumerate() {
+        let w = label.size().x + 18.0;
+        buttons.push(SizeButton { width, rect: Rect::from_min_size(pos2(x, bar.top() + 3.0), vec2(w, button_h)), label, current: current == Some(i) });
+        x += w + 2.0;
+    }
+    Some(Overlay { para, image: rect, max: block.avail.min(image.width as f32), bar, buttons })
+}
+
+/// What a picture being resized says on it: `W × H px · N %` (its size as it will be sent, and
+/// the part of its own width).
+fn resize_label(doc: &Document, r: Resize) -> Option<String> {
+    let Kind::Image(id) = &doc.paragraph(r.para)?.kind else { return None };
+    let image = doc.image(id)?;
+    let height = image.height_at(r.width);
+    let own = u64::from(image.width.max(1));
+    let percent = (u64::from(r.width) * 100 + own / 2) / own;
+    Some(format!("{}\u{a0}×\u{a0}{height}\u{a0}px · {percent}\u{a0}%", r.width))
+}
+
+/// A selected picture's accent frame, corner handles and size bar; `label`: its size while a
+/// corner is dragged; `hover`: where the pointer is (from the widget's top left).
+fn paint_overlay(ui: &Ui, o: &Overlay, origin: Pos2, look: &Look, label: Option<&str>, hover: Option<Vec2>) {
+    let painter = ui.painter();
+    let visuals = ui.visuals();
+    let accent = visuals.selection.stroke.color;
+    let offset = origin.to_vec2();
+    let image = o.image.translate(offset);
+    painter.rect_stroke(image.expand(1.0), 3.0, Stroke::new(2.0, accent), StrokeKind::Outside);
+    for c in Corner::ALL {
+        let r = Rect::from_center_size(c.of(image), Vec2::splat(HANDLE));
+        painter.rect_filled(r, 2.0, visuals.panel_fill);
+        painter.rect_stroke(r, 2.0, Stroke::new(1.5, accent), StrokeKind::Inside);
+    }
+    let bar = o.bar.translate(offset);
+    painter.rect_filled(bar, 8.0, visuals.window_fill);
+    painter.rect_stroke(bar, 8.0, visuals.widgets.noninteractive.bg_stroke, StrokeKind::Inside);
+    for b in &o.buttons {
+        let r = b.rect.translate(offset);
+        let pointed = hover.is_some_and(|h| b.rect.contains(h.to_pos2()));
+        let (fill, text) = if b.current {
+            (visuals.selection.bg_fill, visuals.selection.stroke.color)
+        } else if pointed {
+            (visuals.widgets.hovered.weak_bg_fill, visuals.text_color())
+        } else {
+            (Color32::TRANSPARENT, visuals.weak_text_color())
+        };
+        painter.rect_filled(r, 5.0, fill);
+        painter.galley(r.center() - b.label.size() / 2.0, Arc::clone(&b.label), text);
+    }
+    if let Some(label) = label {
+        let galley = painter.layout_no_wrap(label.to_owned(), FontId::new(11.5, look.family.clone()), Color32::WHITE);
+        let size = galley.size() + vec2(14.0, 4.0);
+        let r = Rect::from_min_size(image.right_bottom() - vec2(8.0, 8.0) - size, size);
+        painter.rect_filled(r, 5.0, Color32::from_black_alpha(184));
+        painter.galley(r.min + vec2(7.0, 2.0), galley, Color32::WHITE);
+    }
+}
+
 /// The rich-text editor widget. The [`Editor`] holds the document and the selection; put the
 /// widget in a `ScrollArea` for a long message (the caret is kept in view).
 pub struct RichEditor<'a> {
@@ -404,7 +668,7 @@ impl<'a> RichEditor<'a> {
             dark: visuals.dark_mode,
         };
         let width = ui.available_width().max(80.0);
-        let mut lay = layout(ui, editor.document(), width, &look);
+        let mut lay = layout(ui, editor.document(), width, &look, preview(&editor.view));
         let size = vec2(width, lay.height.max(min_height));
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let mut response = ui.interact(rect, id, Sense::click_and_drag());
@@ -412,6 +676,18 @@ impl<'a> RichEditor<'a> {
         let now = ui.input(|i| i.time);
         let revision = editor.revision();
         let selection = editor.selection();
+        let previewed = preview(&editor.view);
+        // How far up the size bar of a picture can go and be seen: never above the widget, whose
+        // own clicks it takes.
+        let top_seen = (ui.clip_rect().top() - origin.y).max(0.0);
+
+        // A picture clicked (selected) shows its corners and its size bar while the editor has
+        // the focus: their clicks and drags are the widget's own, taken before the text's.
+        let overlay = if read_only || !ui.memory(|m| m.has_focus(id)) {
+            None
+        } else {
+            editor.selected_picture().and_then(|para| picture_overlay(ui, editor.document(), &lay, para, &look, top_seen))
+        };
 
         // The mouse; a read-only document's links.
         let hovered_link = if read_only {
@@ -420,31 +696,95 @@ impl<'a> RichEditor<'a> {
             None
         };
         if response.hovered() {
-            ui.set_cursor_icon(if hovered_link.is_some() { CursorIcon::PointingHand } else { CursorIcon::Text });
+            let at = response.hover_pos().map(|p| p - origin);
+            let icon = if hovered_link.is_some() {
+                CursorIcon::PointingHand
+            } else if let PicturePress::Resize(r) = editor.view.press {
+                r.corner.cursor()
+            } else {
+                match at.and_then(|p| overlay.as_ref().and_then(|o| o.hit(p))) {
+                    Some(OverlayHit::Corner(c)) => c.cursor(),
+                    Some(OverlayHit::Size(_)) => CursorIcon::PointingHand,
+                    Some(OverlayHit::Bar) => CursorIcon::Default,
+                    None if !read_only && at.is_some_and(|p| lay.picture_at(p).is_some()) => CursorIcon::Default,
+                    None => CursorIcon::Text,
+                }
+            };
+            ui.set_cursor_icon(icon);
         }
         if read_only && response.clicked() && hovered_link.is_some() {
             editor.view.clicked_link = hovered_link.clone();
         }
         editor.view.hovered_link = hovered_link;
         if let Some(pointer) = response.interact_pointer_pos() {
-            let pos = lay.pos_at(pointer - origin);
+            let point = pointer - origin;
+            let pos = lay.pos_at(point);
             let shift = ui.input(|i| i.modifiers.shift);
-            if response.double_clicked() && !shift {
+            let pressed = response.hovered() && ui.input(|i| i.pointer.any_pressed());
+            let hit = if pressed { overlay.as_ref().and_then(|o| o.hit(point).map(|h| (o, h))) } else { None };
+            if let Some((o, hit)) = hit {
+                editor.view.press = match hit {
+                    OverlayHit::Corner(corner) => {
+                        PicturePress::Resize(Resize { para: o.para, corner, start: o.image, width: o.image.width().round() as u32, max: o.max, moved: false })
+                    }
+                    OverlayHit::Size(w) => {
+                        editor.set_picture_width(o.para, w);
+                        PicturePress::Done
+                    }
+                    OverlayHit::Bar => PicturePress::Done,
+                };
+            } else if let PicturePress::Resize(mut r) = editor.view.press {
+                let w = r.width_at(point);
+                if w != r.width {
+                    r.width = w;
+                    r.moved = true;
+                }
+                editor.view.press = PicturePress::Resize(r);
+            } else if editor.view.press == PicturePress::Done {
+                // Nothing more until the pointer is released.
+            } else if response.double_clicked() && !shift {
                 editor.select_word_at(pos);
             } else if response.triple_clicked() && !shift {
                 editor.select_paragraph(pos);
-            } else if response.hovered() && ui.input(|i| i.pointer.any_pressed()) {
-                editor.move_to(pos, shift);
+            } else if pressed {
+                // A click on a picture selects it (Delete, typing or a cut then take it).
+                match lay.picture_at(point).filter(|_| !shift && !read_only) {
+                    Some(para) => {
+                        editor.set_selection(Selection::new(Pos::new(para, 0), Pos::new(para, 1)));
+                        editor.view.press = PicturePress::Picture(para);
+                    }
+                    None => editor.move_to(pos, shift),
+                }
                 ui.memory_mut(|m| {
                     m.request_focus(id);
                     m.interrupt_ime();
                 });
                 editor.view.preedit.clear();
             } else if ui.is_being_dragged(id) {
-                editor.move_to(pos, true);
+                // A picture pressed stays selected while the pointer is on it.
+                let on_it = matches!(editor.view.press, PicturePress::Picture(para) if lay.picture_at(point) == Some(para));
+                if !on_it {
+                    editor.move_to(pos, true);
+                }
             }
             editor.view.h_pos = None;
             editor.view.last_interaction = now;
+        }
+        // Escape gives a resize up; the pointer released ends the press, a resize then going in
+        // the document as one undo step.
+        if matches!(editor.view.press, PicturePress::Resize(_)) && ui.input(|i| i.key_pressed(Key::Escape)) {
+            editor.view.press = PicturePress::Done;
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            if let PicturePress::Resize(r) = editor.view.press
+                && r.moved
+            {
+                editor.set_picture_width(r.para, Some(r.width));
+            }
+            editor.view.press = PicturePress::Idle;
+        }
+        if editor.revision() != revision || preview(&editor.view) != previewed {
+            lay = layout(ui, editor.document(), width, &look, preview(&editor.view));
         }
 
         // The keyboard and the input method.
@@ -470,7 +810,7 @@ impl<'a> RichEditor<'a> {
             let mut stale = false;
             for event in events {
                 if stale {
-                    lay = layout(ui, editor.document(), width, &look);
+                    lay = layout(ui, editor.document(), width, &look, preview(&editor.view));
                     stale = false;
                 }
                 let before = editor.revision();
@@ -480,7 +820,7 @@ impl<'a> RichEditor<'a> {
                 }
             }
             if stale {
-                lay = layout(ui, editor.document(), width, &look);
+                lay = layout(ui, editor.document(), width, &look, preview(&editor.view));
             }
         }
 
@@ -500,11 +840,26 @@ impl<'a> RichEditor<'a> {
             ui.ctx().request_repaint();
         }
 
+        // The selected picture's frame, corners and size bar, as the document is now; its size
+        // written on it while a corner is dragged.
+        let overlay = if read_only || !focused {
+            None
+        } else {
+            editor.selected_picture().and_then(|para| picture_overlay(ui, editor.document(), &lay, para, &look, top_seen))
+        };
+        let size_label = match editor.view.press {
+            PicturePress::Resize(r) => resize_label(editor.document(), r),
+            _ => None,
+        };
         let now_selection = editor.selection();
         let (doc, view) = editor.parts();
-        paint(ui, doc, now_selection, &mut view.textures, &lay, &look, rect, hint.as_deref());
+        paint(ui, doc, now_selection, &mut view.textures, &lay, &look, rect, hint.as_deref(), overlay.as_ref().map(|o| o.para));
+        if let Some(o) = &overlay {
+            paint_overlay(ui, o, origin, &look, size_label.as_deref(), response.hover_pos().map(|p| p - origin));
+        }
         if focused && !read_only {
-            if ui.input(|i| i.focused) {
+            // No caret beside a picture selected: its frame says where the typing goes.
+            if ui.input(|i| i.focused) && overlay.is_none() {
                 paint_text_cursor(ui, ui.painter(), caret, now - editor.view.last_interaction);
             }
             paint_preedit(ui, &editor.view.preedit, caret, &look);
@@ -664,6 +1019,7 @@ fn paint(
     look: &Look,
     rect: Rect,
     hint: Option<&str>,
+    framed: Option<usize>,
 ) {
     let painter = ui.painter();
     let visuals = ui.visuals();
@@ -711,7 +1067,8 @@ fn paint(
                     painter.text(image_rect.center(), Align2::CENTER_CENTER, tr("Picture"), FontId::new(look.size, look.family.clone()), look.weak);
                 }
             }
-            if selected.is_some_and(|(a, b)| a < b) {
+            // A picture selected alone has its frame instead (`framed`).
+            if selected.is_some_and(|(a, b)| a < b) && framed != Some(i) {
                 painter.rect_filled(image_rect, 0.0, visuals.selection.bg_fill.gamma_multiply(0.5));
             }
             continue;
