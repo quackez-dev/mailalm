@@ -1347,7 +1347,7 @@ impl Editor {
 /// [`Document::normalize`] drops them.
 fn incoming_pictures(doc: &Document, from: &Document, incoming: &mut [Paragraph]) -> (Vec<InlineImage>, bool) {
     let shows = |id: &str| doc.paragraphs.iter().any(|p| matches!(&p.kind, Kind::Image(i) if i == id));
-    let shown: Vec<&InlineImage> = doc.images.iter().filter(|i| shows(&i.content_id)).collect();
+    let shown: Vec<&InlineImage> = doc.images.iter().filter(|i| shows(i.content_id.as_str())).collect();
     let mut count = shown.len();
     let mut total: usize = shown.iter().map(|i| i.bytes.len()).sum();
     let mut added: Vec<InlineImage> = Vec::new();
