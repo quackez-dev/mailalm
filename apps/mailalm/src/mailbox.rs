@@ -6,7 +6,7 @@ use mailalm_engine::{Event, Link, Reviewed, SenderRule};
 use mailalm_mime::{HtmlBody, Parsed};
 use mailalm_model::later::{FollowUp, Snoozed};
 use mailalm_model::rules::Rule;
-use mailalm_model::{AccountId, Folder, FolderRole, Summary};
+use mailalm_model::{AccountId, Folder, FolderRole, Person, Summary};
 
 /// One account, as the interface shows it.
 #[derive(Debug)]
@@ -61,6 +61,22 @@ impl AccountState {
 
     pub fn unread_inbox(&self) -> u32 {
         self.inbox().map_or(0, |f| f.unread)
+    }
+
+    /// CraftTools: UI-4. Whether `address` corresponds with this account, as its cached mail
+    /// shows: a message from it in any folder, or one to it (To, Cc) in the Sent folder. Changing
+    /// a message's sender asks first when a recipient doesn't (PLAN 4.3). Mail not cached yet
+    /// counts as never written: the question is asked rather than skipped.
+    pub fn knows(&self, address: &str) -> bool {
+        let address = address.trim();
+        if address.is_empty() {
+            return true;
+        }
+        let same = |p: &Person| p.address.trim().eq_ignore_ascii_case(address);
+        self.summaries.iter().any(|(path, list)| {
+            let sent = self.folder(path).is_some_and(|f| f.role == FolderRole::Sent);
+            list.iter().any(|s| same(&s.from) || (sent && s.to.iter().chain(&s.cc).any(same)))
+        })
     }
 }
 
@@ -248,6 +264,22 @@ mod tests {
         ];
         let uids: Vec<u32> = arrivals(&old, &new, NOW).iter().map(|s| s.uid).collect();
         assert_eq!(uids, vec![5, 2], "newest first; read and old messages are not news");
+    }
+
+    /// CraftTools: UI-4. Who wrote to an account, or was written to from it, is known to it.
+    #[test]
+    fn an_account_knows_who_corresponds_with_it() {
+        let folder = |path: &str, role: FolderRole| Folder { path: path.to_owned(), wire: path.to_owned(), delimiter: Some('/'), role, total: 0, unread: 0 };
+        let person = |address: &str| Person { name: String::new(), address: address.to_owned() };
+        let mut state = AccountState { folders: vec![folder("INBOX", FolderRole::Inbox), folder("Sent", FolderRole::Sent), folder("Notes", FolderRole::Other)], ..AccountState::default() };
+        state.summaries.insert("INBOX".into(), vec![Summary { from: person("Ana@Client.example"), to: vec![person("me@example.com")], ..Summary::default() }]);
+        state.summaries.insert("Sent".into(), vec![Summary { from: person("me@example.com"), cc: vec![person("sam@example.com")], ..Summary::default() }]);
+        state.summaries.insert("Notes".into(), vec![Summary { from: person("me@example.com"), to: vec![person("zoe@studio.example")], ..Summary::default() }]);
+        assert!(state.knows(" ana@client.example "), "wrote to it, whatever the case");
+        assert!(state.knows("sam@example.com"), "written to from its Sent folder");
+        assert!(!state.knows("zoe@studio.example"), "a recipient elsewhere than in Sent doesn't count");
+        assert!(!state.knows("bob@example.com"));
+        assert!(!AccountState::default().knows("ana@client.example"), "nothing cached: never written");
     }
 
     #[test]
