@@ -416,6 +416,27 @@ fn recurrences_both_ways() {
     let r = convert::recurrence_of(&Recurrence::new(Freq::Weekly), start_day).unwrap();
     assert_eq!(r["pattern"]["daysOfWeek"], json!(["monday"]), "the start's own day");
     assert_eq!(r["range"]["type"], "noEnd");
+    // The month's last day is Graph's 31st (the last of a shorter month, for Exchange).
+    let r = convert::recurrence_of(&Recurrence::parse("FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=3").unwrap(), start_day).unwrap();
+    assert_eq!((r["pattern"]["type"].as_str(), r["pattern"]["dayOfMonth"].as_u64(), r["range"]["numberOfOccurrences"].as_u64()), (Some("absoluteMonthly"), Some(31), Some(3)));
+    let r = convert::recurrence_of(&Recurrence::parse("FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR").unwrap(), start_day).unwrap();
+    assert_eq!((r["pattern"]["type"].as_str(), r["pattern"]["daysOfWeek"].as_array().map(Vec::len)), (Some("weekly"), Some(5)), "every weekday");
+    // What Graph can't say is refused, never approximated.
+    for odd in [
+        "FREQ=MONTHLY;BYDAY=MO",
+        "FREQ=MONTHLY;BYDAY=1MO,3MO",
+        "FREQ=MONTHLY;BYDAY=5FR",
+        "FREQ=MONTHLY;BYMONTHDAY=-2",
+        "FREQ=MONTHLY;BYMONTHDAY=1,15",
+        "FREQ=YEARLY;BYMONTH=1,7",
+        "FREQ=DAILY;INTERVAL=2;BYDAY=MO",
+        "FREQ=WEEKLY;BYDAY=1MO",
+    ] {
+        assert_eq!(convert::recurrence_of(&Recurrence::parse(odd).unwrap(), start_day), None, "{odd}");
+    }
+    let every_monday = Event { recurrence: Recurrence::parse("FREQ=MONTHLY;BYDAY=MO"), online: None, ..new_event() };
+    assert!(matches!(convert::event_json(&every_monday, &November, true), Err(NetError::Invalid(_))));
+    assert!(convert::event_json(&every_monday, &November, false).is_ok(), "one occurrence: no rule goes");
 }
 
 /// Graph's sensitivity: "personal" read as private, "normal" as the calendar's default; written

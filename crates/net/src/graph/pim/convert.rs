@@ -6,8 +6,8 @@
 //! checked, numbers held to sane ranges.
 
 use mailalm_model::pim::{
-    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, ContactOrigin, Event, EventStatus, GuestRights, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES,
-    MAX_TEXT, MeetingProvider, OnlineMeeting, Recurrence, Remote, Response, Task, TaskList, Visibility, ZoneRules, clean_address, clean_line, clean_text,
+    Attendee, AttendeeKind, BusyStatus, Calendar, Contact, ContactOrigin, Event, EventStatus, Freq, GuestRights, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES,
+    MAX_TEXT, MeetingProvider, OnlineMeeting, Recurrence, Remote, Response, Task, TaskList, Until, Visibility, Weekday, ZoneRules, clean_address, clean_line, clean_text,
     date_text, date_time_text,
     find_meeting_link, iana_of_windows, is_utc_name, local_time, nearest_midnight, parse_date_time, parse_hex_color, windows_of_iana,
 };
@@ -148,64 +148,97 @@ pub(super) fn rrule_of(r: &Value) -> Option<String> {
 }
 
 /// A rule as a Graph recurrence, its range starting on `start_day` (the series' first day where
-/// its times are given); `None` for a rule Graph can't say.
+/// its times are given); `None` for a rule Graph can't say exactly (it is never approximated:
+/// a series would repeat on other days for the guests than for the organizer):
+/// - a daily rule limited to some days (other than every day of the week it gives, every week);
+/// - a weekly rule with an nth weekday, month days or months;
+/// - a monthly or yearly rule with weekdays but no nth (every Monday of the month), several nths
+///   (the first and third Monday), an nth Graph has no word for (the fifth), several month days
+///   (but the month's last, said as the 28th to 31st and `BYSETPOS=-1`), a day from the end
+///   other than the last, or several months.
+///
+/// The month's last day (`BYMONTHDAY=-1`) is Graph's 31st, which Exchange takes for the last day
+/// of a shorter month.
 pub(super) fn recurrence_of(r: &Recurrence, start_day: i64) -> Option<Value> {
-    let rule = r.to_rrule();
-    let parts: Vec<(String, String)> =
-        rule.split(';').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().to_ascii_uppercase())).collect();
-    let get = |k: &str| parts.iter().find(|(x, _)| x == k).map(|(_, v)| v.as_str());
-    let interval: u64 = get("INTERVAL").and_then(|v| v.parse().ok()).unwrap_or(1);
-    let byday: Vec<(i32, &str)> = get("BYDAY")
-        .map(|v| {
-            v.split(',')
-                .filter_map(|d| {
-                    let code = d.get(d.len().saturating_sub(2)..)?;
-                    let n = d.get(..d.len().saturating_sub(2)).and_then(|n| if n.is_empty() { Some(0) } else { n.parse().ok() })?;
-                    Some((n, day_name(code)?))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let interval = u64::from(r.interval.max(1));
     let (y, m, d) = civil_from_days(start_day);
-    // The nth of several weekdays is said with `BYSETPOS` (its days without a number); the 29th
-    // to 31st, or the month's last, as those days and `BYSETPOS=-1`: its largest.
-    let set_pos = get("BYSETPOS").and_then(|v| v.parse::<i32>().ok());
-    let byday: Vec<(i32, &str)> = match set_pos {
-        Some(nth) if byday.iter().all(|(n, _)| *n == 0) => byday.into_iter().map(|(_, d)| (nth, d)).collect(),
-        _ => byday,
-    };
-    let month_day = get("BYMONTHDAY").and_then(|v| v.split(',').filter_map(|d| d.trim().parse::<u32>().ok()).max());
-    let index = |n: i32| INDEX.iter().find(|(_, i)| *i == n).map_or("first", |(name, _)| *name);
-    let days: Vec<&str> = byday.iter().map(|(_, d)| *d).collect();
-    let pattern = match get("FREQ")? {
-        "DAILY" => json!({"type": "daily", "interval": interval}),
-        "WEEKLY" => {
-            let start_weekday = DAYS.get(usize::try_from((start_day + 4).rem_euclid(7)).unwrap_or(0)).map_or("monday", |(n, _)| *n);
-            let first = get("WKST").and_then(day_name).unwrap_or("monday");
-            json!({"type": "weekly", "interval": interval, "daysOfWeek": if days.is_empty() { vec![start_weekday] } else { days }, "firstDayOfWeek": first})
+    let names = |days: &[(i8, Weekday)]| -> Option<Vec<&'static str>> { days.iter().map(|(_, w)| day_name(w.code())).collect() };
+    let plain = r.by_day.iter().all(|(n, _)| *n == 0);
+    let index = |n: i32| INDEX.iter().find(|(_, i)| *i == n).map(|(name, _)| *name);
+    // A monthly or yearly rule's nth weekday: one weekday and its nth, or several weekdays and
+    // the nth of them (`BYSETPOS`).
+    let relative = || -> Option<(&'static str, Vec<&'static str>)> {
+        if !r.by_month_day.is_empty() {
+            return None;
         }
-        "MONTHLY" => match byday.first() {
-            Some((n, _)) => json!({"type": "relativeMonthly", "interval": interval, "daysOfWeek": days, "index": index(*n)}),
-            None => json!({"type": "absoluteMonthly", "interval": interval, "dayOfMonth": month_day.unwrap_or(u32::try_from(d).unwrap_or(1))}),
-        },
-        "YEARLY" => {
-            let month = get("BYMONTH").and_then(|v| v.parse::<u32>().ok()).unwrap_or(u32::try_from(m).unwrap_or(1));
-            match byday.first() {
-                Some((n, _)) => json!({"type": "relativeYearly", "interval": interval, "month": month, "daysOfWeek": days, "index": index(*n)}),
-                None => json!({"type": "absoluteYearly", "interval": interval, "month": month, "dayOfMonth": month_day.unwrap_or(u32::try_from(d).unwrap_or(1))}),
+        match (r.by_day.as_slice(), r.by_set_pos.as_slice()) {
+            ([(n, _)], []) if *n != 0 => Some((index(i32::from(*n))?, names(&r.by_day)?)),
+            (days, [pos]) if !days.is_empty() && plain => Some((index(i32::from(*pos))?, names(days)?)),
+            _ => None,
+        }
+    };
+    // A monthly or yearly rule's day of the month: the one given, the month's last, or the
+    // start's own.
+    let month_day = || -> Option<u32> {
+        if !r.by_day.is_empty() {
+            return None;
+        }
+        match (r.by_month_day.as_slice(), r.by_set_pos.as_slice()) {
+            ([], []) => u32::try_from(d).ok(),
+            ([-1], []) => Some(31),
+            ([day], []) if *day > 0 => u32::try_from(*day).ok(),
+            ([28, 29, 30, 31], [-1]) => Some(31),
+            _ => None,
+        }
+    };
+    let pattern = match r.freq {
+        Freq::Daily if r.by_day.is_empty() && r.by_month_day.is_empty() && r.by_month.is_empty() && r.by_set_pos.is_empty() => {
+            json!({"type": "daily", "interval": interval})
+        }
+        // Every one of these days, every week.
+        Freq::Daily if interval == 1 && plain && !r.by_day.is_empty() && r.by_month_day.is_empty() && r.by_month.is_empty() && r.by_set_pos.is_empty() => {
+            json!({"type": "weekly", "interval": 1, "daysOfWeek": names(&r.by_day)?, "firstDayOfWeek": "monday"})
+        }
+        Freq::Daily => return None,
+        Freq::Weekly => {
+            if !plain || !r.by_month_day.is_empty() || !r.by_month.is_empty() || !r.by_set_pos.is_empty() {
+                return None;
+            }
+            let start_weekday = DAYS.get(usize::try_from((start_day + 4).rem_euclid(7)).unwrap_or(0)).map_or("monday", |(n, _)| *n);
+            let first = day_name(r.week_start.code()).unwrap_or("monday");
+            let days = if r.by_day.is_empty() { vec![start_weekday] } else { names(&r.by_day)? };
+            json!({"type": "weekly", "interval": interval, "daysOfWeek": days, "firstDayOfWeek": first})
+        }
+        Freq::Monthly if !r.by_month.is_empty() => return None,
+        Freq::Monthly if r.by_day.is_empty() => json!({"type": "absoluteMonthly", "interval": interval, "dayOfMonth": month_day()?}),
+        Freq::Monthly => {
+            let (nth, days) = relative()?;
+            json!({"type": "relativeMonthly", "interval": interval, "daysOfWeek": days, "index": nth})
+        }
+        Freq::Yearly => {
+            let month = match r.by_month.as_slice() {
+                [] => u32::try_from(m).ok()?,
+                [one] => u32::from(*one),
+                _ => return None,
+            };
+            if r.by_day.is_empty() {
+                json!({"type": "absoluteYearly", "interval": interval, "month": month, "dayOfMonth": month_day()?})
+            } else {
+                let (nth, days) = relative()?;
+                json!({"type": "relativeYearly", "interval": interval, "month": month, "daysOfWeek": days, "index": nth})
             }
         }
-        _ => return None,
     };
     let start_date = format!("{y:04}-{m:02}-{d:02}");
-    // Its eight digits (`YYYYMMDD`), read without slicing a character.
-    let until = get("UNTIL").and_then(|u| u.get(..8)).filter(|u| u.bytes().all(|b| b.is_ascii_digit()));
-    let range = if let Some((uy, um, ud)) = until.and_then(|u| Some((u.get(..4)?, u.get(4..6)?, u.get(6..8)?))) {
-        json!({"type": "endDate", "startDate": start_date, "endDate": format!("{uy}-{um}-{ud}")})
-    } else if let Some(n) = get("COUNT").and_then(|v| v.parse::<u64>().ok()) {
-        json!({"type": "numbered", "startDate": start_date, "numberOfOccurrences": n})
-    } else {
-        json!({"type": "noEnd", "startDate": start_date})
+    let day_of = |t: i64| {
+        let (uy, um, ud) = civil_from_days(t.div_euclid(86_400));
+        format!("{uy:04}-{um:02}-{ud:02}")
+    };
+    let range = match (r.until, r.count) {
+        (Some(Until::Date(day)), _) => json!({"type": "endDate", "startDate": start_date, "endDate": day_of(day.saturating_mul(86_400))}),
+        (Some(Until::At(t) | Until::Local(t)), _) => json!({"type": "endDate", "startDate": start_date, "endDate": day_of(t)}),
+        (None, Some(n)) => json!({"type": "numbered", "startDate": start_date, "numberOfOccurrences": n}),
+        (None, None) => json!({"type": "noEnd", "startDate": start_date}),
     };
     Some(json!({"pattern": pattern, "range": range}))
 }
@@ -401,7 +434,10 @@ pub(super) fn event_json(e: &Event, zones: &dyn ZoneRules, with_recurrence: bool
     v["body"] = json!({"contentType": "text", "content": body});
     if with_recurrence {
         let start_day = if e.all_day { e.start.div_euclid(86_400) } else { local(e.start).div_euclid(86_400) };
-        v["recurrence"] = e.recurrence.as_ref().and_then(|r| recurrence_of(r, start_day)).unwrap_or(Value::Null);
+        v["recurrence"] = match &e.recurrence {
+            None => Value::Null,
+            Some(r) => recurrence_of(r, start_day).ok_or_else(|| NetError::Invalid("Microsoft Graph can't repeat an event this way (its rule has no match in Outlook's)".into()))?,
+        };
     }
     Ok(v)
 }
