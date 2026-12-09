@@ -12,17 +12,19 @@
 //! - The adapter (`mailalm_control::handle`) has already refused hidden accounts and checked the
 //!   arguments; sensitive actions reach this file only after the user's confirmation.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use mailalm_control::types::{self as ct, External};
-use mailalm_control::{Backend, Call, Confirmed, Confirmation, Deferred, JournalEntry, Later, Outcome, ToolError};
+use mailalm_control::{Backend, Call, Confirmed, Confirmation, Deferred, JournalEntry, Later, Outcome, Reply, ToolError};
 use mailalm_engine::{Command, Engine, PimCommand, RuleCommand, RulesDone, SenderCommand};
 use mailalm_mime::Outgoing;
-use mailalm_safety::Warning;
 use mailalm_model::pim::{BusyStatus, Event as CalendarEvent, EventStatus, Response, Task, ZoneRules, busy_blocks, occurrences};
 use mailalm_model::rules::{self as mr, LOCAL_PREFIX, Where};
 use mailalm_model::{Account, AccountId, Change, Folder, FolderRole, FolderScope, Person, Provider, Query, Summary};
+use mailalm_safety::Warning;
+use serde_json::Value;
 
 use crate::agenda::AccountPim;
 use crate::i18n::{tr, trf};
@@ -48,6 +50,8 @@ pub trait MailSource {
     fn message(&self, account: AccountId, folder: &str, uid: u32) -> Option<Vec<u8>>;
     /// Its text, for the search, when the cache has it.
     fn text(&self, account: AccountId, folder: &str, uid: u32) -> Option<String>;
+    /// The same mail, for a thread of its own (a long read, [`Job`]).
+    fn detached(&self) -> Box<dyn MailSource + Send>;
 }
 
 /// Where the backend sends its changes: the accounts' workers, or a recorder in the tests.
@@ -64,29 +68,55 @@ impl Commands for Engine {
 
 /// The mail cache on disk.
 pub struct StoreSource {
-    pub base: PathBuf,
+    base: PathBuf,
+    /// The account's cache opened last, kept for the next read: a search or a thread reads many
+    /// messages of one account.
+    open: RefCell<Option<(AccountId, Option<mailalm_store::Store>)>>,
 }
 
 impl StoreSource {
-    fn store(&self, account: AccountId) -> Option<mailalm_store::Store> {
-        // Only the folder of an account that has a cache already: nothing is made for a stranger.
-        self.base.join(account.0.to_string()).is_dir().then(|| mailalm_store::Store::open(&self.base, account).ok()).flatten()
+    pub fn new(base: PathBuf) -> StoreSource {
+        StoreSource { base, open: RefCell::new(None) }
+    }
+
+    /// `f` on the account's cache, if it has one.
+    fn with<R>(&self, account: AccountId, f: impl FnOnce(&mailalm_store::Store) -> R) -> Option<R> {
+        let mut open = self.open.borrow_mut();
+        if open.as_ref().is_none_or(|(id, _)| *id != account) {
+            // Only the folder of an account that has a cache already: nothing is made for a stranger.
+            let store = self.base.join(account.0.to_string()).is_dir().then(|| mailalm_store::Store::open(&self.base, account).ok()).flatten();
+            *open = Some((account, store));
+        }
+        open.as_ref().and_then(|(_, store)| store.as_ref()).map(f)
     }
 }
 
 impl MailSource for StoreSource {
     fn folders(&self, account: AccountId) -> Vec<Folder> {
-        self.store(account).map(|s| s.folders()).unwrap_or_default()
+        self.with(account, |s| s.folders()).unwrap_or_default()
     }
     fn summaries(&self, account: AccountId, folder: &str) -> Vec<Summary> {
-        self.store(account).map(|s| s.summaries(folder)).unwrap_or_default()
+        self.with(account, |s| s.summaries(folder)).unwrap_or_default()
     }
     fn message(&self, account: AccountId, folder: &str, uid: u32) -> Option<Vec<u8>> {
-        self.store(account)?.message(folder, uid)
+        self.with(account, |s| s.message(folder, uid)).flatten()
     }
     fn text(&self, account: AccountId, folder: &str, uid: u32) -> Option<String> {
-        self.store(account)?.text(folder, uid)
+        self.with(account, |s| s.text(folder, uid)).flatten()
     }
+    fn detached(&self) -> Box<dyn MailSource + Send> {
+        Box::new(StoreSource::new(self.base.clone()))
+    }
+}
+
+/// A long read (a search, a thread, a message's attachments looked at), run away from the UI
+/// thread: the interface runs it on a thread of its own and answers the call that waits for its
+/// ticket ([`AppBackend::jobs`]).
+pub type Job = Box<dyn FnOnce() -> Result<Value, ToolError> + Send>;
+
+/// Whether the MCP may see an account: it exists, and the user did not hide it.
+pub fn visible_to_mcp(accounts: &[Account], hidden: &[AccountId], account: u32) -> bool {
+    accounts.iter().any(|a| a.id.0 == account) && !hidden.contains(&AccountId(account))
 }
 
 /// The app as the MCP sees it, for one call.
@@ -100,11 +130,18 @@ pub struct AppBackend<'a> {
     pub zones: &'a dyn ZoneRules,
     /// What was done, for the status bar.
     pub done: Vec<String>,
-    /// The number of the next call answered later (a rule change, the rules listed).
+    /// The number of the next call answered later (a rule change, the rules listed, a long read).
     pub next_ticket: u64,
     /// The calls answered later, for the interface to keep until their outcome comes
-    /// ([`mailalm_engine::Event::RuleDone`]).
+    /// ([`mailalm_engine::Event::RuleDone`], or a [`Job`] done).
     pub deferred: Vec<Deferred>,
+    /// The long reads to run, by ticket: the interface runs each on a thread of its own.
+    pub jobs: Vec<(u64, Job)>,
+}
+
+/// An answer as the channel carries it.
+fn encoded<T: serde::Serialize>(answer: &T) -> Result<Value, ToolError> {
+    serde_json::to_value(answer).map_err(|e| ToolError::failed(format!("cannot encode the answer: {e}")))
 }
 
 fn role_name(role: FolderRole) -> &'static str {
@@ -388,6 +425,14 @@ impl AppBackend<'_> {
         self.next_ticket
     }
 
+    /// A long read for a thread of its own; the call is answered when it is done.
+    fn job(&mut self, work: impl FnOnce() -> Result<Value, ToolError> + Send + 'static) -> Later {
+        let ticket = self.ticket();
+        let job: Job = Box::new(work);
+        self.jobs.push((ticket, job));
+        Later { ticket }
+    }
+
     fn send(&self, account: AccountId, command: Command) -> Result<(), ToolError> {
         if self.commands.command(account, command) { Ok(()) } else { Err(ToolError::failed("the account is not running in MailALM")) }
     }
@@ -450,6 +495,85 @@ impl AppBackend<'_> {
     }
 }
 
+/// A search, away from the UI thread: each folder's index read once, a message's text only when
+/// the query has plain words.
+fn search_in(mail: &dyn MailSource, accounts: &[Account], targets: Vec<(AccountId, FolderScope)>, args: &ct::Search) -> ct::SearchAnswer {
+    let q = Query::parse(&args.query);
+    let mut found: Vec<ct::MessageSummary> = Vec::new();
+    let mut scanned = 0usize;
+    let mut stopped = false;
+    'accounts: for (id, scope) in targets {
+        let Some(a) = accounts.iter().find(|a| a.id == id) else { continue };
+        if !q.wants_account(&a.name, &a.address) {
+            continue;
+        }
+        for f in scope.select(&mail.folders(id)) {
+            for s in mail.summaries(id, &f.path) {
+                scanned += 1;
+                if scanned > MAX_SCANNED || found.len() >= MAX_MATCHES {
+                    stopped = true;
+                    break 'accounts;
+                }
+                let text = if q.needs_text() { mail.text(id, &f.path, s.uid) } else { None };
+                if q.matches(&s, &f.path, text.as_deref()) {
+                    found.push(summary_of(id, &f.path, &s));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.date.cmp(&a.date));
+    let truncated = stopped || found.len() > args.limit();
+    found.truncate(args.limit());
+    ct::SearchAnswer { external_content: External::new(found), truncated }
+}
+
+/// The thread of message `target`, away from the UI thread: every folder of its account looked
+/// through once.
+fn read_thread_in(mail: &dyn MailSource, target: &ct::MessageRef) -> Result<ct::ThreadAnswer, ToolError> {
+    let id = AccountId(target.account);
+    let of = mail.summaries(id, &target.folder).into_iter().find(|s| s.uid == target.uid).ok_or_else(|| ToolError::not_found("no such message in MailALM"))?;
+    let mut members: Vec<(String, Summary)> = Vec::new();
+    for f in mail.folders(id) {
+        for s in mail.summaries(id, &f.path) {
+            let same_thread = !of.thread.is_empty() && s.thread == of.thread;
+            let linked = !of.message_id.is_empty() && (s.message_id == of.message_id || s.in_reply_to == of.message_id || s.references.contains(&of.message_id));
+            let earlier = !s.message_id.is_empty() && (of.references.contains(&s.message_id) || of.in_reply_to == s.message_id);
+            let itself = f.path == target.folder && s.uid == target.uid;
+            if same_thread || linked || earlier || itself {
+                members.push((f.path.clone(), s));
+            }
+        }
+    }
+    members.sort_by_key(|(_, s)| s.date);
+    // A message filed in two places (a Gmail label and All Mail) once.
+    let mut seen: Vec<String> = Vec::new();
+    members.retain(|(_, s)| s.message_id.is_empty() || (!seen.contains(&s.message_id) && {
+        seen.push(s.message_id.clone());
+        true
+    }));
+    // The newest messages of a long thread.
+    let older = members.len().saturating_sub(MAX_THREAD);
+    let mut out = Vec::new();
+    for (folder, s) in members.into_iter().skip(older) {
+        let m = message_ref(id, &folder, s.uid);
+        let text = mail.message(id, &folder, s.uid).and_then(|raw| message_text(&m, &raw));
+        // Not in the cache: its summary, its text cut to the preview.
+        out.push(text.unwrap_or_else(|| ct::MessageText {
+            message: m,
+            from: party(&s.from),
+            to: s.to.iter().map(party).collect(),
+            cc: s.cc.iter().map(party).collect(),
+            date: s.date,
+            subject: s.subject.clone(),
+            text: s.preview.clone(),
+            text_truncated: true,
+            attachments: Vec::new(),
+            sender_check: String::new(),
+        }));
+    }
+    Ok(ct::ThreadAnswer::new(out, older > 0))
+}
+
 fn done(summary: impl Into<String>) -> ct::Done {
     ct::Done { summary: summary.into(), ..ct::Done::default() }
 }
@@ -460,7 +584,7 @@ fn plural(n: usize, one: &str) -> String {
 
 impl Backend for AppBackend<'_> {
     fn is_visible(&self, account: u32) -> bool {
-        self.accounts.iter().any(|a| a.id.0 == account) && !self.hidden.contains(&AccountId(account))
+        visible_to_mcp(self.accounts, self.hidden, account)
     }
 
     fn check_before_asking(&mut self, call: &Call) -> Result<(), ToolError> {
@@ -502,98 +626,37 @@ impl Backend for AppBackend<'_> {
         Ok(ct::FoldersAnswer { account: args.account, folders })
     }
 
-    fn search(&mut self, args: &ct::Search) -> Result<ct::SearchAnswer, ToolError> {
-        let q = Query::parse(&args.query);
+    fn search(&mut self, args: &ct::Search) -> Result<Reply<ct::SearchAnswer>, ToolError> {
         let targets: Vec<(AccountId, FolderScope)> = match &args.scope {
             ct::SearchScope::All => self.visible_ids().into_iter().map(|id| (id, FolderScope::Account)).collect(),
             ct::SearchScope::Accounts { accounts } => accounts.iter().map(|a| (AccountId(*a), FolderScope::Account)).collect(),
             ct::SearchScope::Folder { account, folder } => vec![(AccountId(*account), FolderScope::Folder(folder.clone()))],
         };
-        let mut found: Vec<ct::MessageSummary> = Vec::new();
-        let mut scanned = 0usize;
-        let mut stopped = false;
-        'accounts: for (id, scope) in targets {
-            let Some(a) = self.accounts.iter().find(|a| a.id == id) else { continue };
-            if !q.wants_account(&a.name, &a.address) {
-                continue;
-            }
-            for f in scope.select(&self.mail.folders(id)) {
-                for s in self.mail.summaries(id, &f.path) {
-                    scanned += 1;
-                    if scanned > MAX_SCANNED || found.len() >= MAX_MATCHES {
-                        stopped = true;
-                        break 'accounts;
-                    }
-                    let text = if q.needs_text() { self.mail.text(id, &f.path, s.uid) } else { None };
-                    if q.matches(&s, &f.path, text.as_deref()) {
-                        found.push(summary_of(id, &f.path, &s));
-                    }
-                }
-            }
-        }
-        found.sort_by(|a, b| b.date.cmp(&a.date));
-        let truncated = stopped || found.len() > args.limit();
-        found.truncate(args.limit());
-        Ok(ct::SearchAnswer { external_content: External::new(found), truncated })
+        let (mail, accounts, args) = (self.mail.detached(), self.accounts.to_vec(), args.clone());
+        Ok(Reply::Later(self.job(move || encoded(&search_in(&*mail, &accounts, targets, &args)))))
     }
 
-    fn read_message(&mut self, args: &ct::MessageArgs) -> Result<ct::MessageAnswer, ToolError> {
+    fn read_message(&mut self, args: &ct::MessageArgs) -> Result<Reply<ct::MessageAnswer>, ToolError> {
         let raw = self.raw(&args.message)?;
-        let text = message_text(&args.message, &raw).ok_or_else(|| ToolError::failed("this message could not be read"))?;
-        Ok(ct::MessageAnswer { external_content: External::new(text) })
+        let m = args.message.clone();
+        Ok(Reply::Later(self.job(move || {
+            let text = message_text(&m, &raw).ok_or_else(|| ToolError::failed("this message could not be read"))?;
+            encoded(&ct::MessageAnswer { external_content: External::new(text) })
+        })))
     }
 
-    fn read_thread(&mut self, args: &ct::MessageArgs) -> Result<ct::ThreadAnswer, ToolError> {
-        let id = AccountId(args.message.account);
-        let target = self.summary(&args.message).ok_or_else(|| ToolError::not_found("no such message in MailALM"))?;
-        let mut members: Vec<(String, Summary)> = Vec::new();
-        for f in self.mail.folders(id) {
-            for s in self.mail.summaries(id, &f.path) {
-                let same_thread = !target.thread.is_empty() && s.thread == target.thread;
-                let linked = !target.message_id.is_empty()
-                    && (s.message_id == target.message_id || s.in_reply_to == target.message_id || s.references.contains(&target.message_id));
-                let earlier = !s.message_id.is_empty() && (target.references.contains(&s.message_id) || target.in_reply_to == s.message_id);
-                let itself = f.path == args.message.folder && s.uid == args.message.uid;
-                if same_thread || linked || earlier || itself {
-                    members.push((f.path.clone(), s));
-                }
-            }
-        }
-        members.sort_by_key(|(_, s)| s.date);
-        // A message filed in two places (a Gmail label and All Mail) once.
-        let mut seen: Vec<String> = Vec::new();
-        members.retain(|(_, s)| s.message_id.is_empty() || (!seen.contains(&s.message_id) && {
-            seen.push(s.message_id.clone());
-            true
-        }));
-        // The newest messages of a long thread.
-        let older = members.len().saturating_sub(MAX_THREAD);
-        let more = older > 0;
-        let mut out = Vec::new();
-        for (folder, s) in members.into_iter().skip(older) {
-            let m = message_ref(id, &folder, s.uid);
-            let text = self.mail.message(id, &folder, s.uid).and_then(|raw| message_text(&m, &raw));
-            // Not in the cache: its summary, its text cut to the preview.
-            out.push(text.unwrap_or_else(|| ct::MessageText {
-                message: m,
-                from: party(&s.from),
-                to: s.to.iter().map(party).collect(),
-                cc: s.cc.iter().map(party).collect(),
-                date: s.date,
-                subject: s.subject.clone(),
-                text: s.preview.clone(),
-                text_truncated: true,
-                attachments: Vec::new(),
-                sender_check: String::new(),
-            }));
-        }
-        Ok(ct::ThreadAnswer::new(out, more))
+    fn read_thread(&mut self, args: &ct::MessageArgs) -> Result<Reply<ct::ThreadAnswer>, ToolError> {
+        let (mail, m) = (self.mail.detached(), args.message.clone());
+        Ok(Reply::Later(self.job(move || encoded(&read_thread_in(&*mail, &m)?))))
     }
 
-    fn list_attachments(&mut self, args: &ct::MessageArgs) -> Result<ct::AttachmentsAnswer, ToolError> {
+    fn list_attachments(&mut self, args: &ct::MessageArgs) -> Result<Reply<ct::AttachmentsAnswer>, ToolError> {
         let raw = self.raw(&args.message)?;
-        let text = message_text(&args.message, &raw).ok_or_else(|| ToolError::failed("this message could not be read"))?;
-        Ok(ct::AttachmentsAnswer { message: args.message.clone(), external_content: External::new(text.attachments) })
+        let m = args.message.clone();
+        Ok(Reply::Later(self.job(move || {
+            let text = message_text(&m, &raw).ok_or_else(|| ToolError::failed("this message could not be read"))?;
+            encoded(&ct::AttachmentsAnswer { message: m, external_content: External::new(text.attachments) })
+        })))
     }
 
     fn read_calendar(&mut self, args: &ct::ReadCalendar) -> Result<ct::CalendarAnswer, ToolError> {
@@ -1023,7 +1086,7 @@ mod tests {
 
     use super::*;
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct FakeMail {
         folders: HashMap<u32, Vec<Folder>>,
         summaries: HashMap<(u32, String), Vec<Summary>>,
@@ -1042,6 +1105,9 @@ mod tests {
         }
         fn text(&self, _: AccountId, _: &str, _: u32) -> Option<String> {
             None
+        }
+        fn detached(&self) -> Box<dyn MailSource + Send> {
+            Box::new(self.clone())
         }
     }
 
@@ -1153,12 +1219,22 @@ Content-Transfer-Encoding: base64\r\n\r\nTVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAA
             done: Vec::new(),
             next_ticket: 0,
             deferred: Vec::new(),
+            jobs: Vec::new(),
         }
     }
 
     fn call(w: &World, tool: Tool, args: serde_json::Value) -> Result<serde_json::Value, ToolError> {
         let c = mailalm_control::Call::parse(tool, args)?;
-        dispatch(&mut backend(w), &c)
+        let mut b = backend(w);
+        match dispatch(&mut b, &c) {
+            // A long read answered later: the work the interface runs on a thread of its own, run
+            // here.
+            Err(_) if !b.jobs.is_empty() => {
+                let (_, job) = b.jobs.remove(0);
+                job()
+            }
+            other => other,
+        }
     }
 
     #[test]
@@ -1199,6 +1275,25 @@ Content-Transfer-Encoding: base64\r\n\r\nTVqQAAMAAAAEAAAA//8AALgAAAAAAAAAQAAAAAA
         assert_eq!(missing.code, ErrorCode::NotFound);
         let contacts = call(&w, Tool::ListContacts, serde_json::json!({"query": "zoe"})).expect("contacts");
         assert_eq!(contacts["external_content"]["data"][0]["name"], "Zoe Park");
+        let thread = call(&w, Tool::ReadThread, serde_json::json!({"message": {"account": 1, "folder": "INBOX", "uid": 1}})).expect("thread");
+        assert_eq!(thread["external_content"]["data"].as_array().map(Vec::len), Some(1));
+        assert_eq!(thread["external_content"]["data"][0]["subject"], "Storyboards");
+        assert_eq!(thread["truncated"], false);
+    }
+
+    #[test]
+    fn long_reads_are_left_to_a_thread_of_their_own() {
+        let w = world();
+        let mut b = backend(&w);
+        let search = ct::Search { query: "storyboards".into(), scope: ct::SearchScope::All, limit: None };
+        assert!(matches!(b.search(&search), Ok(Reply::Later(Later { ticket: 1 }))));
+        let thread = ct::MessageArgs { message: ct::MessageRef { account: 1, folder: "INBOX".into(), uid: 1 } };
+        assert!(matches!(b.read_thread(&thread), Ok(Reply::Later(Later { ticket: 2 }))));
+        assert_eq!(b.jobs.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![1, 2]);
+        // The work itself runs anywhere: here, on another thread.
+        let (_, job) = b.jobs.remove(0);
+        let found = std::thread::spawn(job).join().expect("thread").expect("search");
+        assert_eq!(found["external_content"]["data"][0]["subject"], "Storyboards");
     }
 
     #[test]

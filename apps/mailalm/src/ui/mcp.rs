@@ -3,18 +3,21 @@
 //! 127.0.0.1 (its key and port files in the profile); what waits for the user; the call log; the
 //! accounts the MCP may see; the program to give an MCP client, and a new key. Each frame, the
 //! requests waiting are taken without blocking (`try_next`) and answered from
-//! [`crate::mcp::AppBackend`]; a sensitive action waits for the user with exactly what will be
+//! [`crate::mcp::AppBackend`] (a long read, such as a search or a thread, on a thread of its
+//! own, answered at a later frame); a sensitive action waits for the user with exactly what will be
 //! done (approve or decline), and a triage proposal (M2) as a list with a box per line: in a card
 //! of the MCP page while it is shown, else in a dialog.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use egui::{Align, Align2, Id, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
 use mailalm_control::types::{ProposeTriage, TriageAction};
-use mailalm_control::{Call, Confirmation, ControlServer, Deferred, Journal, JournalEntry, Kind, Outcome, PendingCall, Tool};
+use mailalm_control::{Call, Confirmation, ControlServer, Deferred, Journal, JournalEntry, Kind, Outcome, PendingCall, Tool, ToolError};
 use mailalm_engine::RulesDone;
-use mailalm_model::AccountId;
+use mailalm_model::{AccountId, Summary};
+use serde_json::Value;
 
 use super::controls::{self, Look, card, card_title, muted, note};
 use super::settings_page::Section;
@@ -22,10 +25,13 @@ use super::{MailApp, Page};
 use crate::fonts;
 use crate::i18n::{tr, trf};
 use crate::icons::Icon;
-use crate::mcp::{AppBackend, MailSource, StoreSource, journal_line, tool_title};
+use crate::mcp::{AppBackend, MailSource, StoreSource, journal_line, tool_title, visible_to_mcp};
 use crate::settings::Settings;
 use crate::theme as t;
 use crate::time;
+
+/// The answers of long reads done on threads of their own, by ticket, for the next frame.
+type Results = Arc<Mutex<Vec<(u64, Result<Value, ToolError>)>>>;
 
 /// What the user decided about the call waiting.
 enum Decision {
@@ -48,12 +54,17 @@ pub(in crate::ui) struct McpState {
     pending: VecDeque<PendingCall>,
     /// The lines ticked of the triage shown (the first pending call).
     ticked: Vec<bool>,
+    /// The lines of the triage shown, read from the cache once: the message, its actions, the
+    /// agent's reason.
+    lines: Vec<(String, String, String)>,
     /// Why the server could not start.
     error: Option<String>,
     /// Calls waiting for an account's answer (a rule change, the rules listed), by ticket.
     deferred: Vec<Deferred>,
     /// The last ticket given.
     next_ticket: u64,
+    /// Long reads done (a search, a thread…), waiting to be answered.
+    results: Results,
 }
 
 /// The `mailalm-mcp` program beside MailALM's own.
@@ -77,7 +88,7 @@ fn action_text(a: &TriageAction) -> String {
 impl MailApp {
     /// Runs one call's work with the backend over the app's state.
     fn with_backend<R>(&mut self, f: impl FnOnce(&mut AppBackend<'_>, &mut Journal) -> R) -> R {
-        let source = StoreSource { base: Settings::cache_dir() };
+        let source = StoreSource::new(Settings::cache_dir());
         let zones = crate::zones::TzRules;
         let mut backend = AppBackend {
             accounts: self.ws.accounts(),
@@ -89,24 +100,44 @@ impl MailApp {
             done: Vec::new(),
             next_ticket: self.mcp.next_ticket,
             deferred: Vec::new(),
+            jobs: Vec::new(),
         };
         let r = f(&mut backend, &mut self.mcp.journal);
         let done = std::mem::take(&mut backend.done);
         let deferred = std::mem::take(&mut backend.deferred);
+        let jobs = std::mem::take(&mut backend.jobs);
         self.mcp.next_ticket = backend.next_ticket;
         self.mcp.deferred.extend(deferred);
         for text in done {
             self.say(text);
         }
+        // The long reads, each on a thread of its own: the UI thread never waits for them.
+        for (ticket, job) in jobs {
+            let (results, wake) = (Arc::clone(&self.mcp.results), Arc::clone(&self.wake));
+            let spawned = std::thread::Builder::new().name("mailalm-mcp-read".into()).spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| Err(ToolError::failed("MailALM failed while reading it")));
+                results.lock().unwrap_or_else(PoisonError::into_inner).push((ticket, result));
+                wake();
+            });
+            if let Err(e) = spawned {
+                self.mcp_answer(ticket, Err(ToolError::failed(format!("MailALM could not start the read: {e}"))));
+            }
+        }
         r
+    }
+
+    /// The answer of the call waiting for `ticket`, given with the MCP settings of now.
+    fn mcp_answer(&mut self, ticket: u64, result: Result<Value, ToolError>) {
+        let Some(i) = self.mcp.deferred.iter().position(|d| d.ticket() == ticket) else { return };
+        let d = self.mcp.deferred.swap_remove(i);
+        let (accounts, hidden) = (self.ws.accounts(), &self.settings.mcp_hidden);
+        d.answer(&mut self.mcp.journal, |a| visible_to_mcp(accounts, hidden, a), result);
     }
 
     /// An account told the outcome of a ticket: the call waiting for it is answered.
     pub(super) fn mcp_rule_done(&mut self, account: AccountId, ticket: u64, result: Result<RulesDone, String>) {
-        let Some(i) = self.mcp.deferred.iter().position(|d| d.ticket() == ticket) else { return };
-        let d = self.mcp.deferred.swap_remove(i);
-        let answer = crate::mcp::rule_answer(d.tool(), account, result);
-        d.answer(&mut self.mcp.journal, answer);
+        let Some(tool) = self.mcp.deferred.iter().find(|d| d.ticket() == ticket).map(Deferred::tool) else { return };
+        self.mcp_answer(ticket, crate::mcp::rule_answer(tool, account, result));
     }
 
     /// Starts listening (MCP access turned on).
@@ -130,6 +161,8 @@ impl MailApp {
 
     /// Stops listening; what waited for the user is declined.
     fn stop_mcp(&mut self) {
+        self.mcp.ticked.clear();
+        self.mcp.lines.clear();
         for p in std::mem::take(&mut self.mcp.pending) {
             p.decline(&mut self.mcp.journal);
         }
@@ -154,6 +187,11 @@ impl MailApp {
                 self.mcp.pending.push_back(p);
             }
         }
+        // Long reads done on their threads.
+        let done = std::mem::take(&mut *self.mcp.results.lock().unwrap_or_else(PoisonError::into_inner));
+        for (ticket, result) in done {
+            self.mcp_answer(ticket, result);
+        }
         // The agent stopped waiting: the dialog goes, nothing is done.
         let before = self.mcp.pending.len();
         let mut kept = VecDeque::new();
@@ -166,17 +204,19 @@ impl MailApp {
             }
         }
         self.mcp.pending = kept;
-        // An account that never answered (stopped, removed): the agent has been told already.
+        // An account that never answered (stopped, removed), or a read that never ended: the agent
+        // has been told already.
         let (stale, waiting): (Vec<Deferred>, Vec<Deferred>) = std::mem::take(&mut self.mcp.deferred).into_iter().partition(Deferred::is_stale);
         self.mcp.deferred = waiting;
         for d in stale {
-            d.abandon(&mut self.mcp.journal, "the account did not answer in time");
+            d.abandon(&mut self.mcp.journal, "the account or MailALM did not answer in time");
         }
         if !self.mcp.deferred.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_secs(5));
         }
         if self.mcp.pending.len() < before {
             self.mcp.ticked.clear();
+            self.mcp.lines.clear();
             self.say(tr("An agent stopped waiting for your answer: nothing was done."));
         }
         if !self.mcp.pending.is_empty() {
@@ -220,11 +260,12 @@ impl MailApp {
         let mut decision: Option<Decision> = None;
         match &call {
             Call::ProposeTriage(triage) => {
-                if self.mcp.ticked.len() != triage.proposals.len() {
+                // The lines are read from the cache once, not at every frame.
+                if self.mcp.ticked.len() != triage.proposals.len() || self.mcp.lines.len() != triage.proposals.len() {
                     self.mcp.ticked = vec![true; triage.proposals.len()];
+                    self.mcp.lines = self.triage_lines(triage);
                 }
-                let lines = self.triage_lines(triage);
-                let ticked = &mut self.mcp.ticked;
+                let (lines, ticked) = (&self.mcp.lines, &mut self.mcp.ticked);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
                     crate::icons::paint(ui.painter(), r, Icon::Tag, t::accent_text());
@@ -295,6 +336,7 @@ impl MailApp {
     fn decide(&mut self, decision: Decision) {
         let Some(p) = self.mcp.pending.pop_front() else { return };
         self.mcp.ticked.clear();
+        self.mcp.lines.clear();
         match decision {
             Decision::Decline => {
                 p.decline(&mut self.mcp.journal);
@@ -310,15 +352,17 @@ impl MailApp {
     }
 
     /// Each triage line: the message (from the cache: sender and subject), its actions, the
-    /// agent's reason.
+    /// agent's reason. Each folder's index is read once, however many of its messages are named.
     fn triage_lines(&self, triage: &ProposeTriage) -> Vec<(String, String, String)> {
-        let source = StoreSource { base: Settings::cache_dir() };
+        let source = StoreSource::new(Settings::cache_dir());
+        let mut indexes: HashMap<(u32, String), Vec<Summary>> = HashMap::new();
         triage
             .proposals
             .iter()
             .map(|p| {
                 let m = &p.message;
-                let summary = source.summaries(mailalm_model::AccountId(m.account), &m.folder).into_iter().find(|s| s.uid == m.uid);
+                let index = indexes.entry((m.account, m.folder.clone())).or_insert_with(|| source.summaries(AccountId(m.account), &m.folder));
+                let summary = index.iter().find(|s| s.uid == m.uid);
                 let message = match summary {
                     Some(s) => format!("{} — {} ({}, {})", s.from.display(), if s.subject.is_empty() { tr("(no subject)") } else { s.subject.as_str() }, m.folder, self.account_label(m.account)),
                     None => trf!("message {uid} in {folder} ({account}), not in MailALM's cache", uid = m.uid, folder = m.folder, account = self.account_label(m.account)),

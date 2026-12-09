@@ -30,7 +30,7 @@ pub mod server;
 pub mod types;
 pub mod wire;
 
-pub use adapter::{Backend, Call, Confirmed, Deferred, Later, PendingCall, dispatch, handle};
+pub use adapter::{Backend, Call, Confirmed, Deferred, Later, PendingCall, Reply, dispatch, handle};
 pub use catalog::{Kind, Tool};
 pub use client::{Client, ClientError};
 pub use journal::{Confirmation, Journal, JournalEntry, Outcome};

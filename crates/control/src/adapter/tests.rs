@@ -55,17 +55,21 @@ impl Backend for Fake {
         self.note("list_folders");
         Ok(FoldersAnswer { account: args.account, folders: vec![] })
     }
-    fn search(&mut self, _: &Search) -> Result<SearchAnswer, ToolError> {
+    fn search(&mut self, args: &Search) -> Result<Reply<SearchAnswer>, ToolError> {
         self.note("search");
-        Ok(SearchAnswer { external_content: External::new(vec![summary(1), summary(3), summary(2)]), truncated: false })
+        // A long search: done on a thread of the backend's own, answered later.
+        if args.query == "slow" {
+            return Ok(Reply::Later(Later { ticket: 7 }));
+        }
+        Ok(Reply::Now(SearchAnswer { external_content: External::new(vec![summary(1), summary(3), summary(2)]), truncated: false }))
     }
-    fn read_message(&mut self, _: &MessageArgs) -> Result<MessageAnswer, ToolError> {
+    fn read_message(&mut self, _: &MessageArgs) -> Result<Reply<MessageAnswer>, ToolError> {
         Err(ToolError::not_found("no such message"))
     }
-    fn read_thread(&mut self, _: &MessageArgs) -> Result<ThreadAnswer, ToolError> {
+    fn read_thread(&mut self, _: &MessageArgs) -> Result<Reply<ThreadAnswer>, ToolError> {
         Err(ToolError::not_found("no such message"))
     }
-    fn list_attachments(&mut self, _: &MessageArgs) -> Result<AttachmentsAnswer, ToolError> {
+    fn list_attachments(&mut self, _: &MessageArgs) -> Result<Reply<AttachmentsAnswer>, ToolError> {
         Err(ToolError::not_found("no such message"))
     }
     fn read_calendar(&mut self, _: &ReadCalendar) -> Result<CalendarAnswer, ToolError> {
@@ -377,7 +381,7 @@ fn rules_are_answered_once_the_server_has_answered() {
     let d = b.deferred.pop().unwrap();
     assert_eq!((d.ticket(), d.tool()), (6, Tool::ChangeRule));
     assert!(!d.is_stale());
-    d.answer(&mut j, Err(ToolError::failed("The rule could not be saved: Gmail refused the filter")));
+    d.answer(&mut j, |_| true, Err(ToolError::failed("The rule could not be saved: Gmail refused the filter")));
     let e = answer_of(&waiter).into_result().unwrap_err();
     assert!(e.message.contains("Gmail refused"), "{}", e.message);
     let line = j.entries().last().unwrap();
@@ -388,7 +392,7 @@ fn rules_are_answered_once_the_server_has_answered() {
     assert!(handle(&mut b, &mut j, incoming).is_none());
     let d = b.deferred.pop().unwrap();
     assert_eq!(d.ticket(), 5);
-    d.answer(&mut j, Ok(json!({"account": 2, "rules": []})));
+    d.answer(&mut j, |_| true, Ok(json!({"account": 2, "rules": []})));
     assert_eq!(answer_of(&waiter).into_result().unwrap()["account"], 2);
 
     // Given up: the agent hears that it may have been done.
@@ -418,4 +422,47 @@ fn dispatch_refuses_what_needs_a_confirmation() {
     // A provider's refusal comes through as it is.
     let call = Call::parse(Tool::AddCategory, sample(Tool::AddCategory)).unwrap();
     assert_eq!(dispatch(&mut b, &call).unwrap_err().code, ErrorCode::NotSupported);
+}
+
+#[test]
+fn a_late_answer_is_checked_against_the_setting_of_the_moment() {
+    let (mut b, mut j) = (Fake::default(), Journal::default());
+    // The rules of account 2, which the user hides while the server answers.
+    let (incoming, waiter) = request(Tool::ListRules, json!({"account": 2}));
+    assert!(handle(&mut b, &mut j, incoming).is_none());
+    b.deferred.pop().unwrap().answer(&mut j, |a| a == 1, Ok(json!({"account": 2, "rules": [{"id": "f1"}]})));
+    let e = answer_of(&waiter).into_result().unwrap_err();
+    assert_eq!(e.code, ErrorCode::AccountHidden, "{e}");
+    assert_eq!(j.entries().last().unwrap().outcome, Outcome::Error(ErrorCode::AccountHidden));
+
+    // A rule change was made all the same: the agent gets no answer, the journal says it was done.
+    let (incoming, waiter) = request(Tool::ChangeRule, sample(Tool::ChangeRule));
+    handle(&mut b, &mut j, incoming).unwrap().approve(&mut b, &mut j);
+    b.deferred.pop().unwrap().answer(&mut j, |a| a == 2, Ok(json!({"summary": "saved", "rules": []})));
+    let e = answer_of(&waiter).into_result().unwrap_err();
+    assert!(e.code == ErrorCode::AccountHidden && e.message.contains("server"), "{e}");
+    let line = j.entries().last().unwrap();
+    assert_eq!((line.outcome, line.confirmation), (Outcome::Ok, Confirmation::Given));
+}
+
+#[test]
+fn a_long_search_is_answered_later_without_accounts_hidden_meanwhile() {
+    let (mut b, mut j) = (Fake::default(), Journal::default());
+    let (incoming, waiter) = request(Tool::Search, json!({"query": "slow"}));
+    assert!(handle(&mut b, &mut j, incoming).is_none());
+    assert!(waiter.rx.try_recv().is_err(), "the agent waits for the backend's thread");
+    let d = b.deferred.pop().unwrap();
+    assert_eq!((d.ticket(), d.tool()), (7, Tool::Search));
+    let found = serde_json::to_value(SearchAnswer { external_content: External::new(vec![summary(1), summary(2)]), truncated: false }).unwrap();
+    // Account 2 was hidden while the search ran.
+    d.answer(&mut j, |a| a == 1, Ok(found));
+    let v = answer_of(&waiter).into_result().unwrap();
+    let accounts: Vec<u64> = v["external_content"]["data"].as_array().unwrap().iter().map(|m| m["message"]["account"].as_u64().unwrap()).collect();
+    assert_eq!(accounts, vec![1]);
+    assert_eq!(v["external_content"]["notice"], EXTERNAL_NOTICE);
+    let e = j.entries().last().unwrap();
+    assert_eq!((e.tool, e.outcome), (Tool::Search, Outcome::Ok));
+    // And dispatch cannot wait for it.
+    let call = Call::parse(Tool::Search, json!({"query": "slow"})).unwrap();
+    assert_eq!(dispatch(&mut b, &call).unwrap_err().code, ErrorCode::Failed);
 }
