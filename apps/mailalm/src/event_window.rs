@@ -71,6 +71,11 @@ enum Reminder {
     Kept(Vec<u32>),
 }
 
+/// The most periods between occurrences the repetition's choices take.
+const MAX_INTERVAL: u32 = 99;
+/// The most occurrences the repetition's choices take.
+const MAX_COUNT: u32 = 999;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Repeat {
     Never,
@@ -311,7 +316,17 @@ impl EventEditor {
         (ed.reminder, ed.extra_reminders) = reminders_of(&e.reminders, e.default_reminders);
         ed.repeat = match &e.recurrence {
             None => Repeat::Never,
-            Some(r) if r.by_day.is_empty() && r.by_month_day.is_empty() && r.by_month.is_empty() && r.by_set_pos.is_empty() && !matches!(r.until, Some(Until::At(_) | Until::Local(_))) => {
+            // A rule the choices can't hold whole (every 100 weeks, 2000 times) is kept
+            // as it is, not cut down to them on the next save (CAL-8).
+            Some(r)
+                if r.by_day.is_empty()
+                    && r.by_month_day.is_empty()
+                    && r.by_month.is_empty()
+                    && r.by_set_pos.is_empty()
+                    && !matches!(r.until, Some(Until::At(_) | Until::Local(_)))
+                    && r.interval <= MAX_INTERVAL
+                    && r.count.is_none_or(|n| (1..=MAX_COUNT).contains(&n)) =>
+            {
                 ed.interval = r.interval.max(1);
                 match (r.count, r.until) {
                     (Some(n), _) => {
@@ -453,13 +468,17 @@ impl EventEditor {
                 Repeat::Kept => self.original.as_ref().and_then(|o| o.recurrence.clone()),
                 Repeat::Every(freq) => {
                     let mut r = Recurrence::new(freq);
-                    r.interval = self.interval.clamp(1, 999);
+                    r.interval = self.interval.clamp(1, MAX_INTERVAL);
                     match self.repeat_end {
                         RepeatEnd::Never => {}
-                        RepeatEnd::After => r.count = Some(self.count.clamp(1, 999)),
+                        RepeatEnd::After => r.count = Some(self.count.clamp(1, MAX_COUNT)),
                         RepeatEnd::Until => r.until = Some(Until::Date(parse_date(&self.until).ok_or(tr("The last day of the repetition is not a date: write it as 2026-12-31."))?)),
                     }
-                    Some(r)
+                    // Unchanged, the series' own rule goes back whole (its WKST
+                    // and all), not one rebuilt from the choices (CAL-8).
+                    let own = self.original.as_ref().and_then(|o| o.recurrence.as_ref());
+                    let same = own.filter(|o| o.freq == r.freq && o.interval.max(1) == r.interval && o.count == r.count && o.until == r.until);
+                    Some(same.cloned().unwrap_or(r))
                 }
             };
         }
@@ -1258,7 +1277,7 @@ impl EventEditor {
                 row(ui, "", edit, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(tr("every"));
-                    ui.add(egui::DragValue::new(&mut self.interval).range(1..=99));
+                    ui.add(egui::DragValue::new(&mut self.interval).range(1..=MAX_INTERVAL));
                     let unit = match freq {
                         Freq::Daily => tr("day(s)"),
                         Freq::Weekly => tr("week(s)"),
@@ -1281,7 +1300,7 @@ impl EventEditor {
                         });
                     match self.repeat_end {
                         RepeatEnd::After => {
-                            ui.add(egui::DragValue::new(&mut self.count).range(1..=999));
+                            ui.add(egui::DragValue::new(&mut self.count).range(1..=MAX_COUNT));
                             ui.label(tr("times"));
                         }
                         RepeatEnd::Until => {
@@ -1791,6 +1810,31 @@ mod tests {
         let moved = opened.build("me@bell.net").expect("moved");
         assert_eq!((moved.start, moved.end), (series.start + 3600, series.end + 3600));
         assert!(EventEditor::edit(6, AccountId(1), &series, None, Vec::new()).occurrence.is_none());
+    }
+
+    /// A rule beyond the choices (every 120 weeks, 2000 times) is kept whole; one within them,
+    /// saved unchanged, keeps what the choices don't show (its WKST) (CAL-8).
+    #[test]
+    fn a_series_saved_unchanged_keeps_its_rule() {
+        let mut ed = EventEditor::new(7, &choice(), 1_795_600_800, false);
+        ed.zone = "UTC".into();
+        ed.start_date = "2026-01-14".into();
+        ed.start_time = "14:00".into();
+        ed.end_date = "2026-01-14".into();
+        ed.end_time = "15:00".into();
+        ed.repeat = Repeat::Every(Freq::Weekly);
+        let mut series = ed.build("me@bell.net").expect("a series");
+        for rule in ["FREQ=WEEKLY;INTERVAL=120", "FREQ=DAILY;COUNT=2000", "FREQ=WEEKLY;INTERVAL=2;COUNT=10;WKST=SU"] {
+            series.recurrence = Recurrence::parse(rule);
+            let mut opened = EventEditor::edit(8, AccountId(1), &series, None, Vec::new());
+            opened.zone = "UTC".into();
+            let saved = opened.build("me@bell.net").expect("saved");
+            assert_eq!(saved.recurrence, series.recurrence, "{rule}");
+        }
+        let mut opened = EventEditor::edit(9, AccountId(1), &series, None, Vec::new());
+        opened.zone = "UTC".into();
+        opened.count = 12;
+        assert_eq!(opened.build("me@bell.net").expect("saved").recurrence.map(|r| r.to_rrule()).as_deref(), Some("FREQ=WEEKLY;INTERVAL=2;COUNT=12"));
     }
 
     #[test]
