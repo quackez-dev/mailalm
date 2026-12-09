@@ -10,7 +10,7 @@
 use mailalm_mime::Outgoing;
 use mailalm_model::pim::ical::Method;
 use mailalm_model::pim::trust::{self, Refusal};
-use mailalm_model::pim::{BusyStatus, Calendar, Event as CalendarEvent, EventStatus, LOCAL, Remote, Response, Task, TaskList};
+use mailalm_model::pim::{Attendee, BusyStatus, Calendar, Event as CalendarEvent, EventStatus, LOCAL, Remote, Response, Task, TaskList};
 use mailalm_model::{FolderRole, Person};
 use mailalm_net::oauth::now_unix;
 use mailalm_store::Store;
@@ -36,8 +36,9 @@ fn changed_for_guests(a: &CalendarEvent, b: &CalendarEvent) -> bool {
 }
 
 /// Saves an event in the account's calendar: a new one gets a UID; a meeting gets the user as its
-/// organizer, and a higher sequence when its guests must hear of a change. Returns it as saved.
-fn save_event(store: &Store, mut e: CalendarEvent, me: &str) -> CalendarEvent {
+/// organizer, and a higher sequence when its guests must hear of a change. Returns it as saved,
+/// and the guests it had that it no longer has.
+fn save_event(store: &Store, mut e: CalendarEvent, me: &str) -> (CalendarEvent, Vec<Attendee>) {
     e.calendar = LOCAL.into();
     e.remote = Remote::default();
     if e.uid.is_empty() {
@@ -48,16 +49,19 @@ fn save_event(store: &Store, mut e: CalendarEvent, me: &str) -> CalendarEvent {
         e.organizer = Some(mailalm_model::pim::Attendee::new(me, ""));
         e.is_organizer = true;
     }
-    if let Some(old) = events.iter().find(|x| same_event(x, &e))
+    let old = events.iter().find(|x| same_event(x, &e)).cloned();
+    if let Some(old) = &old
         && e.is_meeting()
         && e.is_organizer
         && changed_for_guests(old, &e)
     {
         e.sequence = old.sequence.max(e.sequence).saturating_add(1);
     }
+    let organizer = e.organizer.as_ref().map(|o| o.email.clone()).unwrap_or_default();
+    let removed: Vec<Attendee> = old.map(|o| o.attendees.into_iter().filter(|a| e.attendee(&a.email).is_none() && !a.is(&organizer) && !a.is(me)).collect()).unwrap_or_default();
     upsert_event(&mut events, e.clone());
     let _ = store.save_events(LOCAL, &events);
-    e
+    (e, removed)
 }
 
 /// Removes an event (all of a series' occurrences kept apart too, when it is the series).
@@ -221,11 +225,20 @@ impl Worker {
                 return;
             }
             PimCommand::SaveEvent { event, notify } => {
-                let saved = save_event(&self.store, *event, &me.address);
+                let (saved, removed) = save_event(&self.store, *event, &me.address);
                 self.emit(calendars_event(&self.store, self.id));
                 if notify && saved.is_organizer && saved.is_meeting() {
                     let message = itip::request(&saved, &me, &*self.zones, now);
-                    self.send_meeting(message, "The invitation");
+                    // Every guest taken off: no invitation to send, only their cancellation.
+                    if message.is_some() || removed.is_empty() {
+                        self.send_meeting(message, "The invitation");
+                    }
+                    // The guests taken off hear the meeting is called off for them (CAL-10).
+                    if !removed.is_empty() {
+                        let gone = CalendarEvent { attendees: removed, ..saved.clone() };
+                        let message = itip::cancel(&gone, &me, &*self.zones, now);
+                        self.send_meeting(message, "The cancellation");
+                    }
                 }
             }
             PimCommand::DeleteEvent { event, notify } => {
@@ -308,8 +321,7 @@ impl Worker {
 mod tests {
     use super::*;
     use mailalm_model::AccountId;
-    use mailalm_model::pim::Attendee;
-
+    
     fn store(name: &str) -> (Store, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("mailalm-imap-pim-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -393,7 +405,7 @@ mod tests {
         assert!(s.events(LOCAL).is_empty());
 
         // A meeting the user organizes: a guest's answer is recorded.
-        let mine = save_event(&s, CalendarEvent { title: "Mix".into(), start: 10, end: 20, attendees: vec![Attendee::new("zoe@studio.example", "Zoe")], ..CalendarEvent::default() }, "me@videotron.ca");
+        let mine = save_event(&s, CalendarEvent { title: "Mix".into(), start: 10, end: 20, attendees: vec![Attendee::new("zoe@studio.example", "Zoe")], ..CalendarEvent::default() }, "me@videotron.ca").0;
         assert!(mine.is_organizer && mine.organizer.as_ref().is_some_and(|o| o.is("me@videotron.ca")));
         let mut answer = mine.clone();
         answer.attendees = vec![Attendee { response: Response::Accepted, ..Attendee::new("zoe@studio.example", "") }];
@@ -434,13 +446,18 @@ mod tests {
     #[test]
     fn a_meeting_changed_for_its_guests_gets_a_new_sequence() {
         let (s, dir) = store("sequence");
-        let first = save_event(&s, CalendarEvent { title: "Mix".into(), start: 10, end: 20, attendees: vec![Attendee::new("zoe@studio.example", "")], ..CalendarEvent::default() }, "me@videotron.ca");
+        let first = save_event(&s, CalendarEvent { title: "Mix".into(), start: 10, end: 20, attendees: vec![Attendee::new("zoe@studio.example", "")], ..CalendarEvent::default() }, "me@videotron.ca").0;
         assert_eq!(first.sequence, 0);
         assert!(first.uid.ends_with("@videotron.ca"));
-        let moved = save_event(&s, CalendarEvent { start: 30, end: 40, ..first.clone() }, "me@videotron.ca");
+        let moved = save_event(&s, CalendarEvent { start: 30, end: 40, ..first.clone() }, "me@videotron.ca").0;
         assert_eq!(moved.sequence, 1);
-        let same = save_event(&s, CalendarEvent { description: "notes".into(), ..moved.clone() }, "me@videotron.ca");
+        let same = save_event(&s, CalendarEvent { description: "notes".into(), ..moved.clone() }, "me@videotron.ca").0;
         assert_eq!(same.sequence, 1, "notes alone don't ask the guests again");
+        // A guest taken off is told apart (CAL-10).
+        let (fewer, removed) = save_event(&s, CalendarEvent { attendees: Vec::new(), ..same.clone() }, "me@videotron.ca");
+        assert_eq!(removed.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["zoe@studio.example"]);
+        assert!(fewer.attendees.is_empty());
+        assert!(save_event(&s, same.clone(), "me@videotron.ca").1.is_empty(), "none taken off");
         assert_eq!(s.events(LOCAL).len(), 1);
         assert!(delete_event(&s, &same).is_some());
         assert!(s.events(LOCAL).is_empty());
