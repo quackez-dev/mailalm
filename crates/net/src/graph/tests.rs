@@ -366,6 +366,9 @@ fn downloads_me_and_sending() {
         // Gone without a word once the message went: it may have been sent.
         vec![Vec::new()],
         vec![answer("403 Forbidden", r#"{"error":{"code":"ErrorAccessDenied","message":"Access is denied."}}"#)],
+        // Failing inside Graph or at its gateway once the message went: it may have been sent.
+        vec![answer("500 Internal Server Error", "")],
+        vec![answer("502 Bad Gateway", "")],
     ]);
     let (_, mut c) = client(&base);
     assert_eq!(c.download("M1").unwrap().as_deref(), Some(&mime[..]));
@@ -380,6 +383,8 @@ fn downloads_me_and_sending() {
     assert!(matches!(c.send_mime(mime), Err(NetError::Unconfirmed(_))));
     assert!(matches!(c.send_mime(b""), Err(NetError::Invalid(_))));
     assert!(matches!(c.me(), Err(NetError::Server(m)) if m == "HTTP 403: Access is denied."));
+    assert!(matches!(c.send_mime(mime), Err(NetError::Unconfirmed(m)) if m.contains("500")));
+    assert!(matches!(c.send_mime(mime), Err(NetError::Unconfirmed(m)) if m.contains("502")));
     assert_eq!(format!("{c:?}"), "GraphClient(<redacted>)");
 
     let seen = seen.join().unwrap();
@@ -428,4 +433,34 @@ fn drafts_are_made_from_mime() {
     assert!(seen[0].starts_with("POST /v1.0/me/messages HTTP/1.1\r\n") && seen[0].contains("Content-Type: text/plain\r\n"), "{}", seen[0]);
     assert!(seen[0].contains("Prefer: IdType=\"ImmutableId\"\r\n"), "{}", seen[0]);
     assert!(seen[0].ends_with(&crate::base64::encode(mime)), "{}", seen[0]);
+}
+
+/// A well-known folder Graph failed to find (not a 404) fails the folder list: never a list
+/// without its Inbox or Junk roles.
+#[test]
+fn folder_roles_not_read_fail_the_list() {
+    let (base, seen) = serve(vec![batch_reply(&[
+        (200, json!({"id": "IN"})),
+        (200, json!({"id": "DR"})),
+        (200, json!({"id": "SE"})),
+        (200, json!({"id": "DE"})),
+        (500, json!({"error": {"code": "InternalServerError", "message": "oops"}})),
+        (404, json!({"error": {"code": "ErrorFolderNotFound"}})),
+    ])]);
+    let (_, mut c) = client(&base);
+    assert!(matches!(c.folders(), Err(NetError::Protocol(m)) if m.contains("junkemail")));
+    assert_eq!(seen.join().unwrap().len(), 1, "the folders are not listed");
+}
+
+/// A listing longer than the pages followed is an error, not a list cut short.
+#[test]
+fn a_listing_too_long_is_an_error() {
+    let (base, _seen) = serve_with_links(|base| {
+        let page = |n: u32| ok(&json!({"value": [{"id": n}], "@odata.nextLink": format!("{base}/v1.0/me/contacts?$skip={n}")}));
+        vec![page(1), page(2), page(1), ok(&json!({"value": [{"id": 2}]}))]
+    });
+    let (graph, mut c) = client(&base);
+    let first = format!("{graph}/me/contacts");
+    assert!(matches!(c.pages(&first, 100, PREFER, 2), Err(NetError::TooLarge(_))));
+    assert_eq!(c.pages(&first, 100, PREFER, 2).unwrap().len(), 2, "two pages, the last one");
 }

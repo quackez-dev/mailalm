@@ -266,10 +266,10 @@ impl GraphClient {
         check(&resp).map_err(|e| self.hide(e))
     }
 
-    /// The contacts (the default folder), at most [`MAX_CONTACTS`]; one without a name or an
-    /// address is left out.
+    /// The contacts (the default folder), at most [`MAX_CONTACTS`], 1,000 a page (Graph's
+    /// largest); one without a name or an address is left out.
     pub fn contacts(&mut self) -> Result<Vec<Contact>> {
-        let url = format!("{}/me/contacts?$top=100&$select={CONTACT_FIELDS}", self.base);
+        let url = format!("{}/me/contacts?$top=1000&$select={CONTACT_FIELDS}", self.base);
         let items = self.all_with(&url, MAX_CONTACTS, PREFER_PIM)?;
         Ok(items.iter().filter_map(convert::contact_of).collect())
     }
