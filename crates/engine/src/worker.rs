@@ -52,7 +52,8 @@ const PREFETCH_OTHER: usize = 20;
 const PREFETCH_MAX_SIZE: u32 = 2 * 1024 * 1024;
 
 pub fn run(account: Account, start: Start) {
-    let Start { base, gate, commands, events, wake, zones } = start;
+    // An IMAP account has no reader (its one session keeps IDLE between syncs): no token shared.
+    let Start { base, gate, commands, events, wake, zones, access: _ } = start;
     let store = match Store::open_with(&base, account.id, gate) {
         Ok(s) => s,
         Err(e) => {
@@ -319,6 +320,8 @@ impl Worker {
             }
             Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
             Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
+            // Only a Gmail or Outlook account's reader downloads (none for IMAP).
+            Command::Downloaded(_) => {}
             Command::Stop => self.stop = true,
         }
     }

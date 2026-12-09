@@ -1,6 +1,7 @@
 //! What every kind of account does the same way with its cache: changes shown before the server
 //! has them, and the search.
 
+use mailalm_mime::{Parsed, Verifier};
 use mailalm_model::pim::ZoneRules;
 use mailalm_model::pim::ical::{self, Invitation};
 use mailalm_model::{AccountId, Change, DMARC_RULES, Folder, Query, SenderDmarc, Summary};
@@ -131,9 +132,14 @@ pub(crate) fn search_parsed(store: &Store, folders: &[Folder], q: &Query) -> Vec
 /// An attachment the user asked to review: decoded from the message in the cache (the reading
 /// pane opened it, so it is there) and looked at. Nothing else ever decodes an attachment.
 pub(crate) fn review(store: &Store, account: AccountId, folder: &str, uid: u32, index: usize) -> Event {
-    let result = match store.message(folder, uid) {
+    review_of(store.message(folder, uid).as_deref(), account, folder, uid, index)
+}
+
+/// [`review`], from the message's source (`None`: not in the cache).
+pub(crate) fn review_of(raw: Option<&[u8]>, account: AccountId, folder: &str, uid: u32, index: usize) -> Event {
+    let result = match raw {
         None => Err("This message is no longer in the cache: open it again, then review the attachment.".to_owned()),
-        Some(raw) => mailalm_mime::attachment(&raw, index).map(|data| {
+        Some(raw) => mailalm_mime::attachment(raw, index).map(|data| {
             let report = mailalm_safety::assess(&mailalm_safety::Input {
                 raw_name: &data.raw_name,
                 name: &data.info.name,
@@ -159,9 +165,14 @@ pub fn is_calendar_part(declared_type: &str, name: &str) -> bool {
 /// [`MAX_INVITATION`] bytes) and read as an invitation with MailALM's own iCalendar reader, which
 /// caps and cleans everything it keeps. Nothing else of the message is decoded.
 pub(crate) fn invitation(store: &Store, account: AccountId, folder: &str, uid: u32, index: usize, zones: &dyn ZoneRules) -> Event {
+    invitation_of(store.message(folder, uid).as_deref(), account, folder, uid, index, zones)
+}
+
+/// [`invitation`], from the message's source (`None`: not in the cache).
+pub(crate) fn invitation_of(raw: Option<&[u8]>, account: AccountId, folder: &str, uid: u32, index: usize, zones: &dyn ZoneRules) -> Event {
     let read = || -> Result<Box<Invitation>, String> {
-        let raw = store.message(folder, uid).ok_or("This message is no longer in the cache: open it again.")?;
-        let parsed = mailalm_mime::parse(&raw).ok_or("This message could not be read.")?;
+        let raw = raw.ok_or("This message is no longer in the cache: open it again.")?;
+        let parsed = mailalm_mime::parse(raw).ok_or("This message could not be read.")?;
         let info = parsed.attachments.get(index).ok_or("This part is no longer in the message.")?;
         if !is_calendar_part(&info.declared_type, &info.name) {
             return Err("This part of the message is not a calendar.".to_owned());
@@ -169,7 +180,7 @@ pub(crate) fn invitation(store: &Store, account: AccountId, folder: &str, uid: u
         if info.size > MAX_INVITATION {
             return Err(format!("The calendar in this message is larger than {} KB: MailALM does not read it.", MAX_INVITATION >> 10));
         }
-        let data = mailalm_mime::attachment(&raw, index)?;
+        let data = mailalm_mime::attachment(raw, index)?;
         let bytes = data.bytes.get(..MAX_INVITATION.min(data.bytes.len())).unwrap_or_default();
         let invitation = ical::parse(&String::from_utf8_lossy(bytes), zones);
         if invitation.events.is_empty() {
@@ -178,6 +189,36 @@ pub(crate) fn invitation(store: &Store, account: AccountId, folder: &str, uid: u
         Ok(Box::new(invitation))
     };
     Event::Invitation { account, folder: folder.to_owned(), uid, index, result: read() }
+}
+
+/// Keeps a message downloaded to be shown (by the account's reader, or its worker) in the cache,
+/// with its text for the search, and completes its summary (`verifier`: the account's
+/// provider): only while its number still names it there (`id`, the server's), and once. The
+/// folder's summaries when they changed, to show them. Only the worker calls it: the cache has
+/// one writer.
+pub(crate) fn keep_message(store: &Store, path: &str, uid: u32, id: &str, raw: &[u8], parsed: &Parsed, verifier: &Verifier) -> Option<Vec<Summary>> {
+    // Gone from the folder, or the folder numbered again, since it was asked for.
+    if !store.ids(path).iter().any(|(u, i)| *u == uid && i == id) || store.has_message(path, uid) {
+        return None;
+    }
+    store.save_message(path, uid, raw, &parsed.text).ok()?;
+    let mut summaries = store.summaries(path);
+    let s = summaries.iter_mut().find(|s| s.uid == uid)?;
+    mailalm_mime::complete_summary(s, parsed, verifier);
+    store.save_summaries(path, &summaries).ok()?;
+    Some(summaries)
+}
+
+/// Completes again, in a sync's own copy of a folder's summaries, those of the messages kept in
+/// the cache while it ran (`kept`: folder, number; [`keep_message`]): the sync saves its copy over
+/// the cache's, which it read before.
+pub(crate) fn complete_kept(store: &Store, path: &str, summaries: &mut [Summary], kept: &[(String, u32)], verifier: &Verifier) {
+    for (_, uid) in kept.iter().filter(|(p, _)| p == path) {
+        let Some(s) = summaries.iter_mut().find(|s| s.uid == *uid) else { continue };
+        if let Some(parsed) = store.message(path, *uid).and_then(|raw| mailalm_mime::parse(&raw)) {
+            mailalm_mime::complete_summary(s, &parsed, verifier);
+        }
+    }
 }
 
 pub(crate) fn sort_newest_first(s: &mut [Summary]) {

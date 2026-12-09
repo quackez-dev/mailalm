@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use mailalm_mime::{Outgoing, Verifier};
+use mailalm_mime::{Outgoing, Parsed, Verifier};
 use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole, SenderDmarc, Summary};
 use mailalm_net::NetError;
 use mailalm_net::gmail::{Batched, FilterAction, GmailClient, GmailMessage, History, HistoryChange, HistoryKind, LabelKind};
@@ -30,7 +30,8 @@ use crate::ids::Ids;
 use crate::local::{self, sort_newest_first};
 use crate::mail_worker::wait_until_due;
 use crate::pim_sync::{self, Memo};
-use crate::{Command, Event, Link, drafts, SenderCommand, SenderRule, SenderRuleKind, Start, Wake, Zones, find, later, rules, secrets, unsubscribe};
+use crate::reader::Access;
+use crate::{Command, Downloaded, Event, Link, drafts, SenderCommand, SenderRule, SenderRuleKind, Start, Wake, Zones, find, later, rules, secrets, unsubscribe};
 
 mod features;
 mod pim;
@@ -80,7 +81,7 @@ const SYSTEM: [(&str, &str, FolderRole); 11] = [
 ];
 
 pub fn run(account: Account, start: Start) {
-    let Start { base, gate, commands, events, wake, zones } = start;
+    let Start { base, gate, commands, events, wake, zones, access } = start;
     let store = match Store::open_with(&base, account.id, gate) {
         Ok(s) => s,
         Err(e) => {
@@ -100,6 +101,7 @@ pub fn run(account: Account, start: Start) {
         client: None,
         google: None,
         tokens: None,
+        access,
         folders: Vec::new(),
         viewed: None,
         refused: false,
@@ -110,6 +112,7 @@ pub fn run(account: Account, start: Start) {
         stale: Vec::new(),
         details: HashMap::new(),
         singly: false,
+        kept: Vec::new(),
         pim: Memo::default(),
         since: None,
     };
@@ -159,6 +162,9 @@ pub fn run(account: Account, start: Start) {
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        // No sync is under way now: what was kept in the cache during one is in its folder's
+        // summaries.
+        w.kept.clear();
         // Calendar and task changes made while a sync was running.
         if w.pim.dirty && !w.stop {
             pim_sync::flush(&mut w);
@@ -188,6 +194,8 @@ struct Gmail {
     /// Google Calendar, Tasks and People, on the same sign-in as the mail.
     google: Option<GoogleClient>,
     tokens: Option<Tokens>,
+    /// The access token, shared with the account's reader ([`crate::reader`]).
+    access: Access,
     folders: Vec<Folder>,
     viewed: Option<String>,
     /// Google refused the sign-in: no new attempt until `Reconnect`.
@@ -206,6 +214,10 @@ struct Gmail {
     /// Gmail refused a batch request, or answered one in a way MailALM can't read: header fields
     /// are read one message at a time until the next full sync.
     singly: bool,
+    /// The messages kept in the cache while a sync served the user (folder, number): the sync
+    /// completes their summaries again in its own copy before saving it
+    /// ([`local::complete_kept`]).
+    kept: Vec<(String, u32)>,
     /// The calendars' and tasks' sync (`pim_sync`).
     pim: Memo,
     /// The history read last, for the other folders with the same mark.
@@ -410,6 +422,7 @@ impl Gmail {
                 self.refused = false;
                 self.client = None;
                 self.tokens = None;
+                self.access.clear();
                 self.sync_all(commands);
                 pim_sync::sync(self, commands);
             }
@@ -424,6 +437,7 @@ impl Gmail {
             }
             Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
             Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
+            Command::Downloaded(d) => self.keep_downloaded(*d),
             Command::Stop => self.stop = true,
         }
     }
@@ -446,6 +460,7 @@ impl Gmail {
                     }
                 }
                 Command::Open { folder, uid } => self.open(&folder, uid),
+                Command::Downloaded(d) => self.keep_downloaded(*d),
                 Command::Attachment { folder, uid, index } => self.emit(local::review(&self.store, self.id, &folder, uid, index)),
                 Command::Search { id, query } => {
                     let hits = local::search(&self.store, &self.folders, &query, (self.name.as_str(), self.address.as_str()));
@@ -476,6 +491,7 @@ impl Gmail {
                 Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
                 Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 Command::Open { folder, uid } => self.open(&folder, uid),
+                Command::Downloaded(d) => self.keep_downloaded(*d),
                 // A sender's photo: a read too.
                 Command::Pim(p @ crate::PimCommand::ContactPhoto { .. }) => pim_sync::handle(self, p),
                 Command::Attachment { folder, uid, index } => self.emit(local::review(&self.store, self.id, &folder, uid, index)),
@@ -538,6 +554,7 @@ impl Gmail {
                         other_contacts: t.granted(pim::OTHER_CONTACTS_SCOPE),
                         directory: t.granted(pim::DIRECTORY_SCOPE),
                     };
+                    self.access.set(&t);
                     self.tokens = Some(t);
                     self.emit(grants);
                     if first {
@@ -549,12 +566,14 @@ impl Gmail {
                     self.refused = true;
                     self.client = None;
                     self.tokens = None;
+                    self.access.clear();
                     self.link(Link::SignInRefused, text);
                     return None;
                 }
                 Err(Refresh::Offline(text)) => {
                     self.client = None;
                     self.tokens = None;
+                    self.access.clear();
                     self.link(Link::Offline, text);
                     return None;
                 }
@@ -1067,6 +1086,8 @@ impl Gmail {
     /// numbers kept are those of the messages shown and of the changes waiting (which need them).
     fn save_folder(&self, path: &str, summaries: &mut Vec<Summary>, ids: &mut Ids) {
         local::overlay_pending(&self.store, path, summaries);
+        // A message kept in the cache meanwhile (opened): its summary completed in this copy too.
+        local::complete_kept(&self.store, path, summaries, &self.kept, &Verifier::Gmail);
         sort_newest_first(summaries);
         let mut keep: HashSet<u32> = summaries.iter().map(|s| s.uid).collect();
         for c in self.store.pending().iter().filter(|c| c.folder() == path) {
@@ -1127,19 +1148,21 @@ impl Gmail {
 
     // ---- Reading ----
 
+    /// Opens a message when the account's reader ([`crate::reader`]) can't: no token yet, or one
+    /// Google refused (signed in again here), or no reader.
     fn open(&mut self, path: &str, uid: u32) {
         let unavailable = |w: &Self, reason: String| {
             w.emit(Event::MessageUnavailable { account: w.id, folder: path.to_owned(), uid, reason });
         };
-        let raw = match self.store.message(path, uid) {
-            Some(raw) => raw,
+        let (raw, downloaded) = match self.store.message(path, uid) {
+            Some(raw) => (raw, None),
             None => {
                 let Some(id) = self.id_of(path, uid) else {
                     unavailable(self, "This message is no longer in the folder.".to_owned());
                     return;
                 };
                 match self.call(|c| c.download(&id)) {
-                    Ok(Some(raw)) => raw,
+                    Ok(Some(raw)) => (raw, Some(id)),
                     Ok(None) => {
                         unavailable(self, "This message is no longer on the server.".to_owned());
                         return;
@@ -1160,16 +1183,29 @@ impl Gmail {
             unavailable(self, "This message could not be read.".to_owned());
             return;
         };
-        if !self.store.has_message(path, uid) {
-            let _ = self.store.save_message(path, uid, &raw, &parsed.text);
-            let mut summaries = self.store.summaries(path);
-            if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
-                mailalm_mime::complete_summary(s, &parsed, &Verifier::Gmail);
-                let _ = self.store.save_summaries(path, &summaries);
-                self.emit(Event::Summaries { account: self.id, folder: path.to_owned(), summaries });
-            }
+        if let Some(id) = downloaded {
+            self.keep(path, uid, &id, &raw, &parsed);
         }
         self.emit(Event::Message { account: self.id, folder: path.to_owned(), uid, parsed: Box::new(parsed), html: drafts::html_of(&raw) });
+    }
+
+    /// Keeps a message downloaded to be shown in the cache and completes its summary
+    /// ([`local::keep_message`]); during a sync, noted for the sync's own copy of the folder.
+    fn keep(&mut self, path: &str, uid: u32, id: &str, raw: &[u8], parsed: &Parsed) {
+        if let Some(summaries) = local::keep_message(&self.store, path, uid, id, raw, parsed, &Verifier::Gmail) {
+            if self.serving {
+                self.kept.push((path.to_owned(), uid));
+            }
+            self.emit(Event::Summaries { account: self.id, folder: path.to_owned(), summaries });
+        }
+    }
+
+    /// A message the account's reader downloaded and showed ([`Command::Downloaded`]): kept as
+    /// one the worker downloaded.
+    fn keep_downloaded(&mut self, d: Downloaded) {
+        if let Some(parsed) = mailalm_mime::parse(&d.raw) {
+            self.keep(&d.folder, d.uid, &d.id, &d.raw, &parsed);
+        }
     }
 
     // ---- Changes ----

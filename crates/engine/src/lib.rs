@@ -2,7 +2,9 @@
 //!
 //! Each account has its own worker thread (IMAP, Outlook through Microsoft Graph, Gmail through its API), its own cache ([`mailalm_store::Store`]) and its own
 //! connection: one slow or failing account never holds up another (PLAN.md, section 4.3). The
-//! interface sends [`Command`]s and reads [`Event`]s; it never waits on the network.
+//! interface sends [`Command`]s and reads [`Event`]s; it never waits on the network. A Gmail or
+//! Outlook account also has a reader (`reader`): the messages opened, their attachments and
+//! invitations are read there, never behind a sync's request.
 //!
 //! A worker shows the cache first, then syncs with the server. Changes (read, flag, move, delete)
 //! are made in the cache at once and kept in order until the server has them, so they also work
@@ -28,8 +30,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -53,6 +55,7 @@ mod local;
 mod mail_worker;
 mod outlook;
 mod pim_sync;
+mod reader;
 mod rules;
 pub mod secrets;
 mod signin;
@@ -150,7 +153,27 @@ pub enum Command {
     /// Deletes a draft saved before (the message was sent, or discarded): what [`Event::Draft`]
     /// gave. One already gone counts as done.
     DeleteDraft(String),
+    /// A message the account's reader downloaded to show it: the worker keeps it in the cache and
+    /// completes its summary. Made by the engine only (the interface can't make a
+    /// [`Downloaded`]).
+    Downloaded(Box<Downloaded>),
     Stop,
+}
+
+/// A message the account's reader downloaded ([`Command::Downloaded`]): its folder, its number
+/// there, its id on the server (the worker keeps it only while the number still names it), its
+/// source. Its `Debug` leaves the source out.
+pub struct Downloaded {
+    pub(crate) folder: String,
+    pub(crate) uid: u32,
+    pub(crate) id: String,
+    pub(crate) raw: Vec<u8>,
+}
+
+impl std::fmt::Debug for Downloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Downloaded").field("folder", &self.folder).field("uid", &self.uid).field("bytes", &self.raw.len()).finish()
+    }
 }
 
 /// What is asked about an account's rules (C5). Every change ends with [`Event::Rules`].
@@ -407,6 +430,19 @@ struct WorkerHandle {
     /// Closed once the worker is stopped and ended (or given up on): its cache takes no write
     /// from it after that.
     gate: CacheGate,
+    /// Gmail and Outlook: what the account's reader is started with, the first time the user
+    /// reads a message.
+    seed: Option<reader::Seed>,
+    /// The reader, once started (`None`: it could not be: the worker reads).
+    reader: OnceLock<Option<Sender<reader::Read>>>,
+}
+
+impl WorkerHandle {
+    /// The account's reader, started now if it isn't yet; `None` for an IMAP account, or when it
+    /// could not be started.
+    fn reader(&self) -> Option<&Sender<reader::Read>> {
+        self.reader.get_or_init(|| self.seed.clone().and_then(reader::start)).as_ref()
+    }
 }
 
 /// A worker told to stop, maybe still ending what it was doing.
@@ -456,6 +492,9 @@ pub(crate) struct Start {
     pub(crate) events: Sender<Event>,
     pub(crate) wake: Wake,
     pub(crate) zones: Zones,
+    /// The access token the worker signs in with, shared with the account's reader (Gmail,
+    /// Outlook).
+    pub(crate) access: reader::Access,
 }
 
 impl Engine {
@@ -478,6 +517,7 @@ impl Engine {
         let before = self.halt(account.id);
         let (tx, rx) = mpsc::channel();
         let gate = CacheGate::new();
+        let access = reader::Access::default();
         let start = Start {
             base: self.base.clone(),
             gate: gate.clone(),
@@ -485,9 +525,26 @@ impl Engine {
             events: self.events_tx.clone(),
             wake: Arc::clone(&self.wake),
             zones: Arc::clone(&self.zones),
+            access: access.clone(),
         };
         let id = account.id;
         let provider = account.provider;
+        let api = match provider {
+            Provider::Gmail => Some(reader::Api::Gmail),
+            Provider::Outlook => Some(reader::Api::Graph),
+            Provider::Imap(_) => None,
+        };
+        let seed = api.map(|api| reader::Seed {
+            api,
+            account: id,
+            base: self.base.clone(),
+            gate: gate.clone(),
+            access,
+            worker: tx.clone(),
+            events: self.events_tx.clone(),
+            wake: Arc::clone(&self.wake),
+            zones: Arc::clone(&self.zones),
+        });
         let thread = std::thread::Builder::new()
             .name(format!("mailalm-account-{}", id.0))
             .spawn(move || {
@@ -504,7 +561,7 @@ impl Engine {
         if thread.is_none() {
             let _ = self.events_tx.send(Event::Error { account: id, text: "The account's worker could not be started.".to_owned() });
         }
-        self.workers.insert(id, WorkerHandle { commands: tx, thread, gate });
+        self.workers.insert(id, WorkerHandle { commands: tx, thread, gate, seed, reader: OnceLock::new() });
     }
 
     /// Tells an account's worker to stop: it answers what it will not do, ends what it is doing
@@ -526,9 +583,23 @@ impl Engine {
         self.workers.contains_key(&id)
     }
 
-    /// Sends a command to an account's worker. `false` if the account has none.
+    /// Sends a command to an account's worker. `false` if the account has none. What the user
+    /// reads (a message opened, an attachment reviewed, an invitation) goes to the account's
+    /// reader when it has one: never behind a sync's request.
     pub fn send(&self, id: AccountId, command: Command) -> bool {
-        self.workers.get(&id).is_some_and(|w| w.commands.send(command).is_ok())
+        let Some(w) = self.workers.get(&id) else { return false };
+        let command = match reader::Read::of(command) {
+            Ok(read) => match w.reader() {
+                Some(r) => match r.send(read) {
+                    Ok(()) => return true,
+                    // The reader ended: the worker reads.
+                    Err(mpsc::SendError(read)) => read.into_command(),
+                },
+                None => read.into_command(),
+            },
+            Err(other) => other,
+        };
+        w.commands.send(command).is_ok()
     }
 
     /// The events waiting, oldest first.
