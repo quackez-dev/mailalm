@@ -353,6 +353,9 @@ fn a_web_picture_is_fetched_plainly() {
     assert!(fetch_picture("cid:abc", 100).is_err());
     assert!(fetch_picture("https://user@x.example/p.png", 100).is_err(), "no credentials in an address");
     assert!(matches!(fetch_picture(&format!("https://x.example/{}", "a".repeat(5000)), 100), Err(NetError::Invalid(_))));
+    // Port 443 only, for a host a message chose: refused before any lookup or connection.
+    assert!(matches!(fetch_picture("https://x.example:8443/p.png", 100), Err(NetError::Invalid(_))));
+    assert!(matches!(one_click_unsubscribe("https://x.example:25/u"), Err(NetError::Invalid(_))));
 }
 
 /// A BIMI logo: one GET asking for SVG, nothing of the user's in it, capped at 32 KB.

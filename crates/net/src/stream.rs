@@ -1,11 +1,11 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/stream.rs. MIT OR Apache-2.0.
-// Changed: one strict TLS check for every connection (no certificate trusted by hand), IDLE's short read timeouts on the socket under TLS (`ReadTimeout`, a `&mut` trait), no "internet only" connections for web pictures; the STARTTLS check for early data is done by the IMAP client; a deadline for the connection, the handshake and what follows, checked before every read and write of the socket under TLS (MailALM's own).
+// Changed: one strict TLS check for every connection (no certificate trusted by hand), IDLE's short read timeouts on the socket under TLS (`ReadTimeout`, a `&mut` trait), no "internet only" connections for web pictures; the STARTTLS check for early data is done by the IMAP client; a deadline for the connection, the handshake and what follows, checked before every read and write of the socket under TLS, and connections to a host a message chose kept to addresses on the internet (MailALM's own).
 
 //! Connections: TCP with timeouts, wrapped in TLS checked against Mozilla's roots and the
 //! system's, less what the system distrusts ([`trust`]).
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -161,19 +161,73 @@ fn attempt_order(addrs: Vec<SocketAddr>, prefer_v4: bool) -> Vec<SocketAddr> {
     ranked.into_iter().map(|(_, _, a)| a).collect()
 }
 
-/// Open a TCP connection, trying each resolved address in turn, with read and write timeouts.
-pub(crate) fn tcp(host: &str, port: u16) -> Result<TcpStream> {
-    tcp_until(host, port, None)
+/// Whether an address is one on the internet, where a host a message chose may be: not this
+/// computer (loopback, unspecified), nor a private network (RFC 1918, unique local `fc00::/7`),
+/// nor a link's own (link-local), nor a carrier's (shared `100.64.0.0/10`, RFC 6598), nor
+/// multicast, broadcast or reserved; for IPv6, global unicast (`2000::/3`) only, less the IETF's
+/// protocol block (Teredo…). An IPv6 address that carries an IPv4 one (mapped, NAT64's
+/// `64:ff9b::/96`, 6to4) is judged by it. The documentation ranges (RFC 5737, RFC 3849) pass: no
+/// host has them.
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => public_v6(v6),
+    }
 }
 
-/// [`tcp`], given up at `deadline`: each address tried no longer than what is left.
-pub(crate) fn tcp_until(host: &str, port: u16, deadline: Option<Instant>) -> Result<TcpStream> {
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let local = a == 0 // this network, unspecified
+        || a == 10 // private
+        || a == 127 // loopback
+        || (a == 100 && (64..128).contains(&b)) // shared (carrier-grade NAT)
+        || (a == 169 && b == 254) // link-local
+        || (a == 172 && (16..32).contains(&b)) // private
+        || (a == 192 && b == 168) // private
+        || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+        || (a == 198 && (18..20).contains(&b)) // benchmarking
+        || a >= 224; // multicast, reserved, broadcast
+    !local
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    let v4 = |high: u16, low: u16| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low));
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return public_v4(mapped);
+    }
+    if s[..6] == [0x64_u16, 0xff9b, 0, 0, 0, 0] {
+        return public_v4(v4(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return public_v4(v4(s[1], s[2]));
+    }
+    (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] < 0x0200)
+}
+
+/// Open a TCP connection, trying each resolved address in turn, with read and write timeouts.
+pub(crate) fn tcp(host: &str, port: u16) -> Result<TcpStream> {
+    tcp_until(host, port, None, false)
+}
+
+/// [`tcp`], given up at `deadline`: each address tried no longer than what is left. With
+/// `public`, only the addresses on the internet are tried ([`public_ip`]): a name a message chose
+/// that resolves to this computer or its network is refused, the address it resolved to being
+/// the one connected to (no second lookup to change it).
+pub(crate) fn tcp_until(host: &str, port: u16, deadline: Option<Instant>, public: bool) -> Result<TcpStream> {
     // A name that doesn't resolve is almost always a mistyped or guessed server name.
     let addrs = (host, port).to_socket_addrs().map_err(|e| {
         NetError::Io(format!("no server called {host} could be found: check the server name, and that this computer is online ({e})"))
     })?;
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address"));
-    let found: Vec<SocketAddr> = addrs.take(64).collect();
+    let mut found: Vec<SocketAddr> = addrs.take(64).collect();
+    if public {
+        let all = found.len();
+        found.retain(|a| public_ip(a.ip()));
+        if all > 0 && found.is_empty() {
+            return Err(NetError::Invalid(format!("{host} is this computer or its network, where MailALM never goes for a message")));
+        }
+    }
     let candidates = attempt_order(found, V4_LEADS.load(Ordering::Relaxed));
     let mut v6_missed = false;
     let mut left = candidates.len();
@@ -283,6 +337,25 @@ mod tests {
         // Gone by when it is asked: no connection is tried.
         let past = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
-        assert!(matches!(tcp_until("127.0.0.1", 9, Some(past)), Err(NetError::Io(_))));
+        assert!(matches!(tcp_until("127.0.0.1", 9, Some(past), false), Err(NetError::Io(_))));
+    }
+
+    #[test]
+    fn only_addresses_on_the_internet_are_public() {
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        for local in [
+            "0.0.0.0", "127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "100.127.255.255",
+            "192.0.0.8", "198.18.0.1", "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "::192.168.1.1", "fe80::1", "fec0::1", "fc00::1",
+            "fd12:3456::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "64:ff9b:1::1", "2002:a00:1::", "2001::1", "100::1",
+        ] {
+            assert!(!public_ip(ip(local)), "{local}");
+        }
+        for public in ["192.0.2.1", "198.51.100.7", "203.0.113.9", "2001:db8::1", "::ffff:192.0.2.1", "64:ff9b::c000:201", "2002:c000:201::1"] {
+            assert!(public_ip(ip(public)), "{public}");
+        }
+        // Refused before anything is tried.
+        for host in ["127.0.0.1", "::1", "10.0.0.1", "169.254.169.254"] {
+            assert!(matches!(tcp_until(host, 443, None, true), Err(NetError::Invalid(_))), "{host}");
+        }
     }
 }

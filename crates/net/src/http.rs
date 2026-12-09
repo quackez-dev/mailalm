@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/http.rs. MIT OR Apache-2.0.
-// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on; a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused (MailALM's own); a deadline for each request, its connection and its whole answer (MailALM's own).
+// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on; a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused (MailALM's own); a deadline for each request, its connection and its whole answer, and a host a message chose reached only at an address on the internet, on port 443 (MailALM's own).
 
 //! A small blocking HTTP/1.1 client (RFC 9112) for the web services MailALM talks to: Microsoft's
 //! and Google's sign-in services (OAuth), Microsoft Graph and the Gmail API.
@@ -167,6 +167,11 @@ pub(crate) struct Request {
     /// The most the request may take, from opening its connection (when it opens one) to the
     /// end of its answer: [`API_TIME`] unless set.
     pub(crate) time: Duration,
+    /// The host is one a message or a sender chose (a picture's, a list's, a sender's site): it
+    /// is reached only on port 443, at an address on the internet ([`stream::public_ip`]: never
+    /// this computer or its network, whatever its name resolves to). False unless set (the
+    /// providers' own services).
+    pub(crate) public: bool,
 }
 
 impl std::fmt::Debug for Request {
@@ -178,7 +183,7 @@ impl std::fmt::Debug for Request {
 
 impl Request {
     pub(crate) fn new(method: &'static str, url: &str, max: usize) -> Request {
-        Request { method, url: url.into(), headers: Vec::new(), body: Vec::new(), max, keep_first: false, time: API_TIME }
+        Request { method, url: url.into(), headers: Vec::new(), body: Vec::new(), max, keep_first: false, time: API_TIME, public: false }
     }
 
     pub(crate) fn get(url: &str, max: usize) -> Request {
@@ -217,13 +222,17 @@ impl From<Failure> for NetError {
     }
 }
 
-/// A connection to `url`'s server, through TLS, open by `deadline`. Plain http only in tests, to
-/// this computer.
-fn connect(url: &Url, deadline: Option<Instant>) -> Result<Stream> {
+/// A connection to `url`'s server, through TLS, open by `deadline`; with `public` (a host a
+/// message chose: [`Request::public`]), only on port 443 and at an address on the internet. Plain
+/// http only in tests, to this computer.
+fn connect(url: &Url, deadline: Option<Instant>, public: bool) -> Result<Stream> {
     if !url.https {
         return plain(url);
     }
-    let sock = stream::tcp_until(&url.host, url.port, deadline)?;
+    if public && url.port != 443 {
+        return Err(NetError::Invalid("a host a message chose is reached on port 443 only".into()));
+    }
+    let sock = stream::tcp_until(&url.host, url.port, deadline, public)?;
     stream::tls_until(sock, &url.host, deadline)
 }
 
@@ -249,7 +258,7 @@ fn plain(url: &Url) -> Result<Stream> {
 pub(crate) fn send(req: &Request) -> Result<Response> {
     let url = checked(req)?;
     let deadline = deadline_of(req);
-    let mut conn = Conn::open_until(&url, deadline)?;
+    let mut conn = Conn::open_until(&url, deadline, req.public)?;
     Ok(conn.exchange(req, &url, false, deadline)?)
 }
 
@@ -265,12 +274,13 @@ pub(crate) struct Conn {
 impl Conn {
     #[cfg(test)]
     pub(crate) fn open(url: &Url) -> Result<Conn> {
-        Conn::open_until(url, None)
+        Conn::open_until(url, None, false)
     }
 
-    /// A connection to `url`'s server, open by `deadline` (its TLS handshake done).
-    fn open_until(url: &Url, deadline: Option<Instant>) -> Result<Conn> {
-        Ok(Conn { s: connect(url, deadline)?, url: url.clone(), closing: false })
+    /// A connection to `url`'s server, open by `deadline` (its TLS handshake done); `public`: as
+    /// [`Request::public`] says.
+    fn open_until(url: &Url, deadline: Option<Instant>, public: bool) -> Result<Conn> {
+        Ok(Conn { s: connect(url, deadline, public)?, url: url.clone(), closing: false })
     }
 
     /// Whether this connection reaches `u`'s server.
@@ -336,12 +346,12 @@ impl Agent {
         let reused = kept.is_some();
         let mut conn = match kept {
             Some(c) => c,
-            None => Conn::open_until(&url, deadline).map_err(Failure::unsent)?,
+            None => Conn::open_until(&url, deadline, req.public).map_err(Failure::unsent)?,
         };
         let answer = match conn.exchange(req, &url, true, deadline) {
             Err(f) if reused && again && f.stale => {
                 log::debug!("{}: the kept connection had been closed; sending again on a new one", url.host);
-                conn = Conn::open_until(&url, deadline).map_err(Failure::unsent)?;
+                conn = Conn::open_until(&url, deadline, req.public).map_err(Failure::unsent)?;
                 conn.exchange(req, &url, true, deadline)
             }
             other => other,
@@ -536,9 +546,10 @@ const MAX_ONE_CLICK_URL: usize = 2048;
 /// What goes out is that body and the usual headers, nothing else: no cookie (MailALM keeps none),
 /// no token, no address of the user's. The request goes on a connection of its own and is never
 /// sent again; a redirect is not followed (it is an answer: the error says to use the browser);
-/// the answer is read up to 64 KB and only its status kept. Plain `http://`, an IP address, and
-/// `localhost` or a `.local` name are refused before anything is sent (a message can't make
-/// MailALM post to a device of the local network). The status is returned when it is a success.
+/// the answer is read up to 64 KB and only its status kept. Plain `http://`, an IP address, a
+/// port other than 443, and `localhost` or a `.local` name are refused before anything is sent,
+/// as is a name that resolves to this computer or its network (a message can't make MailALM post
+/// to a device of the local network). The status is returned when it is a success.
 pub fn one_click_unsubscribe(url: &str) -> Result<u16> {
     if url.len() > MAX_ONE_CLICK_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(NetError::Invalid("not an unsubscribe address MailALM uses".into()));
@@ -550,7 +561,7 @@ pub fn one_click_unsubscribe(url: &str) -> Result<u16> {
     if !cfg!(test) && local_host(&u.host) {
         return Err(NetError::Invalid("a one-click unsubscription never goes to this computer or its network".into()));
     }
-    let req = Request { time: ONE_CLICK_TIME, ..Request::post(url, "application/x-www-form-urlencoded", ONE_CLICK_BODY.to_vec(), MAX_ONE_CLICK_ANSWER) };
+    let req = Request { time: ONE_CLICK_TIME, public: true, ..Request::post(url, "application/x-www-form-urlencoded", ONE_CLICK_BODY.to_vec(), MAX_ONE_CLICK_ANSWER) };
     let resp = send(&req)?;
     match resp.status {
         200..=299 => Ok(resp.status),
@@ -573,8 +584,9 @@ const MAX_PICTURE_URL: usize = 4096;
 /// `Accept`), nothing else: no cookie (MailALM keeps none), no `Referer`, no credentials, no
 /// address of the user's. On a connection of its own; a redirect is not followed (an error); only
 /// a `200` is taken; the body is read up to `max` bytes, more is [`NetError::TooLarge`]. Plain
-/// `http://`, an IP address, and `localhost` or a name of the local network are refused before
-/// anything is sent. What comes back is hostile: the caller checks its type from its content and
+/// `http://`, an IP address, a port other than 443, and `localhost` or a name of the local
+/// network are refused before anything is sent, as is a name that resolves to this computer or
+/// its network. What comes back is hostile: the caller checks its type from its content and
 /// decodes it with limits.
 pub fn fetch_picture(url: &str, max: usize) -> Result<Vec<u8>> {
     fetch_public(url, max, "image/png,image/jpeg,image/gif")
@@ -761,7 +773,7 @@ fn follow_within(url: &str, site: &str, max: usize, accept: &str, keep_first: bo
         if time.is_zero() {
             return Err(NetError::Io("the site took too long to answer".into()));
         }
-        let resp = send(&Request { keep_first, time, ..Request::get(&url, max) }.header("Accept", accept))?;
+        let resp = send(&Request { keep_first, time, public: true, ..Request::get(&url, max) }.header("Accept", accept))?;
         match resp.status {
             200 => return Ok(Some(resp.body)),
             301 | 302 | 303 | 307 | 308 => {
@@ -777,7 +789,8 @@ fn follow_within(url: &str, site: &str, max: usize, accept: &str, keep_first: bo
 
 /// A `GET` of a public `https://` address a message or a domain chose, with only the usual
 /// headers and `Accept`: refused before anything is sent when the address is long, holds spaces
-/// or controls, is plain http (outside tests), or names this computer or its network.
+/// or controls, is plain http (outside tests), names this computer or its network or resolves
+/// to it, or has a port other than 443.
 fn fetch_public(url: &str, max: usize, accept: &str) -> Result<Vec<u8>> {
     if url.len() > MAX_PICTURE_URL || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(NetError::Invalid("not a picture address MailALM fetches".into()));
@@ -789,7 +802,7 @@ fn fetch_public(url: &str, max: usize, accept: &str) -> Result<Vec<u8>> {
     if !cfg!(test) && local_host(&u.host) {
         return Err(NetError::Invalid("a picture is never fetched from this computer or its network".into()));
     }
-    let req = Request { time: PICTURE_TIME, ..Request::get(url, max) }.header("Accept", accept);
+    let req = Request { time: PICTURE_TIME, public: true, ..Request::get(url, max) }.header("Accept", accept);
     let resp = send(&req)?;
     match resp.status {
         200 => Ok(resp.body),
