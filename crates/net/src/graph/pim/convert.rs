@@ -338,6 +338,7 @@ pub(super) fn event_of(v: &Value, calendar: &str, zones: &dyn ZoneRules) -> Opti
         description,
         recurrence: if kind == "seriesMaster" { v.get("recurrence").and_then(rrule_of).and_then(|r| Recurrence::parse(&r)) } else { None },
         exdates: Vec::new(),
+        rdates: Vec::new(),
         series: if occurrence { v.get("seriesMasterId").and_then(Value::as_str).filter(|i| id_ok(i)).map(str::to_string) } else { None },
         recurrence_id,
         organizer: v.get("organizer").and_then(person),

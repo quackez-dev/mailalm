@@ -547,13 +547,15 @@ impl Reading {
             "DTEND" => self.end = time_of(l, &l.value, rules).map(|(t, _, _)| t),
             "DURATION" => self.duration = duration(&l.value),
             "RRULE" if self.e.recurrence.is_none() => self.e.recurrence = Recurrence::parse(&l.value),
-            "EXDATE" => {
+            "EXDATE" | "RDATE" => {
+                let dates = if l.name == "EXDATE" { &mut self.e.exdates } else { &mut self.e.rdates };
                 for v in l.value.split(',').take(MAX_DATES) {
-                    if self.e.exdates.len() >= MAX_DATES {
+                    if dates.len() >= MAX_DATES {
                         break;
                     }
+                    // A period (`RDATE;VALUE=PERIOD`) reads as no time and is left out.
                     if let Some((t, _, _)) = time_of(l, v, rules) {
-                        self.e.exdates.push(t);
+                        dates.push(t);
                     }
                 }
             }
@@ -783,11 +785,41 @@ impl Times<'_> {
 /// The zone a series is written in: its own (a Windows name as its IANA one), when the caller's
 /// rules know it and it isn't UTC.
 fn series_zone<'a>(e: &'a Event, zones: &dyn ZoneRules) -> Option<&'a str> {
-    if e.all_day || e.recurrence.is_none() {
+    if e.all_day || (e.recurrence.is_none() && e.rdates.is_empty()) {
         return None;
     }
     let name = iana_of_windows(&e.time_zone).unwrap_or(e.time_zone.as_str());
     (!name.trim().is_empty() && !is_utc_name(name) && zones.offset(name, e.start).is_some()).then_some(name)
+}
+
+/// How an event's times are written: dates for an all-day one, wall-clock times in its zone for
+/// a series ([`series_zone`]), else UTC.
+fn times_of<'a>(e: &'a Event, zones: &'a dyn ZoneRules) -> Times<'a> {
+    match series_zone(e, zones) {
+        _ if e.all_day => Times::Dates,
+        Some(zone) => Times::Zone(zone, zones),
+        None => Times::Utc,
+    }
+}
+
+/// A series' `EXDATE` and `RDATE` lines (one date each), written as its `DTSTART` is: what an
+/// invitation carries, and what Google Calendar keeps beside the rule in an event's `recurrence`.
+pub fn date_lines(e: &Event, zones: &dyn ZoneRules) -> Vec<String> {
+    let times = times_of(e, zones);
+    let taken = e.exdates.iter().take(MAX_DATES).map(|x| times.line("EXDATE", *x));
+    let added = e.rdates.iter().take(MAX_DATES).map(|x| times.line("RDATE", *x));
+    taken.chain(added).collect()
+}
+
+/// One `EXDATE` or `RDATE` line read alone (as Google Calendar gives them in an event's
+/// `recurrence`): its name (upper case) and its instants, a local time in its `TZID` else the
+/// viewer's zone, a date at midnight UTC; a period is left out. `None` for no line.
+pub fn read_dates(line: &str, zones: &dyn ZoneRules) -> Option<(String, Vec<i64>)> {
+    let l = parse_line(line.trim())?;
+    let file = FileZones::default();
+    let rules = Rules { outer: zones, file: &file };
+    let dates = l.value.split(',').take(MAX_DATES).filter_map(|v| time_of(&l, v, &rules).map(|(t, _, _)| t)).collect();
+    Some((l.name.clone(), dates))
 }
 
 /// The rule as it may be written with these times: `UNTIL` a date with dates, else an instant
@@ -883,11 +915,7 @@ fn uid_line(uid: &str) -> Option<String> {
 fn invitation_lines(e: &Event, status: EventStatus, zones: &dyn ZoneRules, now: i64) -> Option<Vec<String>> {
     let organizer = e.organizer.as_ref()?;
     let mut v = vec!["BEGIN:VEVENT".to_string(), uid_line(&e.uid)?, format!("DTSTAMP:{}", utc_stamp(now)), format!("SEQUENCE:{}", e.sequence)];
-    let times = match series_zone(e, zones) {
-        _ if e.all_day => Times::Dates,
-        Some(zone) => Times::Zone(zone, zones),
-        None => Times::Utc,
-    };
+    let times = times_of(e, zones);
     v.push(times.line("DTSTART", e.start));
     v.push(times.line("DTEND", e.end.max(e.start)));
     if let Some(r) = e.recurrence_id {
@@ -897,9 +925,9 @@ fn invitation_lines(e: &Event, status: EventStatus, zones: &dyn ZoneRules, now: 
         && e.recurrence_id.is_none()
     {
         v.push(format!("RRULE:{}", rule_for(r, times).to_rrule()));
-        for x in e.exdates.iter().take(MAX_DATES) {
-            v.push(times.line("EXDATE", *x));
-        }
+    }
+    if e.recurrence_id.is_none() {
+        v.extend(date_lines(e, zones));
     }
     v.push(format!("SUMMARY:{}", escape(&e.title)));
     if !e.location.is_empty() {

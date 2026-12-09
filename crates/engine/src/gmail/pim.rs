@@ -118,7 +118,8 @@ impl PimWorker for Gmail {
     }
 
     fn sync_calendar(&mut self, calendar: &Calendar, token: Option<&str>, (from, to): (i64, i64)) -> Result<CalendarSync, NetError> {
-        match self.gcall(|g| g.sync_events(&calendar.id, token)) {
+        let zones = Arc::clone(&self.zones);
+        match self.gcall(|g| g.sync_events(&calendar.id, token, &*zones)) {
             Ok(s) => Ok(CalendarSync::Delta { changed: s.changed, removed: s.removed, token: s.token }),
             // Too many events to keep them all: the window alone, each occurrence on its own.
             Err(NetError::TooLarge(_)) => self.events_in(calendar, from, to).map(CalendarSync::Window),
@@ -127,7 +128,8 @@ impl PimWorker for Gmail {
     }
 
     fn events_in(&mut self, calendar: &Calendar, from: i64, to: i64) -> Result<Vec<CalendarEvent>, NetError> {
-        self.gcall(|g| g.events(&calendar.id, from, to))
+        let zones = Arc::clone(&self.zones);
+        self.gcall(|g| g.events(&calendar.id, from, to, &*zones))
     }
 
     fn create_event(&mut self, event: &CalendarEvent) -> Result<CalendarEvent, NetError> {

@@ -95,7 +95,7 @@ fn calendars_and_events_are_read() {
     );
     assert_eq!((cals[0].color, cals[0].meetings.as_slice(), cals[0].default_reminders.as_slice()), (Some(mailalm_model::Rgb(0x9f, 0xe1, 0xe7)), &[MeetingProvider::Meet][..], &[30u32][..]));
 
-    let events = c.events("primary@gmail.example", at(2026, 11, 1, 0, 0), at(2027, 1, 1, 0, 0)).unwrap();
+    let events = c.events("primary@gmail.example", at(2026, 11, 1, 0, 0), at(2027, 1, 1, 0, 0), &November).unwrap();
     assert_eq!(events.iter().map(|e| e.remote.id.as_str()).collect::<Vec<_>>(), ["ev1", "ev2", "ev3_20261126T140000Z"]);
     let e = &events[0];
     assert_eq!((e.uid.as_str(), e.calendar.as_str(), e.remote.version.as_str()), ("ev1@google.com", "primary@gmail.example", "\"3181\""));
@@ -119,11 +119,11 @@ fn calendars_and_events_are_read() {
     assert_eq!((o.series.as_deref(), o.recurrence_id, o.is_organizer, o.my_response), (Some("ev3"), Some(at(2026, 11, 26, 14, 0)), true, None));
     assert_eq!((o.busy, o.online.as_ref().map(|m| m.provider)), (mailalm_model::pim::BusyStatus::OutOfOffice, Some(MeetingProvider::Meet)));
 
-    assert!(matches!(c.events("primary@gmail.example", at(2026, 11, 1, 0, 0), at(2026, 12, 1, 0, 0)), Err(NetError::Protocol(m)) if m.contains("token")));
+    assert!(matches!(c.events("primary@gmail.example", at(2026, 11, 1, 0, 0), at(2026, 12, 1, 0, 0), &November), Err(NetError::Protocol(m)) if m.contains("token")));
     let e = c.calendars().unwrap_err();
     assert!(matches!(&e, NetError::Auth(m) if m.contains("***") && !m.contains("tok-secret")), "{e}");
-    assert!(matches!(c.events("a b", 0, 10), Err(NetError::Invalid(_))));
-    assert!(matches!(c.events("primary", 10, 5), Err(NetError::Invalid(_))));
+    assert!(matches!(c.events("a b", 0, 10, &November), Err(NetError::Invalid(_))));
+    assert!(matches!(c.events("primary", 10, 5, &November), Err(NetError::Invalid(_))));
 
     let seen = seen.join().unwrap();
     assert_eq!(seen.len(), 6);
@@ -157,21 +157,22 @@ fn calendars_sync_by_token() {
         ok(&json!({"items": []})),
     ]);
     let mut c = GoogleClient::with_base(&base, "tok");
-    let sync = c.sync_events("primary", None).unwrap();
+    let sync = c.sync_events("primary", None, &November).unwrap();
     assert_eq!((sync.token.as_str(), sync.removed.as_slice()), ("sync/1+=", &["gone1".to_string()][..]));
     assert_eq!(sync.changed.len(), 2);
     let series = &sync.changed[0];
     assert_eq!(series.recurrence.as_ref().map(|r| r.by_day.clone()), Some(vec![(0, Weekday::Mo)]));
+    assert_eq!(series.exdates, [at(2026, 11, 9, 14, 0)]);
     let gone = &sync.changed[1];
     assert_eq!((gone.status, gone.series.as_deref(), gone.recurrence_id, gone.start), (EventStatus::Cancelled, Some("ser1"), Some(at(2026, 11, 16, 14, 0)), at(2026, 11, 16, 14, 0)));
-    // The series, its cancelled occurrence taken out.
+    // The series, the occurrence its EXDATE takes out and its cancelled one left out.
     let starts: Vec<i64> = mailalm_model::pim::occurrences(&sync.changed, at(2026, 11, 1, 0, 0), at(2026, 11, 24, 0, 0), &November).iter().map(|o| o.start).collect();
-    assert_eq!(starts, [at(2026, 11, 2, 14, 0), at(2026, 11, 9, 14, 0), at(2026, 11, 23, 14, 0)]);
+    assert_eq!(starts, [at(2026, 11, 2, 14, 0), at(2026, 11, 23, 14, 0)]);
 
-    let e = c.sync_events("primary", Some(&sync.token)).unwrap_err();
+    let e = c.sync_events("primary", Some(&sync.token), &November).unwrap_err();
     assert!(matches!(&e, NetError::Resync(m) if m.contains("410")) && !e.is_fatal(), "{e}");
-    assert!(matches!(c.sync_events("primary", None), Err(NetError::Protocol(m)) if m.contains("without its token")));
-    assert!(matches!(c.sync_events("primary", Some("bad token")), Err(NetError::Invalid(_))));
+    assert!(matches!(c.sync_events("primary", None, &November), Err(NetError::Protocol(m)) if m.contains("without its token")));
+    assert!(matches!(c.sync_events("primary", Some("bad token"), &November), Err(NetError::Invalid(_))));
 
     let seen = seen.join().unwrap();
     assert_eq!(seen.len(), 4);
@@ -191,9 +192,9 @@ fn working_places_are_left_out() {
         ok(&json!({"items": [office, google_event()], "nextSyncToken": "t1"})),
     ]);
     let mut c = GoogleClient::with_base(&base, "tok");
-    let window = c.events("primary", at(2026, 11, 23, 0, 0), at(2026, 11, 30, 0, 0)).unwrap();
+    let window = c.events("primary", at(2026, 11, 23, 0, 0), at(2026, 11, 30, 0, 0), &November).unwrap();
     assert_eq!(window.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Design review"]);
-    let sync = c.sync_events("primary", None).unwrap();
+    let sync = c.sync_events("primary", None, &November).unwrap();
     assert_eq!(sync.changed.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Design review"]);
     assert_eq!(sync.removed, ["wl1".to_string()]);
     assert_eq!(seen.join().unwrap().len(), 2);
@@ -250,18 +251,31 @@ fn events_are_written() {
     assert!(seen[2].starts_with("DELETE /calendar/v3/calendars/primary/events/ev1?sendUpdates=none "), "{}", seen[2]);
 }
 
+/// A series' occurrences taken out or added beside its rule go back with it, as Google read them
+/// (D-7).
+#[test]
+fn a_series_keeps_its_taken_out_and_added_dates() {
+    let e = Event { exdates: vec![at(2026, 12, 2, 14, 0)], rdates: vec![at(2026, 12, 3, 14, 0)], ..new_event() };
+    let sent = convert::event_json(&e, &November, true, "r1").unwrap();
+    assert_eq!(sent["recurrence"], json!(["RRULE:FREQ=WEEKLY;COUNT=4;BYDAY=WE", "EXDATE;TZID=America/Toronto:20261202T090000", "RDATE;TZID=America/Toronto:20261203T090000"]));
+    let mut v = google_event();
+    v["recurrence"] = sent["recurrence"].clone();
+    let back = convert::event_of(&v, "primary", &November).unwrap();
+    assert_eq!((back.exdates, back.rdates), (e.exdates, e.rdates));
+}
+
 /// The visibility and the guests' rights: Google's defaults when it leaves them out, as it says
 /// them otherwise, and written back the same (the rights by the organizer only).
 #[test]
 fn visibility_and_guest_rights_are_read_and_written() {
-    let e = convert::event_of(&google_event(), "primary").unwrap();
+    let e = convert::event_of(&google_event(), "primary", &November).unwrap();
     assert_eq!((e.visibility, e.guests_can), (Visibility::Default, GuestRights::default()));
     assert_eq!(GuestRights::default(), GuestRights { see_guests: true, invite: true, modify: false });
     let mut v = google_event();
     v["visibility"] = json!("private");
     v["guestsCanSeeOtherGuests"] = json!(false);
     v["guestsCanModify"] = json!(true);
-    let mut e = convert::event_of(&v, "primary").unwrap();
+    let mut e = convert::event_of(&v, "primary", &November).unwrap();
     assert_eq!(e.visibility, Visibility::Private);
     assert_eq!(e.guests_can, GuestRights { see_guests: false, invite: true, modify: true });
     assert!(!e.is_organizer, "Zoe organizes it");
@@ -275,7 +289,7 @@ fn visibility_and_guest_rights_are_read_and_written() {
         (Some("private"), Some(false), Some(true), Some(true))
     );
     v["visibility"] = json!("confidential");
-    assert_eq!(convert::event_of(&v, "primary").unwrap().visibility, Visibility::Confidential);
+    assert_eq!(convert::event_of(&v, "primary", &November).unwrap().visibility, Visibility::Confidential);
 }
 
 /// Answering patches the user's own guest entry alone; Google's API has no counter-proposal.

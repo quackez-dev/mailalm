@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/model/src/pim/ical/recurrence.rs. MIT OR Apache-2.0.
-// Changed: a structured rule (MailALM's `Recurrence`, serialized for the cache) instead of the RRULE text; daily, weekly, monthly and yearly rules only (no hourly, minutely or secondly ones, no BYHOUR, BYMINUTE, BYSECOND: such a rule is not read); no RDATE; time zones through a `ZoneRules` the caller gives (the model keeps no zone database); overrides matched by RECURRENCE-ID and the series' UID or provider id; no work counters.
+// Changed: a structured rule (MailALM's `Recurrence`, serialized for the cache) instead of the RRULE text; daily, weekly, monthly and yearly rules only (no hourly, minutely or secondly ones, no BYHOUR, BYMINUTE, BYSECOND: such a rule is not read); RDATE's dates added (no periods); time zones through a `ZoneRules` the caller gives (the model keeps no zone database); overrides matched by RECURRENCE-ID and the series' UID or provider id; no work counters.
 
 //! How a series repeats: a subset of iCalendar's `RRULE` (RFC 5545 §3.3.10), read, written, and
 //! expanded over a window.
@@ -549,10 +549,18 @@ impl Walk<'_> {
 
 /// Every start of `e` before `before`, from near `from` (a rule without `COUNT` is looked at from
 /// two periods before the window; with one, from its first start, which `COUNT` counts from): its
-/// own start alone without a rule. Occurrences taken out (`exdates`) are left out.
+/// own start alone without a rule. Occurrences added (`rdates`, which `COUNT` doesn't count) are
+/// in, in order; occurrences taken out (`exdates`) are left out.
 pub fn starts(e: &Event, from: i64, before: i64, zones: &dyn ZoneRules) -> Vec<i64> {
+    let added = |mut out: Vec<i64>| {
+        out.extend(e.rdates.iter().copied().filter(|r| *r < before));
+        out.sort_unstable();
+        out.dedup();
+        out.retain(|s| !e.exdates.contains(s));
+        out
+    };
     let Some(rule) = &e.recurrence else {
-        return if e.start < before && !e.exdates.contains(&e.start) { vec![e.start] } else { Vec::new() };
+        return added(if e.start < before { vec![e.start] } else { Vec::new() });
     };
     // An all-day series repeats on dates; a timed one at its wall-clock time in its zone.
     let local = |t: i64| if e.all_day { t } else { local_time(zones, &e.time_zone, t) };
@@ -589,8 +597,7 @@ pub fn starts(e: &Event, from: i64, before: i64, zones: &dyn ZoneRules) -> Vec<i
             }
         }
     }
-    walk.out.retain(|s| !e.exdates.contains(s));
-    walk.out
+    added(walk.out)
 }
 
 /// One occurrence of an event: which event (an index into the list given) and when.
@@ -631,7 +638,7 @@ pub fn occurrences(events: &[Event], from: i64, to: i64, zones: &dyn ZoneRules) 
         }
         let len = e.duration();
         let overlaps = |s: i64| s < to && s.saturating_add(len.max(1)) > from;
-        if e.recurrence_id.is_some() || e.recurrence.is_none() {
+        if e.recurrence_id.is_some() || (e.recurrence.is_none() && e.rdates.is_empty()) {
             if overlaps(e.start) && !e.exdates.contains(&e.start) {
                 out.push(Occurrence { event: i, start: e.start, end: e.start.saturating_add(len) });
             }
