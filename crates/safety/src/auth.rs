@@ -3,8 +3,14 @@
 //!
 //! Only the first such header is read: the one on top, added by the provider that received the
 //! message. Headers further down were written before, possibly by the sender, and prove nothing.
-//! A provider that adds none (some IMAP providers) leaves the sender's own, if any, on top: the
-//! dialog says which server claims the results (`checked_by`) when the header names it.
+//! The one on top is believed only when the account's own provider wrote it ([`Verifier`], R-1):
+//! a provider that adds none (some IMAP providers) leaves the sender's own, if any, on top, and
+//! mail imported or kept on this PC was checked by no provider of the user's. A header not
+//! believed gives no result at all, neither pass nor failure ([`Trust`]).
+
+use std::net::IpAddr;
+
+use crate::psl;
 
 /// The most of the header read.
 const MAX_HEADER: usize = 16 << 10;
@@ -17,6 +23,59 @@ const MAX_RESULTS: usize = 64;
 const MAX_DKIM_DOMAINS: usize = 8;
 /// The longest domain name (RFC 1035).
 const MAX_DOMAIN: usize = 253;
+
+/// Whose `Authentication-Results` header MailALM believes for an account's mail (the user's
+/// decisions on R-1): the one on top, and only when the account's own provider wrote it, as told
+/// by the server it names (its authserv-id, `checked_by`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verifier {
+    /// A Gmail account: a header naming `mx.google.com`.
+    Gmail,
+    /// An Outlook account (Microsoft Graph): a header naming no server (Outlook.com writes it so),
+    /// or a server in one of Microsoft's domains (`*.protection.outlook.com`…).
+    Microsoft,
+    /// An IMAP account: a header naming a server of the same organization (organizational domain,
+    /// by the Public Suffix List) as the account's IMAP server, whose host name this is.
+    Imap(String),
+    /// Nobody: mail imported, or kept on this PC (no account). No header is believed.
+    Nobody,
+}
+
+/// The organizational domains of Microsoft's mail servers, as a header written by Outlook may
+/// name them (`*.prod.outlook.com`, `*.protection.outlook.com`…).
+const MICROSOFT_DOMAINS: [&str; 3] = ["outlook.com", "office365.com", "microsoft.com"];
+
+impl Verifier {
+    /// How far a message's header on top is believed: `found`, the message has one; `checked_by`,
+    /// the server it names.
+    fn trust(&self, found: bool, checked_by: Option<&str>) -> Trust {
+        let by = checked_by.map(|b| b.trim_end_matches('.'));
+        let provider = match (self, by) {
+            (Verifier::Nobody, _) => return Trust::Imported,
+            (Verifier::Gmail, Some(id)) => id.eq_ignore_ascii_case("mx.google.com"),
+            (Verifier::Microsoft, None) => true,
+            (Verifier::Microsoft, Some(id)) => psl::organizational_domain(id).is_some_and(|d| MICROSOFT_DOMAINS.contains(&d.as_str())),
+            // A server named by its address has no organization.
+            (Verifier::Imap(host), Some(id)) => host.parse::<IpAddr>().is_err() && psl::same_organization(id, host),
+            (Verifier::Gmail | Verifier::Imap(_), None) => false,
+        };
+        if found && provider { Trust::Provider } else { Trust::NotProvider }
+    }
+}
+
+/// Whether a message's sender checks are believed (R-1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trust {
+    /// The header on top is the account's provider's: its results count.
+    Provider,
+    /// The account's provider left none MailALM recognizes on top: no header at all, or one
+    /// another server wrote (perhaps the sender). No result counts.
+    #[default]
+    NotProvider,
+    /// The message was checked by no provider of the user's: mail imported, or kept on this PC.
+    /// No result counts ("Not verified (imported)").
+    Imported,
+}
 
 /// A check's outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +122,9 @@ pub struct Authentication {
     pub found: bool,
     /// The server that wrote it (`mx.google.com`), when the header names it.
     pub checked_by: Option<String>,
+    /// Whether the results are believed ([`Verifier`]). When they are not, every check below is
+    /// missing: nothing passed, nothing failed.
+    pub trust: Trust,
     pub spf: Check,
     /// The domain SPF was checked for: the domain of its `smtp.mailfrom` (the envelope sender),
     /// lowercase, when the header says. Never `smtp.helo`: the server's name says nothing of
@@ -85,6 +147,7 @@ impl Default for Authentication {
         Authentication {
             found: false,
             checked_by: None,
+            trust: Trust::default(),
             spf: Check::missing(),
             spf_domain: None,
             dkim: Check::missing(),
@@ -118,9 +181,10 @@ pub struct DmarcAlert {
 /// another domain proves nothing about this sender, and gives no alert.
 ///
 /// A failure reported for exactly the From address's domain alerts even when that domain has no
-/// dot (`localhost`): an alert too many is safer than one missed.
+/// dot (`localhost`): an alert too many is safer than one missed. Results not believed
+/// ([`Trust`]) never alert.
 pub fn dmarc_alert(auth: &Authentication, from_address: &str) -> Option<DmarcAlert> {
-    if auth.dmarc.verdict != Verdict::Fail {
+    if auth.trust != Trust::Provider || auth.dmarc.verdict != Verdict::Fail {
         return None;
     }
     let domain = from_domain(from_address);
@@ -146,6 +210,9 @@ pub enum SenderCheck {
     Failed,
     /// Anything else: no result, another domain's, a neutral one.
     Unknown,
+    /// Not verified: the results are not believed ([`Trust`]), not being the account's
+    /// provider's, or the message being kept on this PC. Nothing is known of the sender.
+    NotVerified,
 }
 
 /// What the provider's sender checks say of the sender of a message from `from_address`. The
@@ -168,15 +235,18 @@ pub enum SenderCheck {
 ///   Gmail's (`arc=pass (… dmarc=pass …)`) are dropped before reading.
 /// - **Unknown** otherwise: a pass for an unrelated domain, a failure for another domain,
 ///   nothing aligned.
+/// - **NotVerified**, before anything else, when the results are not believed ([`Trust`]).
 ///
-/// "Aligned" is DMARC's relaxed alignment, without a Public Suffix List: the two domains,
-/// lowercase and without a final dot, are equal, or one ends with `.` and the other; and the
-/// shorter must hold a dot and no empty label, so a bare `com` or `uk` never aligns anything.
-/// "A parent of" is the same, the reported domain being the shorter. Without a public suffix list,
-/// a pass for `co.uk` would align `a.co.uk` and `b.co.uk`: a theoretical gap, acceptable because
-/// the header read is the receiving provider's own (`mx.google.com`), which reports the domain it
-/// checked, not a value the sender chose.
+/// "Aligned" is DMARC's relaxed alignment (RFC 7489, section 3.1): the two domains have the same
+/// organizational domain, by the Public Suffix List ([`crate::psl`]), so `mail.bbc.co.uk` aligns
+/// with `bbc.co.uk` but `a.co.uk` never with `b.co.uk`, nor `shop1.myshopify.com` with
+/// `shop2.myshopify.com`; a public suffix (`com`, `co.uk`) aligns with nothing. "A parent of" is
+/// the From address's domain or a parent of it, in the same organization: a result reported for a
+/// public suffix is about nobody's domain.
 pub fn sender_dmarc(auth: &Authentication, from_address: &str) -> SenderCheck {
+    if auth.trust != Trust::Provider {
+        return SenderCheck::NotVerified;
+    }
     if dmarc_alert(auth, from_address).is_some() {
         return SenderCheck::Failed;
     }
@@ -202,33 +272,45 @@ fn from_domain(address: &str) -> String {
     address.trim().rsplit_once('@').map(|(_, d)| d.trim_end_matches('>').trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default()
 }
 
-/// Whether `parent` is `child` or a parent domain of it (`example.com` of `news.example.com`).
-/// Compared lowercase, without a final dot. `parent` must hold a dot and no empty label: a bare
-/// suffix (`com`) is never anyone's domain.
+/// Whether `parent` is `child` or a parent domain of it (`example.com` of `news.example.com`),
+/// within the same organization (by the Public Suffix List): a public suffix (`com`, `co.uk`) is
+/// never anyone's domain. Compared lowercase, without a final dot.
 fn same_or_parent(parent: &str, child: &str) -> bool {
     let parent = parent.trim().trim_end_matches('.').to_ascii_lowercase();
     let child = child.trim().trim_end_matches('.').to_ascii_lowercase();
-    if !parent.contains('.') || parent.split('.').any(str::is_empty) {
-        return false;
-    }
-    child == parent || child.strip_suffix(parent.as_str()).is_some_and(|rest| rest.ends_with('.'))
+    let parent_of = child == parent || child.strip_suffix(parent.as_str()).is_some_and(|rest| rest.ends_with('.'));
+    parent_of && psl::same_organization(&parent, &child)
 }
 
-/// DMARC's relaxed alignment of two domains (see [`sender_dmarc`]): one is the other or a parent
-/// of it.
+/// DMARC's relaxed alignment of two domains (see [`sender_dmarc`]): the same organizational
+/// domain.
 fn aligned(a: &str, b: &str) -> bool {
-    same_or_parent(a, b) || same_or_parent(b, a)
+    psl::same_organization(a, b)
 }
 
-/// Reads the value of the message's first `Authentication-Results` header (`None`: it has none).
+/// The sender checks of a message of an account whose mail `verifier` checks, from the value of
+/// the message's first `Authentication-Results` header (`None`: it has none). Believed only when
+/// the account's provider wrote it: otherwise only `found`, `checked_by` and `trust` are said,
+/// every check missing (R-1).
 ///
 /// DKIM passes when any signature passes (the domains of all those that pass are kept); SPF and
 /// DMARC take the first result.
-pub fn authentication(header: Option<&str>) -> Authentication {
+pub fn authentication(header: Option<&str>, verifier: &Verifier) -> Authentication {
+    let read = parse(header);
+    let trust = verifier.trust(read.found, read.checked_by.as_deref());
+    if trust == Trust::Provider {
+        return read;
+    }
+    Authentication { found: read.found, checked_by: read.checked_by, trust, ..Authentication::default() }
+}
+
+/// The results of a header as written, believed (`trust` is [`Trust::Provider`] when there is a
+/// header): [`authentication`] decides whether they count.
+pub(crate) fn parse(header: Option<&str>) -> Authentication {
     let Some(header) = header.filter(|h| !h.trim().is_empty()) else { return Authentication::default() };
     let value: String = header.chars().take(MAX_HEADER).collect();
     let parts = split_results(&without_comments(&value));
-    let mut a = Authentication { found: true, ..Authentication::default() };
+    let mut a = Authentication { found: true, trust: Trust::Provider, ..Authentication::default() };
     let mut results = parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).peekable();
     // The first part names the server, unless it already is a result (Outlook.com writes none).
     if let Some(first) = results.peek()
@@ -242,7 +324,7 @@ pub fn authentication(header: Option<&str>) -> Authentication {
         results.next();
     }
     for part in results.take(MAX_RESULTS) {
-        let Some(token) = part.split_whitespace().next() else { continue };
+        let Some(token) = words(part).into_iter().next() else { continue };
         let Some((method, result)) = token.split_once('=') else { continue };
         let method = method.split('/').next().unwrap_or("").trim().to_ascii_lowercase();
         let check = Check::of(result.trim().trim_matches('"'));
@@ -283,35 +365,95 @@ fn dkim_domain(part: &str) -> Option<String> {
     }
 }
 
+/// The words of a result (`dkim=pass header.i="a b"@x.example`), split on whitespace outside
+/// quoted strings (RFC 8601: a property's value is a token, a quoted string, or an address whose
+/// local part may be one), backslash escapes followed inside them. A space in quotes never starts
+/// another property: `header.i="a header.d=bank.example b"@evil.example` is one word, whose
+/// domain is `evil.example` (MSG-6).
+fn words(part: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in part.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c.is_whitespace() && !quoted {
+            if let Some(s) = start.take() {
+                out.extend(part.get(s..i));
+            }
+            continue;
+        }
+        if start.is_none() {
+            start = Some(i);
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        out.extend(part.get(s..));
+    }
+    out
+}
+
 /// A result's property as written (`smtp.mailfrom="a+b=c@x.example"`), uncut: the first one of
 /// that name.
 fn raw_property<'a>(part: &'a str, name: &str) -> Option<&'a str> {
-    part.split_whitespace().skip(1).find_map(|t| {
+    words(part).into_iter().skip(1).find_map(|t| {
         let (k, v) = t.split_once('=')?;
         k.eq_ignore_ascii_case(name).then_some(v)
     })
 }
 
-/// The domain of an address or domain property (`"a+b=c@x.example"`, `@x.example`,
-/// `x.example`): what follows the last `@`, without quotes, lowercase, without a final dot.
-/// `None` unless it is only a domain's characters. A quoted local part with a space in it is cut
-/// by the split on whitespace (`"a.bank.example @x"@evil.example` gives `"a.bank.example`): an odd
-/// count of quotes says so, and nothing is guessed from such a piece. Only one quote is taken off
-/// each end, so a piece like `""bank.example` is not read as a domain either.
+/// The domain of an address or domain property (`"a+b=c@x.example"`, `"a b"@x.example`,
+/// `@x.example`, `x.example`), lowercase, without a final dot: what follows the last `@` (of the
+/// quoted string, when the whole value is one), or the value itself. `None` unless it is only a
+/// domain's characters. A quote anywhere but around a local part or the whole value
+/// (`""bank.example`, `a"b"@x.example`) makes it no domain at all.
 fn address_domain(value: &str) -> Option<String> {
-    if !value.matches('"').count().is_multiple_of(2) {
-        return None;
-    }
-    let domain = value.rsplit_once('@').map_or(value, |(_, d)| d);
-    let domain = domain.strip_prefix('"').unwrap_or(domain);
-    let domain = domain.strip_suffix('"').unwrap_or(domain).trim_end_matches('.');
+    let domain = match value.strip_prefix('"') {
+        Some(rest) => {
+            let end = closing_quote(rest)?;
+            let inside = rest.get(..end)?;
+            let after = rest.get(end + 1..)?;
+            match after.strip_prefix('@') {
+                Some(d) => d,
+                None if after.is_empty() => inside.rsplit_once('@').map_or(inside, |(_, d)| d),
+                None => return None,
+            }
+        }
+        None if value.contains('"') => return None,
+        None => value.rsplit_once('@').map_or(value, |(_, d)| d),
+    };
+    let domain = domain.trim_end_matches('.');
     let ok = !domain.is_empty() && domain.len() <= MAX_DOMAIN && domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
     ok.then(|| domain.to_ascii_lowercase())
 }
 
+/// Where a quoted string ends: the byte index, in `s` (what follows its opening quote), of its
+/// closing quote, backslash escapes skipped. `None` when it doesn't end.
+fn closing_quote(s: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            return Some(i);
+        }
+    }
+    None
+}
+
 /// A result's property (`header.from=example.com`), its value cut to a domain's characters.
 fn property(part: &str, name: &str) -> Option<String> {
-    part.split_whitespace().skip(1).find_map(|t| {
+    words(part).into_iter().skip(1).find_map(|t| {
         let (k, v) = t.split_once('=')?;
         if !k.eq_ignore_ascii_case(name) {
             return None;
@@ -361,13 +503,23 @@ fn without_comments(s: &str) -> String {
     out
 }
 
-/// The parts between semicolons outside quoted strings.
+/// The parts between semicolons outside quoted strings (backslash escapes followed inside them).
 fn split_results(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
+    let mut escaped = false;
     for c in s.chars() {
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
+        }
         match c {
+            '\\' if quoted => {
+                escaped = true;
+                cur.push(c);
+            }
             '"' => {
                 quoted = !quoted;
                 cur.push(c);

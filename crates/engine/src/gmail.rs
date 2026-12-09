@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use mailalm_mime::Outgoing;
+use mailalm_mime::{Outgoing, Verifier};
 use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole, SenderDmarc, Summary};
 use mailalm_net::NetError;
 use mailalm_net::gmail::{FilterAction, GmailClient, History, HistoryChange, HistoryKind, LabelKind};
@@ -868,7 +868,7 @@ impl Gmail {
     /// the user asks for served after every read. Whether none is left without it.
     fn read_dmarc(&mut self, folder: &Folder, summaries: &mut Vec<Summary>, ids: &mut Ids, commands: &Receiver<Command>) -> bool {
         let path = folder.path.clone();
-        local::dmarc_from_cache(&self.store, &path, summaries);
+        local::dmarc_from_cache(&self.store, &path, summaries, &Verifier::Gmail);
         let wanted = local::dmarc_unchecked(summaries);
         if wanted.is_empty() {
             return true;
@@ -1025,7 +1025,7 @@ impl Gmail {
             let _ = self.store.save_message(path, uid, &raw, &parsed.text);
             let mut summaries = self.store.summaries(path);
             if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
-                mailalm_mime::complete_summary(s, &parsed);
+                mailalm_mime::complete_summary(s, &parsed, &Verifier::Gmail);
                 let _ = self.store.save_summaries(path, &summaries);
                 self.emit(Event::Summaries { account: self.id, folder: path.to_owned(), summaries });
             }

@@ -266,6 +266,12 @@ impl Worker {
         self.emit(Event::Error { account: self.id, text: text.into() });
     }
 
+    /// Whose sender checks are believed for this account's mail: a server of its IMAP server's
+    /// organization (R-1).
+    fn verifier(&self) -> mailalm_mime::Verifier {
+        mailalm_mime::verifier_of(Some(&self.account))
+    }
+
     /// Shows what the cache has, before any network.
     fn show_cache(&mut self) {
         self.folders = self.store.folders();
@@ -704,6 +710,7 @@ impl Worker {
         local::overlay_pending(&self.store, &path, &mut summaries);
 
         // New messages, newest first, by batches shown as they come.
+        let verifier = self.verifier();
         let mut new: Vec<u32> = server.iter().copied().filter(|u| !known.contains(u)).collect();
         new.sort_unstable_by(|a, b| b.cmp(a));
         let total_new = new.len();
@@ -716,7 +723,7 @@ impl Worker {
                 Ok(fetched) => {
                     for f in fetched {
                         let flags = Flags::from_imap(f.flags.iter().map(String::as_str));
-                        summaries.push(mailalm_mime::summary_from_header(f.uid, &f.header, flags, f.size, f.internal_date));
+                        summaries.push(mailalm_mime::summary_from_header(f.uid, &f.header, flags, f.size, f.internal_date, &verifier));
                     }
                 }
                 Err(e) => {
@@ -765,7 +772,8 @@ impl Worker {
     /// the cache when the message is in it, else from the server (their header read again, at
     /// most [`MAX_DMARC_READS`] per sync).
     fn read_dmarc(&mut self, path: &str, summaries: &mut Vec<Summary>, commands: &Receiver<Command>) {
-        local::dmarc_from_cache(&self.store, path, summaries);
+        let verifier = self.verifier();
+        local::dmarc_from_cache(&self.store, path, summaries, &verifier);
         let mut wanted = local::dmarc_unchecked(summaries);
         wanted.truncate(MAX_DMARC_READS);
         for batch in wanted.chunks(HEADER_BATCH) {
@@ -774,7 +782,7 @@ impl Worker {
                 Err(_) => return,
             };
             let mut read: HashMap<u32, SenderDmarc> =
-                fetched.iter().map(|f| (f.uid, mailalm_mime::summary_from_header(f.uid, &f.header, Flags::default(), f.size, None).dmarc)).collect();
+                fetched.iter().map(|f| (f.uid, mailalm_mime::summary_from_header(f.uid, &f.header, Flags::default(), f.size, None, &verifier).dmarc)).collect();
             // One the server didn't give back is looked at all the same (it leaves at the next sync).
             for uid in batch {
                 read.entry(*uid).or_insert(SenderDmarc::Unknown);
@@ -818,13 +826,14 @@ impl Worker {
             return;
         }
         let mut changed = false;
+        let verifier = self.verifier();
         for uid in wanted {
             match self.in_folder(&path, |s| s.fetch_message(uid)) {
                 Ok(Some(raw)) => {
                     if let Some(parsed) = mailalm_mime::parse(&raw) {
                         let _ = self.store.save_message(&path, uid, &raw, &parsed.text);
                         if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
-                            mailalm_mime::complete_summary(s, &parsed);
+                            mailalm_mime::complete_summary(s, &parsed, &verifier);
                             changed = true;
                         }
                     }
@@ -882,7 +891,7 @@ impl Worker {
             let _ = self.store.save_message(path, uid, &raw, &parsed.text);
             let mut summaries = self.store.summaries(path);
             if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
-                mailalm_mime::complete_summary(s, &parsed);
+                mailalm_mime::complete_summary(s, &parsed, &self.verifier());
                 let _ = self.store.save_summaries(path, &summaries);
                 self.emit(Event::Summaries { account: self.id, folder: path.to_owned(), summaries });
             }

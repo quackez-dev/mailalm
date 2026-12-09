@@ -429,7 +429,8 @@ impl MailApp {
                 Outcome::Message { key, parsed, html } => {
                     // Its DMARC result: whether its sender's picture may show, and whether its
                     // domain's logo may be looked up.
-                    self.senders.message_read(&key, parsed.authentication_results.as_deref(), &parsed.from.address);
+                    let (auth, _) = self.sender_checks(key.account, &parsed);
+                    self.senders.message_read(&key, &auth, &parsed.from.address, parsed.several_senders);
                     self.window_message(&key, &parsed, html.as_deref());
                     if let Some(r) = &mut self.reading
                         && r.key == key

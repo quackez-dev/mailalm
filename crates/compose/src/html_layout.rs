@@ -84,7 +84,6 @@ pub(crate) struct PlacedPicture {
 pub(crate) struct LinkArea {
     pub rect: Rect,
     pub link: u32,
-    pub text: String,
 }
 
 /// What a layout paints, in document order within each list.
@@ -184,7 +183,7 @@ struct Columns {
 /// An item of a row being flowed.
 enum Item {
     Text(usize, f32),
-    Picture(usize, Option<(u32, String)>),
+    Picture(usize, Option<u32>),
     Laid(Laid),
 }
 
@@ -231,8 +230,8 @@ impl Flow {
                 Item::Picture(picture, link) => {
                     let rect = Rect::from_min_size(pos2(x, top), size);
                     out.pictures.push(PlacedPicture { picture, rect });
-                    if let Some((link, text)) = link {
-                        out.links.push(LinkArea { rect, link, text });
+                    if let Some(link) = link {
+                        out.links.push(LinkArea { rect, link });
                     }
                 }
                 Item::Laid(sub) => out.append(sub, vec2(x, top)),
@@ -358,7 +357,7 @@ impl Layouter<'_> {
                     if size.x > flow.room() + 0.5 {
                         flow.flush(out);
                     }
-                    let link = self.pictures.get(*k).and_then(|p| p.link.map(|l| (l, p.alt.clone())));
+                    let link = self.pictures.get(*k).and_then(|p| p.link);
                     flow.push(Item::Picture(*k, link), size);
                 }
                 Inline::Atom(a) => {
@@ -404,7 +403,7 @@ impl Layouter<'_> {
         let h = self.block(&a.block, s.margin[3], s.margin[0], w, &mut sub);
         let inner = Rect::from_min_size(pos2(s.margin[3], s.margin[0]), vec2(w, h));
         if let Some(link) = a.link {
-            sub.links.push(LinkArea { rect: inner, link, text: a.text.clone() });
+            sub.links.push(LinkArea { rect: inner, link });
         }
         (sub, vec2(w + s.margin[1] + s.margin[3], h + s.margin[0] + s.margin[2]))
     }

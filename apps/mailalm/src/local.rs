@@ -19,7 +19,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use mailalm_engine::{Command, Event, PimCommand, Reviewed, Wake};
-use mailalm_model::{AccountId, Change, Flags, Folder, FolderRole, FolderScope, Query, Summary, sort_folders};
+use mailalm_model::{AccountId, Change, Flags, Folder, FolderRole, FolderScope, Query, SenderDmarc, Summary, sort_folders};
 use mailalm_porting::{Cancel, Item, Progress, Report, Sink};
 use mailalm_store::Store;
 
@@ -105,6 +105,17 @@ fn folder(path: &str) -> Folder {
     Folder { path: path.to_owned(), wire: path.to_owned(), delimiter: Some(DELIMITER), role: FolderRole::Other, total: 0, unread: 0 }
 }
 
+/// A folder's summaries as the list shows them. Mail kept on this PC was checked by no provider
+/// of the user's (R-1): a pass an older MailALM read from the message's own header is not kept (a
+/// failure is: an alert too many is safer).
+fn listed(store: &Store, path: &str) -> Vec<Summary> {
+    let mut list = store.summaries(path);
+    for s in list.iter_mut().filter(|s| s.dmarc == SenderDmarc::Passed) {
+        s.dmarc = SenderDmarc::Unknown;
+    }
+    list
+}
+
 /// The folders with their counts, from their summaries.
 fn folders_with_counts(store: &Store) -> Vec<Folder> {
     let mut list = store.folders();
@@ -134,7 +145,7 @@ fn run(base: &Path, commands: &Receiver<Command>, events: &Sender<Event>, wake: 
             Command::Stop => return,
             Command::SyncAll | Command::Reconnect => tell(Event::Folders { account: LOCAL, folders: folders_with_counts(&store) }),
             Command::View(path) => {
-                tell(Event::Summaries { account: LOCAL, folder: path.clone(), summaries: store.summaries(&path) });
+                tell(Event::Summaries { account: LOCAL, folder: path.clone(), summaries: listed(&store, &path) });
             }
             Command::Open { folder, uid } => tell(open(&store, folder, uid)),
             Command::Apply(change) => {
@@ -146,7 +157,7 @@ fn run(base: &Path, commands: &Receiver<Command>, events: &Sender<Event>, wake: 
                     }
                 };
                 for path in touched {
-                    tell(Event::Summaries { account: LOCAL, folder: path.clone(), summaries: store.summaries(&path) });
+                    tell(Event::Summaries { account: LOCAL, folder: path.clone(), summaries: listed(&store, &path) });
                 }
                 tell(Event::Folders { account: LOCAL, folders: folders_with_counts(&store) });
             }
@@ -250,7 +261,7 @@ fn search(store: &Store, query: &str, scope: &FolderScope) -> Vec<(String, Summa
     let folders = store.folders();
     let mut hits = Vec::new();
     'folders: for f in scope.select(&folders) {
-        for s in store.summaries(&f.path) {
+        for s in listed(store, &f.path) {
             let text = if q.needs_text() { store.text(&f.path, s.uid) } else { None };
             if q.matches(&s, &f.path, text.as_deref()) {
                 hits.push((f.path.clone(), s));

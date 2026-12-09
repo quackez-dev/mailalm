@@ -238,10 +238,12 @@ pub fn add_to_store(store: &Store, folder: &str, messages: Vec<(Vec<u8>, Flags)>
         .into_iter()
         .map(|(raw, flags)| {
             let size = u32::try_from(raw.len()).unwrap_or(u32::MAX);
-            let mut summary = mailalm_mime::summary_from_header(0, &raw, flags, size, None);
+            // Imported mail was checked by no provider of the user's: its sender checks, written
+            // by whoever made the file, are never believed (R-1).
+            let mut summary = mailalm_mime::summary_from_header(0, &raw, flags, size, None, &mailalm_mime::Verifier::Nobody);
             let text = match mailalm_mime::parse(&raw) {
                 Some(parsed) => {
-                    mailalm_mime::complete_summary(&mut summary, &parsed);
+                    mailalm_mime::complete_summary(&mut summary, &parsed, &mailalm_mime::Verifier::Nobody);
                     parsed.text
                 }
                 None => String::new(),

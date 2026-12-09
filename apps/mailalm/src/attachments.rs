@@ -23,7 +23,7 @@ use mailalm_engine::Reviewed;
 use mailalm_mime::AttachmentInfo;
 use mailalm_model::Person;
 use mailalm_safety::files::{Mark, TempFolder, folder_name, save_marked};
-use mailalm_safety::{Authentication, Check, RealType, Report, Severity, Verdict, Warning};
+use mailalm_safety::{Authentication, Check, RealType, Report, SenderCheck, Severity, Trust, Verdict, Warning};
 
 use crate::agenda::look;
 use crate::fonts;
@@ -40,6 +40,8 @@ pub struct Review {
     info: AttachmentInfo,
     sender: Person,
     auth: Authentication,
+    /// What the checks say of the sender shown (a failure for a message naming several).
+    check: SenderCheck,
     state: State,
 }
 
@@ -83,8 +85,8 @@ enum Outcome {
 
 impl Review {
     /// A review of attachment `index` of the message `key`, waiting for its content.
-    pub fn new(key: MessageKey, index: usize, info: AttachmentInfo, sender: Person, auth: Authentication) -> Self {
-        Review { key, index, info, sender, auth, state: State::Loading }
+    pub fn new(key: MessageKey, index: usize, info: AttachmentInfo, sender: Person, auth: Authentication, check: SenderCheck) -> Self {
+        Review { key, index, info, sender, auth, check, state: State::Loading }
     }
 
     /// The worker's answer.
@@ -153,7 +155,7 @@ impl Review {
                             ui.label(RichText::new(e.as_str()).color(t::danger()));
                         });
                     }
-                    State::Ready(r) => ready(ui, r, &self.info, &self.auth, temp),
+                    State::Ready(r) => ready(ui, r, &self.info, &self.auth, self.check, temp),
                 }
             });
             // The foot: what this window is, and Cancel.
@@ -221,10 +223,12 @@ impl Review {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         auth_pills(ui, &self.auth);
-                        let by = match (&self.auth.checked_by, self.auth.found) {
-                            (_, false) => tr("The message has no Authentication-Results header: the sender was not checked.").to_owned(),
-                            (Some(by), true) => trf!("As checked by {server}, the server that received the message.", server = by),
-                            (None, true) => tr("As checked by the server that received the message.").to_owned(),
+                        let by = match (&self.auth.checked_by, self.auth.found, self.auth.trust) {
+                            (_, false, _) => tr("The message has no Authentication-Results header: the sender was not checked.").to_owned(),
+                            // Not the account's provider's (R-1): no result is shown.
+                            (_, true, Trust::NotProvider | Trust::Imported) => tr("Its sender checks were not written by your provider: MailALM ignores them.").to_owned(),
+                            (Some(by), true, Trust::Provider) => trf!("As checked by {server}, the server that received the message.", server = by),
+                            (None, true, Trust::Provider) => tr("As checked by the server that received the message.").to_owned(),
                         };
                         ui.add(egui::Label::new(RichText::new(by).size(11.5).color(t::faint())).wrap());
                     });
@@ -252,8 +256,9 @@ fn mismatch(report: &Report) -> bool {
 }
 
 /// What the dialog lists under the facts: each warning (danger or caution), then what was found
-/// clear: the content matching its extension, not a program, the sender verified.
-fn checks(report: &Report, auth: &Authentication) -> Vec<(Outcome, String)> {
+/// clear: the content matching its extension, not a program, the sender verified (the reading
+/// pane's own rule: three passes for the From address shown, `check`).
+fn checks(report: &Report, auth: &Authentication, check: SenderCheck) -> Vec<(Outcome, String)> {
     let mut out: Vec<(Outcome, String)> = report
         .warnings
         .iter()
@@ -277,7 +282,7 @@ fn checks(report: &Report, auth: &Authentication) -> Vec<(Outcome, String)> {
         out.push((Outcome::Good, tr("Not a program, script, shortcut or macro document").to_owned()));
     }
     let pass = |c: &Check| c.verdict == Verdict::Pass;
-    if pass(&auth.spf) && pass(&auth.dkim) && pass(&auth.dmarc) {
+    if check == SenderCheck::Passed && auth.dmarc_domain.is_some() && pass(&auth.spf) && pass(&auth.dkim) && pass(&auth.dmarc) {
         out.push((Outcome::Good, tr("Sender verified: SPF, DKIM and DMARC pass").to_owned()));
     } else if auth.dmarc.verdict == Verdict::Fail {
         let text = match &auth.dmarc_domain {
@@ -285,8 +290,13 @@ fn checks(report: &Report, auth: &Authentication) -> Vec<(Outcome, String)> {
             None => tr("Sender not verified: DMARC fails").to_owned(),
         };
         out.push((Outcome::Bad, text));
+    } else if check == SenderCheck::Failed {
+        // Not DMARC: the message names several senders (MSG-2).
+        out.push((Outcome::Bad, tr("Sender not verified: the message names several senders").to_owned()));
     } else if !auth.found {
         out.push((Outcome::Caution, tr("Sender not checked: the message has no authentication results").to_owned()));
+    } else if auth.trust != Trust::Provider {
+        out.push((Outcome::Caution, tr("Sender not checked: its results are not your provider's").to_owned()));
     } else {
         out.push((Outcome::Caution, tr("Sender not fully verified: see its checks above").to_owned()));
     }
@@ -388,11 +398,11 @@ fn action_cards(ui: &mut Ui, cards: &[Card]) -> Vec<egui::Response> {
 }
 
 /// The checks' results, the actions and the preview.
-fn ready(ui: &mut Ui, r: &mut Ready, info: &AttachmentInfo, auth: &Authentication, temp: &mut TempFolder) {
+fn ready(ui: &mut Ui, r: &mut Ready, info: &AttachmentInfo, auth: &Authentication, check: SenderCheck, temp: &mut TempFolder) {
     // The checks, each with its mark.
     Frame::new().inner_margin(Margin { left: 22, right: 22, top: 14, bottom: 0 }).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
-        for (outcome, text) in checks(&r.report, auth) {
+        for (outcome, text) in checks(&r.report, auth, check) {
             let (icon, color) = match outcome {
                 Outcome::Good => (Icon::CheckCircle, t::ok()),
                 Outcome::Caution => (Icon::Alert, t::warn()),
@@ -594,7 +604,18 @@ mod tests {
 
     fn auth(spf: Verdict, dkim: Verdict, dmarc: Verdict) -> Authentication {
         let c = |v: Verdict| Check { verdict: v, word: "x".to_owned() };
-        Authentication { found: true, checked_by: None, spf: c(spf), dkim: c(dkim), dmarc: c(dmarc), ..Authentication::default() }
+        Authentication { found: true, checked_by: None, trust: Trust::Provider, spf: c(spf), dkim: c(dkim), dmarc: c(dmarc), dmarc_domain: Some("example.com".to_owned()), ..Authentication::default() }
+    }
+
+    /// Results the account's provider didn't write show none of theirs (R-1).
+    #[test]
+    fn checks_not_written_by_the_provider_say_nothing() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+        let report = assess(&Input { raw_name: "key.png", name: "key.png", declared_type: "image/png", bytes: png });
+        let forged = mailalm_safety::authentication(Some("mx.forged.example; spf=pass; dkim=pass; dmarc=pass"), &mailalm_safety::Verifier::Gmail);
+        let list = checks(&report, &forged, SenderCheck::NotVerified);
+        assert!(!list.iter().any(|(_, t)| t.contains("verified: SPF")), "{list:?}");
+        assert!(list.iter().any(|(o, t)| *o == Outcome::Caution && t.contains("not your provider's")), "{list:?}");
     }
 
     #[test]
@@ -602,16 +623,22 @@ mod tests {
         // The 8 bytes of a PNG's signature, and its header's start.
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
         let report = assess(&Input { raw_name: "key.png", name: "key.png", declared_type: "image/png", bytes: png });
-        let list = checks(&report, &auth(Verdict::Pass, Verdict::Pass, Verdict::Pass));
+        let list = checks(&report, &auth(Verdict::Pass, Verdict::Pass, Verdict::Pass), SenderCheck::Passed);
         assert!(list.iter().all(|(o, _)| *o == Outcome::Good), "{list:?}");
         assert_eq!(list.len(), 3);
+        // Three passes, but not for the sender shown, or a message naming several: not verified
+        // (MSG-2).
+        let other = checks(&report, &auth(Verdict::Pass, Verdict::Pass, Verdict::Pass), SenderCheck::Unknown);
+        assert!(!other.iter().any(|(_, t)| t.contains("verified: SPF")), "{other:?}");
+        let several = checks(&report, &auth(Verdict::Pass, Verdict::Pass, Verdict::Pass), SenderCheck::Failed);
+        assert!(several.iter().any(|(o, t)| *o == Outcome::Bad && t.contains("several senders")), "{several:?}");
     }
 
     #[test]
     fn a_program_named_as_a_pdf_is_marked_bad() {
         let exe = b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff\0\0";
         let report = assess(&Input { raw_name: "Quote.pdf", name: "Quote.pdf", declared_type: "application/pdf", bytes: exe });
-        let list = checks(&report, &auth(Verdict::Pass, Verdict::Pass, Verdict::Fail));
+        let list = checks(&report, &auth(Verdict::Pass, Verdict::Pass, Verdict::Fail), SenderCheck::Failed);
         assert!(list.iter().any(|(o, _)| *o == Outcome::Bad));
         assert!(!list.iter().any(|(o, t)| *o == Outcome::Good && t.contains("extension")), "{list:?}");
         assert!(!list.iter().any(|(o, t)| *o == Outcome::Good && t.contains("program")), "{list:?}");
