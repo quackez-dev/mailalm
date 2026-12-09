@@ -6,8 +6,8 @@
 use egui::{Align, Color32, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, vec2};
 use mailalm_engine::{Command, UnsubscribeHow};
 use mailalm_mime::{AttachmentInfo, Parsed, Unsubscribe};
-use mailalm_model::{AccountId, FolderRole, Person};
-use mailalm_safety::{Authentication, SenderCheck, Verdict};
+use mailalm_model::{AccountId, FolderRole, Person, Provider};
+use mailalm_safety::{Authentication, SenderCheck, Trust, Verdict};
 
 use super::strip::{self, StripAction};
 use super::{MailApp, MenuPlace, avatar_color, menu_item, menu_of, pane_button, paint_avatar, people};
@@ -49,27 +49,138 @@ fn verified(a: &Authentication, check: SenderCheck) -> bool {
     check == SenderCheck::Passed && a.dmarc_domain.is_some() && [&a.spf, &a.dkim, &a.dmarc].iter().all(|c| c.verdict == Verdict::Pass)
 }
 
-/// The domain of the sender shown (`security@bank.example` → `bank.example`), lowercase; what is
-/// shown of it when it has no domain.
-fn shown_domain(from: &Person) -> String {
-    match from.address.rsplit_once('@') {
-        Some((_, domain)) => domain.trim_end_matches('.').to_ascii_lowercase(),
-        None => from.display().to_owned(),
+/// What the reading pane's first badge says of a message's sender checks (R-1, MSG-2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SenderBadge {
+    /// "Sender verified": every check passed for the From address shown, by the account's
+    /// provider; `by`, the server its result names.
+    Verified { by: Option<String> },
+    /// "Possible forgery": the message names several senders.
+    Forgery,
+    /// "Not verified": mail imported, or kept on this PC; no provider of the user's checked it.
+    Imported,
+    /// "Not verified": the only result is not the account's provider's; `by`, the server it
+    /// names, when it names one.
+    OtherServer { by: Option<String> },
+    /// The provider's own results, one pill each (a failure, a partial or neutral result).
+    Pills,
+    /// Nothing: the message carries no result at all (the user's own sent mail and drafts, a
+    /// provider that adds none). No "verified" badge is the sign.
+    Nothing,
+}
+
+/// The badge for a message's sender checks: `auth` and `check` as [`MailApp::sender_checks`]
+/// gives them, `several_senders` from its parse.
+fn sender_badge(auth: &Authentication, check: SenderCheck, several_senders: bool) -> SenderBadge {
+    if several_senders {
+        return SenderBadge::Forgery;
+    }
+    match auth.trust {
+        Trust::Imported => SenderBadge::Imported,
+        Trust::NotProvider if auth.found => SenderBadge::OtherServer { by: auth.checked_by.clone() },
+        Trust::NotProvider => SenderBadge::Nothing,
+        Trust::Provider if verified(auth, check) => SenderBadge::Verified { by: auth.checked_by.clone() },
+        Trust::Provider => SenderBadge::Pills,
+    }
+}
+
+/// A badge's colours: green, neutral (framed) or red.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Ok,
+    Neutral,
+    Danger,
+}
+
+/// How a sender badge is drawn: its icon, its text, its colours, the line beside it, its tooltip.
+struct BadgeLook {
+    icon: Icon,
+    text: &'static str,
+    tone: Tone,
+    why: String,
+    tip: &'static str,
+}
+
+/// How `badge` is drawn for a message of an account of `provider` (`None`: kept on this PC).
+/// `None` for the pills and for nothing.
+fn badge_look(badge: &SenderBadge, provider: Option<&Provider>) -> Option<BadgeLook> {
+    let look = match badge {
+        SenderBadge::Verified { by } => BadgeLook {
+            icon: Icon::ShieldCheck,
+            text: tr("Sender verified · SPF, DKIM, DMARC pass"),
+            tone: Tone::Ok,
+            why: by.as_ref().map(|by| trf!("Result from {server}", server = by)).unwrap_or_default(),
+            tip: match provider {
+                Some(Provider::Gmail) => tr("Gmail checked this sender when the message arrived"),
+                Some(Provider::Outlook) => tr("Outlook checked this sender when the message arrived"),
+                _ => tr("Your mail server checked this sender when the message arrived"),
+            },
+        },
+        SenderBadge::Imported => BadgeLook {
+            icon: Icon::Help,
+            text: tr("Not verified"),
+            tone: Tone::Neutral,
+            why: tr("Imported mail: no server checked it for you").to_owned(),
+            tip: tr("The checks inside an imported file cannot be trusted"),
+        },
+        SenderBadge::OtherServer { by } => BadgeLook {
+            icon: Icon::Help,
+            text: tr("Not verified"),
+            tone: Tone::Neutral,
+            why: match by {
+                Some(by) => trf!("The only result comes from another server ({server})", server = by),
+                None => tr("The only result was not written by your provider").to_owned(),
+            },
+            tip: tr("Only your own provider's result counts"),
+        },
+        SenderBadge::Forgery => BadgeLook {
+            icon: Icon::Alert,
+            text: tr("Possible forgery"),
+            tone: Tone::Danger,
+            why: tr("It names more than one sender").to_owned(),
+            tip: tr("A real message names one sender"),
+        },
+        SenderBadge::Pills | SenderBadge::Nothing => return None,
+    };
+    Some(look)
+}
+
+/// A sender badge, its tooltip, and the line beside it.
+fn sender_badge_ui(ui: &mut Ui, look: &BadgeLook) {
+    let (fg, bg, framed) = match look.tone {
+        Tone::Ok => (t::ok(), t::ok_bg(), false),
+        Tone::Neutral => (t::muted(), t::raised(), true),
+        Tone::Danger => (t::danger(), t::danger_bg(), false),
+    };
+    let _ = framed_badge(ui, look.icon, look.text, fg, bg, framed).on_hover_text(look.tip);
+    if !look.why.is_empty() {
+        ui.add(egui::Label::new(RichText::new(look.why.as_str()).size(12.0).color(t::faint())).wrap());
     }
 }
 
 /// A badge of the reading pane: its 14-point icon and its text in 12 points, on `bg` (framed by
 /// a line when `framed`).
 fn badge(ui: &mut Ui, icon: Icon, text: &str, fg: Color32, bg: Color32, framed: bool) {
+    let _ = framed_badge(ui, icon, text, fg, bg, framed);
+}
+
+/// [`badge`], and its response (for a tooltip).
+fn framed_badge(ui: &mut Ui, icon: Icon, text: &str, fg: Color32, bg: Color32, framed: bool) -> egui::Response {
     let stroke = if framed { Stroke::new(1.0, t::line()) } else { Stroke::NONE };
-    Frame::new().fill(bg).stroke(stroke).corner_radius(6).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-            icons::paint(ui.painter(), r, icon, fg);
-            ui.label(RichText::new(text).size(12.0).color(fg));
-        });
-    });
+    Frame::new()
+        .fill(bg)
+        .stroke(stroke)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                icons::paint(ui.painter(), r, icon, fg);
+                ui.label(RichText::new(text).size(12.0).color(fg));
+            });
+        })
+        .response
 }
 
 /// A line across the whole pane, between its parts.
@@ -260,13 +371,20 @@ impl MailApp {
                     // senders (MSG-2: its checks can't say which one they were about).
                     let alert = mailalm_safety::dmarc_alert(&auth, &parsed.from.address);
                     if alert.is_some() || parsed.several_senders {
-                        let domain = alert.as_ref().map_or_else(|| shown_domain(&parsed.from), |a| a.domain.clone());
                         Frame::new().fill(t::danger_bg()).stroke(Stroke::new(1.0, t::danger())).corner_radius(6).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(trf!("This message may not come from {domain}", domain = domain)).strong().color(t::danger()));
+                            let title = match &alert {
+                                _ if parsed.several_senders => tr("This message names several senders.").to_owned(),
+                                Some(alert) => trf!("This message may not come from {domain}", domain = alert.domain),
+                                None => String::new(),
+                            };
+                            ui.label(RichText::new(title).strong().color(t::danger()));
                             let text = match &alert {
-                                _ if parsed.several_senders => tr("It names more than one sender, so its sender checks can't tell which one sent it. Don't trust its links, its attachments or what it asks of you.").to_owned(),
+                                _ if parsed.several_senders => {
+                                    let first = if parsed.from.address.is_empty() { parsed.from.display() } else { parsed.from.address.as_str() };
+                                    trf!("MailALM shows the first, {address}, but its sender checks may be about another one. Treat it as forged: do not click its links or reply with personal information.", address = first)
+                                }
                                 None => String::new(),
                                 Some(alert) => match (&alert.checked_by, &alert.action) {
                                     (None, None) => trf!("It says it comes from {domain}, but that domain's DMARC check failed. Don't trust its links, its attachments or what it asks of you.", domain = alert.domain),
@@ -282,10 +400,11 @@ impl MailApp {
                     // follow-up.
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        if verified(&auth, check) {
-                            badge(ui, Icon::ShieldCheck, tr("Sender verified · SPF, DKIM, DMARC pass"), t::ok(), t::ok_bg(), false);
-                        } else {
-                            attachments::auth_pills(ui, &auth);
+                        let sender = sender_badge(&auth, check, parsed.several_senders);
+                        match badge_look(&sender, account.as_ref().map(|a| &a.provider)) {
+                            Some(look) => sender_badge_ui(ui, &look),
+                            None if sender == SenderBadge::Pills => attachments::auth_pills(ui, &auth),
+                            None => {}
                         }
                         if let Some(v) = &mut view
                             && v.key == r.key
@@ -511,5 +630,57 @@ impl MailApp {
                 self.warn(tr("The account is not running: nothing was sent."));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mailalm_safety::{Verifier, authentication};
+
+    use super::*;
+
+    const PASS: &str = "mx.google.com; spf=pass smtp.mailfrom=news@shop.example; dkim=pass header.d=shop.example; dmarc=pass (p=REJECT) header.from=shop.example";
+
+    /// The badge of a message from `from` carrying `header` on top, in an account `verifier`
+    /// checks.
+    fn badge_of(header: Option<&str>, verifier: &Verifier, from: &str, several: bool) -> SenderBadge {
+        let auth = authentication(header, verifier);
+        let check = mailalm_mime::sender_check(&auth, from, several);
+        sender_badge(&auth, check, several)
+    }
+
+    #[test]
+    fn the_sender_badge_says_whose_checks_count() {
+        assert_eq!(badge_of(Some(PASS), &Verifier::Gmail, "news@shop.example", false), SenderBadge::Verified { by: Some("mx.google.com".into()) });
+        // Several senders: a forgery, whatever the checks say (MSG-2).
+        assert_eq!(badge_of(Some(PASS), &Verifier::Gmail, "news@shop.example", true), SenderBadge::Forgery);
+        assert_eq!(badge_of(None, &Verifier::Nobody, "news@shop.example", true), SenderBadge::Forgery);
+        // Imported or kept on this PC: never verified, even by a header that passes (R-1).
+        assert_eq!(badge_of(Some(PASS), &Verifier::Nobody, "news@shop.example", false), SenderBadge::Imported);
+        assert_eq!(badge_of(None, &Verifier::Nobody, "news@shop.example", false), SenderBadge::Imported);
+        // Another server's result on top: not verified, and that server named.
+        let other = PASS.replace("mx.google.com", "relay.other.example");
+        assert_eq!(badge_of(Some(&other), &Verifier::Gmail, "news@shop.example", false), SenderBadge::OtherServer { by: Some("relay.other.example".into()) });
+        // No result at all (the user's own sent mail): nothing said.
+        assert_eq!(badge_of(None, &Verifier::Gmail, "me@mail.example", false), SenderBadge::Nothing);
+        // The provider's results, not all passing: the pills.
+        let partial = "mx.google.com; spf=pass smtp.mailfrom=news@shop.example; dkim=none; dmarc=fail header.from=shop.example";
+        assert_eq!(badge_of(Some(partial), &Verifier::Gmail, "news@shop.example", false), SenderBadge::Pills);
+        // A pass for another domain than the sender shown: the pills, not "verified".
+        assert_eq!(badge_of(Some(PASS), &Verifier::Gmail, "billing@bank.example", false), SenderBadge::Pills);
+    }
+
+    #[test]
+    fn each_sender_badge_has_its_look() {
+        let tone = |b: SenderBadge| badge_look(&b, Some(&Provider::Gmail)).map(|l| (l.icon, l.tone));
+        assert_eq!(tone(SenderBadge::Verified { by: None }), Some((Icon::ShieldCheck, Tone::Ok)));
+        assert_eq!(tone(SenderBadge::Imported), Some((Icon::Help, Tone::Neutral)));
+        assert_eq!(tone(SenderBadge::OtherServer { by: None }), Some((Icon::Help, Tone::Neutral)));
+        assert_eq!(tone(SenderBadge::Forgery), Some((Icon::Alert, Tone::Danger)));
+        assert_eq!(tone(SenderBadge::Pills), None);
+        assert_eq!(tone(SenderBadge::Nothing), None);
+        // The server a result names is said beside the badge.
+        let look = badge_look(&SenderBadge::OtherServer { by: Some("relay.other.example".into()) }, None).map(|l| l.why);
+        assert!(look.is_some_and(|why| why.contains("relay.other.example")));
     }
 }
