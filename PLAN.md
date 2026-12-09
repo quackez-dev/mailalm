@@ -414,7 +414,9 @@ clic.
   embarquée, épinglée et vérifiée par SHA-256 en CI, lue par notre propre code). Un message qui nomme plusieurs
   expéditeurs (plusieurs `From`, un groupe, plusieurs adresses) échoue : badge rouge « Possible forgery » et
   bandeau. « Sender verified » exige aussi que le domaine vérifié soit celui de l'adresse `From` affichée. Les
-  résultats anciens ont été revérifiés une fois (`DMARC_RULES` 3).
+  résultats anciens ont été revérifiés une fois (`DMARC_RULES` 3). Un message sans aucun résultat (ses propres
+  envois, les brouillons) n'a pas de badge ; des résultats du fournisseur incomplets gardent les pastilles SPF,
+  DKIM, DMARC.
 - Bandeau d'alerte pour un expéditeur qui échoue à DMARC.
 - **Images des expéditeurs** (décisions du 2026-12-07 et du 2026-12-08) : à la place des initiales (liste,
   volet de lecture, popup), la première image trouvée, dans cet ordre, chaque source avec son interrupteur
@@ -466,7 +468,8 @@ clic.
 - **Désabonnement en un clic** (S4) : par `List-Unsubscribe-Post` (RFC 8058) ou par courriel, après
   confirmation. Un lien de désabonnement web n'est jamais suivi automatiquement : il s'ouvre dans le navigateur,
   après confirmation, comme tout lien. La confirmation d'un désabonnement par courriel montre l'expéditeur, le
-  destinataire, le sujet et le texte que la liste a choisis. Requête en un clic : 30 s au plus.
+  destinataire, le sujet et le texte que la liste a choisis ; le message part une fois et une copie est gardée dans
+  Envoyés, comme tout envoi. Requête en un clic : 30 s au plus.
 
 ### 10.3 Données et secrets
 
