@@ -17,6 +17,7 @@ use crate::query::{civil_from_days, days_from_civil};
 
 pub mod ical;
 pub mod recurrence;
+pub mod trust;
 mod zones;
 
 pub use recurrence::{Freq, MAX_OCCURRENCES, Occurrence, Recurrence, Until, UtcOnly, Weekday, ZoneRules, local_time, occurrences, starts, utc_time};

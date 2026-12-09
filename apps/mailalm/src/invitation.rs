@@ -12,7 +12,7 @@ use mailalm_engine::agenda::Source;
 use mailalm_engine::{Command, PimCommand, is_calendar_part};
 use mailalm_mime::Parsed;
 use mailalm_model::pim::ical::{Invitation, Method};
-use mailalm_model::pim::{Event as CalendarEvent, Response, parse_date};
+use mailalm_model::pim::{Event as CalendarEvent, Response, parse_date, trust};
 use mailalm_model::Provider;
 use mailalm_model::query::civil_from_days;
 
@@ -119,6 +119,9 @@ impl Pim {
             self.invitations.insert(k.clone(), if asked { InvitationState::Loading } else { InvitationState::Failed(tr("The account is not running.").to_owned()) });
         }
         let me = cx.account(key.account).map(|a| a.address.clone()).unwrap_or_default();
+        // Who sent it: an update or a cancellation is taken from the organizer the calendar has,
+        // an answer from the guest it is for (R-2).
+        let sender = parsed.from.address.clone();
         let provider = cx.provider(key.account);
         let my_color = cx.color(key.account);
         let all = sources(&self.data, cx.ws);
@@ -150,6 +153,17 @@ impl Pim {
             let method = r.invitation.method.unwrap_or(Method::Request);
             let existing = self.data.get(&key.account).and_then(|d| d.events.iter().find(|e| e.uid == ev.uid && (ev.recurrence_id.is_none() || e.recurrence_id == ev.recurrence_id))).cloned();
             let i_organize = ev.organizer.as_ref().is_some_and(|o| o.is(&me));
+            // Whether it may change the calendar; refused, its buttons are off (R-2).
+            // `verdict.warnings` (a sender who isn't the organizer) is for the interface to say.
+            let stored = self.data.get(&key.account).and_then(|d| trust::stored_for(&d.events, &ev)).cloned();
+            let verdict = trust::check(method, &ev, stored.as_ref(), Some(sender.as_str()));
+            let allowed = verdict.allowed();
+            let may_answer = verdict.answer_refusal().is_none();
+            // A cancellation shows the meeting as the calendar has it, not as the message says.
+            let shown = match (method, &existing) {
+                (Method::Cancel, Some(old)) => old.clone(),
+                _ => ev.clone(),
+            };
             let heading = match method {
                 Method::Request if existing.is_some() => tr("Meeting update"),
                 Method::Request => tr("Meeting invitation"),
@@ -163,28 +177,28 @@ impl Pim {
             Frame::new().inner_margin(Margin::same(18)).show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
-                    let first_day = if ev.all_day { ev.start.div_euclid(86_400) } else { time::local_day(ev.start) };
+                    let first_day = if shown.all_day { shown.start.div_euclid(86_400) } else { time::local_day(shown.start) };
                     day_tile(ui, first_day, my_color);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(look::caps(heading).color(t::accent_text()));
-                        ui.add(egui::Label::new(RichText::new(if ev.title.is_empty() { tr("(no title)") } else { ev.title.as_str() }).font(fonts::semibold(16.0)).color(t::text())).wrap());
+                        ui.add(egui::Label::new(RichText::new(if shown.title.is_empty() { tr("(no title)") } else { shown.title.as_str() }).font(fonts::semibold(16.0)).color(t::text())).wrap());
                         ui.add_space(4.0);
                         egui::Grid::new(("mailalm-invitation-facts", &key.folder, key.uid, index)).num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
-                            let mut when = time::span(ev.start, ev.end, ev.all_day);
-                            if let Some(rule) = &ev.recurrence {
+                            let mut when = time::span(shown.start, shown.end, shown.all_day);
+                            if let Some(rule) = &shown.recurrence {
                                 when = format!("{when} · {}", repeat_text(rule));
                             }
                             fact(ui, tr("When"));
                             ui.add(egui::Label::new(RichText::new(when).font(fonts::semibold(13.0)).color(t::text())).wrap());
                             ui.end_row();
-                            let online = ev.online.as_ref().map(|o| o.url.clone()).filter(|u| !u.is_empty()).and_then(|u| link_domain(&u).map(|d| (u, d)));
-                            if !ev.location.is_empty() || online.is_some() {
+                            let online = shown.online.as_ref().map(|o| o.url.clone()).filter(|u| !u.is_empty()).and_then(|u| link_domain(&u).map(|d| (u, d)));
+                            if !shown.location.is_empty() || online.is_some() {
                                 fact(ui, tr("Where"));
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    if !ev.location.is_empty() {
-                                        ui.label(RichText::new(&ev.location).size(13.0).color(t::text()));
+                                    if !shown.location.is_empty() {
+                                        ui.label(RichText::new(&shown.location).size(13.0).color(t::text()));
                                     }
                                     if let Some((url, domain)) = &online {
                                         let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -197,15 +211,15 @@ impl Pim {
                                 });
                                 ui.end_row();
                             }
-                            if let Some(o) = &ev.organizer {
+                            if let Some(o) = &shown.organizer {
                                 fact(ui, tr("Organizer"));
                                 ui.add(egui::Label::new(RichText::new(if o.name.is_empty() { o.email.clone() } else { format!("{} <{}>", o.name, o.email) }).size(13.0)).wrap());
                                 ui.end_row();
                             }
-                            if !ev.attendees.is_empty() {
-                                let names: Vec<String> = ev.attendees.iter().take(6).map(|a| if a.name.is_empty() { a.email.clone() } else { a.name.clone() }).collect();
-                                let mut guests = if ev.attendees.len() > 6 { trf!("{names} and {count} more", names = names.join(", "), count = ev.attendees.len() - 6) } else { names.join(", ") };
-                                let accepted = ev.attendees.iter().filter(|a| a.response == Response::Accepted).count();
+                            if !shown.attendees.is_empty() {
+                                let names: Vec<String> = shown.attendees.iter().take(6).map(|a| if a.name.is_empty() { a.email.clone() } else { a.name.clone() }).collect();
+                                let mut guests = if shown.attendees.len() > 6 { trf!("{names} and {count} more", names = names.join(", "), count = shown.attendees.len() - 6) } else { names.join(", ") };
+                                let accepted = shown.attendees.iter().filter(|a| a.response == Response::Accepted).count();
                                 if accepted > 0 {
                                     guests = trf!("{guests} · {count} accepted", guests = guests, count = accepted);
                                 }
@@ -214,7 +228,7 @@ impl Pim {
                                 ui.end_row();
                             }
                             fact(ui, tr("Shows as"));
-                            ui.label(RichText::new(busy_label(ev.busy)).size(13.0));
+                            ui.label(RichText::new(busy_label(shown.busy)).size(13.0));
                             ui.end_row();
                         });
                     });
@@ -282,7 +296,7 @@ impl Pim {
                             ui.add_space(4.0);
                         }
                         if existing.is_some() && matches!(provider, Some(Provider::Imap(_))) {
-                            if look::outline(ui, true, Some(Icon::Refresh), tr("Apply the update to my calendar")).clicked() {
+                            if look::outline(ui, allowed, Some(Icon::Refresh), tr("Apply the update to my calendar")).clicked() {
                                 actions.push(Action::Apply(Method::Request));
                             }
                             ui.add_space(6.0);
@@ -293,16 +307,16 @@ impl Pim {
                         // Accept, Tentative, Decline, Propose a new time.
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            if look::add(ui, true, vec2(14.0, 8.0), Button::new((look::icon(Icon::Check, 15.0, t::on_accent()), RichText::new(tr("Accept")).font(fonts::semibold(13.0)).color(t::on_accent()))).fill(t::accent()).corner_radius(8)).clicked() {
+                            if look::add(ui, may_answer, vec2(14.0, 8.0), Button::new((look::icon(Icon::Check, 15.0, t::on_accent()), RichText::new(tr("Accept")).font(fonts::semibold(13.0)).color(t::on_accent()))).fill(t::accent()).corner_radius(8)).clicked() {
                                 actions.push(Action::Respond(Response::Accepted, None));
                             }
-                            if look::raised(ui, true, Some(Icon::Help), tr("Tentative")).clicked() {
+                            if look::raised(ui, may_answer, Some(Icon::Help), tr("Tentative")).clicked() {
                                 actions.push(Action::Respond(Response::Tentative, None));
                             }
-                            if look::raised(ui, true, Some(Icon::Close), tr("Decline")).clicked() {
+                            if look::raised(ui, may_answer, Some(Icon::Close), tr("Decline")).clicked() {
                                 actions.push(Action::Respond(Response::Declined, None));
                             }
-                            if look::raised(ui, true, Some(Icon::Clock), tr("Propose a new time")).clicked() {
+                            if look::raised(ui, may_answer, Some(Icon::Clock), tr("Propose a new time")).clicked() {
                                 r.proposing = !r.proposing;
                             }
                         });
@@ -326,7 +340,7 @@ impl Pim {
                                     ui.add(look::field(&mut r.proposal_start).desired_width(64.0));
                                     ui.label(tr("to"));
                                     ui.add(look::field(&mut r.proposal_end).desired_width(64.0));
-                                    if look::primary(ui, true, Some(Icon::Send), tr("Send the proposal")).clicked() {
+                                    if look::primary(ui, may_answer, Some(Icon::Send), tr("Send the proposal")).clicked() {
                                         match proposal(&r.proposal_date, &r.proposal_start, &r.proposal_end) {
                                             Some(p) => actions.push(Action::Respond(Response::Tentative, Some(p))),
                                             None => r.problem = Some(tr("Write the day as 2026-11-25 and the times as 14:00, the end after the start.").to_owned()),
@@ -342,7 +356,7 @@ impl Pim {
                     }
                     Method::Cancel => match &existing {
                         Some(_) if !r.confirm => {
-                            if look::outline(ui, true, Some(Icon::Trash), tr("Remove it from my calendar…")).clicked() {
+                            if look::outline(ui, allowed, Some(Icon::Trash), tr("Remove it from my calendar…")).clicked() {
                                 r.confirm = true;
                             }
                         }
@@ -350,7 +364,7 @@ impl Pim {
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 ui.label(RichText::new(tr("Remove this meeting from your calendar?")).color(t::warn()));
-                                if look::primary(ui, true, Some(Icon::Trash), tr("Remove")).clicked() {
+                                if look::primary(ui, allowed, Some(Icon::Trash), tr("Remove")).clicked() {
                                     actions.push(Action::Apply(Method::Cancel));
                                 }
                                 if look::outline(ui, true, None, tr("Keep it")).clicked() {
@@ -363,7 +377,8 @@ impl Pim {
                         }
                     },
                     Method::Reply => {
-                        for a in ev.attendees.iter().take(10) {
+                        // The sender's own answer alone: it answers for no one else.
+                        for a in ev.attendees.iter().filter(|a| a.is(&sender)).take(10) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 look::dot(ui, response_color(a.response), 7.0);
@@ -373,7 +388,7 @@ impl Pim {
                         match (&existing, provider) {
                             (Some(e), Some(Provider::Imap(_))) if e.is_organizer => {
                                 ui.add_space(6.0);
-                                if look::primary(ui, true, Some(Icon::Check), tr("Record the answer in my calendar")).clicked() {
+                                if look::primary(ui, allowed, Some(Icon::Check), tr("Record the answer in my calendar")).clicked() {
                                     actions.push(Action::Apply(Method::Reply));
                                 }
                             }
@@ -412,7 +427,7 @@ impl Pim {
                 }
                 Action::Apply(method) => {
                     let events = r.invitation.events.clone();
-                    r.done = Some(if cx.send(key.account, PimCommand::ApplyInvitation { method, events }) { tr("Your calendar is being updated.").to_owned() } else { tr("The account is not running: nothing was done.").to_owned() });
+                    r.done = Some(if cx.send(key.account, PimCommand::ApplyInvitation { method, events, sender: sender.clone() }) { tr("Your calendar is being updated.").to_owned() } else { tr("The account is not running: nothing was done.").to_owned() });
                 }
                 Action::Open(url) => opened = Some(open_link(&url)),
             }

@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mailalm_mime::Outgoing;
 use mailalm_model::pim::ical::Method;
+use mailalm_model::pim::trust::{self, Refusal};
 use mailalm_model::pim::{Calendar, Contact, ContactOrigin, Event as CalendarEvent, Remote, Response, Task, TaskList};
 use mailalm_model::{AccountId, Person};
 use mailalm_net::NetError;
@@ -138,6 +139,17 @@ pub(crate) fn find_event(store: &Store, e: &CalendarEvent) -> Option<CalendarEve
         });
     }
     None
+}
+
+/// Why a meeting message was not taken in, said to the user (R-2).
+pub(crate) fn refusal_text(why: Refusal) -> &'static str {
+    match why {
+        Refusal::YouOrganize => "This message changes a meeting you organize: only you change it, so nothing was done.",
+        Refusal::NotTheOrganizer => "This message doesn't come from the organizer your calendar has for this meeting: nothing was done.",
+        Refusal::Outdated => "This message is older than the meeting in your calendar: nothing was done.",
+        Refusal::NotYourMeeting => "This answer is about a meeting you don't organize: nothing was done.",
+        Refusal::NotFromTheGuest => "This answer doesn't come from the guest it answers for: nothing was done.",
+    }
 }
 
 /// The calendar new events go to: the primary one, else the first that can be changed.
@@ -381,7 +393,14 @@ pub(crate) fn take_local<W: PimWorker>(w: &mut W, command: PimCommand) -> Option
         }
         PimCommand::Respond { event, answer, send, comment, proposal } => {
             let me = w.my_address();
-            let target = match find_event(&store, &event) {
+            let cached = find_event(&store, &event);
+            // An invitation whose meeting the calendar has must name its organizer; never one the
+            // user organizes (R-2).
+            if let Some(why) = trust::check(Method::Request, &event, cached.as_ref(), None).answer_refusal() {
+                refuse(&*w, refusal_text(why));
+                return None;
+            }
+            let target = match cached {
                 Some(mut cached) => {
                     cached.my_response = Some(answer);
                     if let Some(a) = cached.attendees.iter_mut().find(|a| a.is(&me)) {
@@ -400,14 +419,20 @@ pub(crate) fn take_local<W: PimWorker>(w: &mut W, command: PimCommand) -> Option
             queue(w, PimChange::Respond { event: target, answer, send, comment, proposal });
             w.tell(calendars_event(&store, account));
         }
-        PimCommand::ApplyInvitation { method, events } => {
+        PimCommand::ApplyInvitation { method, events, sender } => {
             if method != Method::Cancel {
                 // The provider takes updates and answers in by itself: read what it has now.
                 return Some(PimCommand::Sync);
             }
             for e in events {
                 let probe = CalendarEvent { remote: Remote::default(), ..e };
-                while let Some(found) = find_event(&store, &probe).filter(|f| !f.remote.id.is_empty()) {
+                // Only the organizer the calendar has cancels, never a meeting the user
+                // organizes (R-2).
+                if let Some(why) = trust::check(Method::Cancel, &probe, find_event(&store, &probe).as_ref(), Some(sender.as_str())).refusal {
+                    refuse(&*w, refusal_text(why));
+                    continue;
+                }
+                while let Some(found) = find_event(&store, &probe).filter(|f| !f.remote.id.is_empty() && !f.is_organizer) {
                     let mut kept = store.events(&found.calendar);
                     let before = kept.len();
                     kept.retain(|x| !same_event(x, &found) && !(x.uid == found.uid && probe.recurrence_id.is_none()));

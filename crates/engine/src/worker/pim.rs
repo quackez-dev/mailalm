@@ -9,13 +9,14 @@
 
 use mailalm_mime::Outgoing;
 use mailalm_model::pim::ical::Method;
+use mailalm_model::pim::trust::{self, Refusal};
 use mailalm_model::pim::{BusyStatus, Calendar, Event as CalendarEvent, EventStatus, LOCAL, Remote, Response, Task, TaskList};
 use mailalm_model::{FolderRole, Person};
 use mailalm_net::oauth::now_unix;
 use mailalm_store::Store;
 
 use super::{Worker, describe};
-use crate::pim_sync::{calendars_event, local_key, new_uid, same_event, tasks_event, upsert_event, upsert_task};
+use crate::pim_sync::{calendars_event, local_key, new_uid, refusal_text, same_event, tasks_event, upsert_event, upsert_task};
 use crate::{Event, PimCommand, itip, local, secrets};
 
 /// The account's own calendar and task list, made the first time.
@@ -69,9 +70,13 @@ fn delete_event(store: &Store, e: &CalendarEvent) -> Option<CalendarEvent> {
 }
 
 /// The user's answer to an invitation: accepted or tentative, it is in the calendar with that
-/// answer; declined, it is not.
-fn respond(store: &Store, invitation: &CalendarEvent, answer: Response, me: &str) {
+/// answer; declined, it is not. Refused, with nothing changed, when the calendar has the meeting
+/// from another organizer, or as one the user organizes (R-2).
+fn respond(store: &Store, invitation: &CalendarEvent, answer: Response, me: &str) -> Result<(), Refusal> {
     let mut events = store.events(LOCAL);
+    if let Some(why) = trust::check(Method::Request, invitation, trust::stored_for(&events, invitation), None).answer_refusal() {
+        return Err(why);
+    }
     let existing = events.iter().find(|x| x.uid == invitation.uid && x.recurrence_id == invitation.recurrence_id).cloned();
     if answer == Response::Declined {
         events.retain(|x| !(x.uid == invitation.uid && (invitation.recurrence_id.is_none() || x.recurrence_id == invitation.recurrence_id)));
@@ -95,14 +100,21 @@ fn respond(store: &Store, invitation: &CalendarEvent, answer: Response, me: &str
         upsert_event(&mut events, e);
     }
     let _ = store.save_events(LOCAL, &events);
+    Ok(())
 }
 
-/// An update, a cancellation or a guest's answer received by mail, taken in after the user's
-/// confirmation. Returns how many events it changed.
-fn apply_invitation(store: &Store, method: Method, received: &[CalendarEvent]) -> usize {
+/// An update, a cancellation or a guest's answer received by mail from `sender`, taken in after
+/// the user's confirmation, each event only as [`trust::check`] allows. Returns how many events
+/// it changed, and why one was refused.
+fn apply_invitation(store: &Store, method: Method, received: &[CalendarEvent], sender: &str) -> (usize, Option<Refusal>) {
     let mut events = store.events(LOCAL);
     let mut changed = 0;
+    let mut refused = None;
     for r in received {
+        if let Some(why) = trust::check(method, r, trust::stored_for(&events, r), Some(sender)).refusal {
+            refused.get_or_insert(why);
+            continue;
+        }
         let matches = |x: &CalendarEvent| x.uid == r.uid && (r.recurrence_id.is_none() || x.recurrence_id == r.recurrence_id);
         match method {
             Method::Cancel => {
@@ -111,13 +123,12 @@ fn apply_invitation(store: &Store, method: Method, received: &[CalendarEvent]) -
                 changed += before - events.len();
             }
             Method::Reply => {
-                // The guest's answer, in the meeting the user organizes.
+                // The answer of the guest who sent it, alone, in the meeting the user organizes.
+                let Some(answer) = r.attendee(sender).map(|a| a.response) else { continue };
                 for x in events.iter_mut().filter(|x| matches(&**x) && x.is_organizer) {
-                    for a in &r.attendees {
-                        if let Some(mine) = x.attendees.iter_mut().find(|m| m.is(&a.email)) {
-                            mine.response = a.response;
-                            changed += 1;
-                        }
+                    if let Some(guest) = x.attendees.iter_mut().find(|m| m.is(sender)) {
+                        guest.response = answer;
+                        changed += 1;
                     }
                 }
             }
@@ -134,7 +145,7 @@ fn apply_invitation(store: &Store, method: Method, received: &[CalendarEvent]) -
         }
     }
     let _ = store.save_events(LOCAL, &events);
-    changed
+    (changed, refused)
 }
 
 /// Saves a task in the account's list (a new one gets a local key).
@@ -200,18 +211,26 @@ impl Worker {
                 }
             }
             PimCommand::Respond { event, answer, send, comment, proposal } => {
-                respond(&self.store, &event, answer, &me.address);
+                if let Err(why) = respond(&self.store, &event, answer, &me.address) {
+                    self.error(refusal_text(why).to_owned());
+                    return;
+                }
                 self.emit(calendars_event(&self.store, self.id));
                 if send {
                     let message = itip::reply(&event, &me, answer, proposal, &comment, &*self.zones, now);
                     self.send_meeting(message, "The answer");
                 }
             }
-            PimCommand::ApplyInvitation { method, events } => {
-                let n = apply_invitation(&self.store, method, &events);
+            PimCommand::ApplyInvitation { method, events, sender } => {
+                let (n, refused) = apply_invitation(&self.store, method, &events, &sender);
                 self.emit(calendars_event(&self.store, self.id));
-                let text = if n == 0 { "Nothing in the calendar needed this change.".to_owned() } else { "The calendar was updated.".to_owned() };
-                self.emit(Event::Notice { account: self.id, text });
+                match refused {
+                    Some(why) if n == 0 => self.error(refusal_text(why).to_owned()),
+                    _ => {
+                        let text = if n == 0 { "Nothing in the calendar needed this change.".to_owned() } else { "The calendar was updated.".to_owned() };
+                        self.emit(Event::Notice { account: self.id, text });
+                    }
+                }
             }
             PimCommand::SaveTask(task) => {
                 save_task(&self.store, *task);
@@ -300,17 +319,17 @@ mod tests {
     #[test]
     fn an_invitation_enters_the_calendar_only_when_accepted() {
         let (s, dir) = store("respond");
-        respond(&s, &invitation(), Response::Declined, "me@videotron.ca");
+        respond(&s, &invitation(), Response::Declined, "me@videotron.ca").expect("answered");
         assert!(s.events(LOCAL).is_empty(), "declined: never added");
-        respond(&s, &invitation(), Response::Tentative, "me@videotron.ca");
+        respond(&s, &invitation(), Response::Tentative, "me@videotron.ca").expect("answered");
         let e = s.events(LOCAL);
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].my_response, Some(Response::Tentative));
         assert_eq!(e[0].busy, BusyStatus::Tentative);
         assert_eq!(e[0].attendee("me@videotron.ca").map(|a| a.response), Some(Response::Tentative));
-        respond(&s, &invitation(), Response::Accepted, "me@videotron.ca");
+        respond(&s, &invitation(), Response::Accepted, "me@videotron.ca").expect("answered");
         assert_eq!(s.events(LOCAL).len(), 1, "the same event, answered again");
-        respond(&s, &invitation(), Response::Declined, "me@videotron.ca");
+        respond(&s, &invitation(), Response::Declined, "me@videotron.ca").expect("answered");
         assert!(s.events(LOCAL).is_empty(), "declined later: taken out");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -318,14 +337,22 @@ mod tests {
     #[test]
     fn updates_cancellations_and_answers_are_taken_in() {
         let (s, dir) = store("apply");
-        respond(&s, &invitation(), Response::Accepted, "me@videotron.ca");
+        respond(&s, &invitation(), Response::Accepted, "me@videotron.ca").expect("answered");
         let moved = CalendarEvent { start: 1_795_603_600, end: 1_795_605_400, sequence: 1, reminders: Vec::new(), ..invitation() };
-        assert_eq!(apply_invitation(&s, Method::Request, std::slice::from_ref(&moved)), 1);
+        assert_eq!(apply_invitation(&s, Method::Request, std::slice::from_ref(&moved), "ann@gmail.example"), (1, None));
         let e = s.events(LOCAL);
         assert_eq!(e[0].start, 1_795_603_600);
         assert_eq!(e[0].my_response, Some(Response::Accepted), "the answer stays");
         assert_eq!(e[0].reminders, vec![10], "the user's reminders stay");
-        assert_eq!(apply_invitation(&s, Method::Cancel, &[invitation()]), 1);
+        // Forged: another organizer, an older message, a decline of it (R-2).
+        let forged = CalendarEvent { organizer: Some(Attendee::new("eve@elsewhere.example", "")), sequence: 5, ..invitation() };
+        assert_eq!(apply_invitation(&s, Method::Request, std::slice::from_ref(&forged), "eve@elsewhere.example"), (0, Some(Refusal::NotTheOrganizer)));
+        assert_eq!(apply_invitation(&s, Method::Cancel, std::slice::from_ref(&forged), "eve@elsewhere.example"), (0, Some(Refusal::NotTheOrganizer)));
+        assert_eq!(respond(&s, &forged, Response::Declined, "me@videotron.ca"), Err(Refusal::NotTheOrganizer));
+        assert_eq!(apply_invitation(&s, Method::Cancel, &[invitation()], "ann@gmail.example"), (0, Some(Refusal::Outdated)));
+        assert_eq!(s.events(LOCAL)[0].start, 1_795_603_600, "all of it left as it was");
+        let cancelled = CalendarEvent { sequence: 1, ..invitation() };
+        assert_eq!(apply_invitation(&s, Method::Cancel, &[cancelled], "ann@gmail.example"), (1, None));
         assert!(s.events(LOCAL).is_empty());
 
         // A meeting the user organizes: a guest's answer is recorded.
@@ -333,7 +360,9 @@ mod tests {
         assert!(mine.is_organizer && mine.organizer.as_ref().is_some_and(|o| o.is("me@videotron.ca")));
         let mut answer = mine.clone();
         answer.attendees = vec![Attendee { response: Response::Accepted, ..Attendee::new("zoe@studio.example", "") }];
-        assert_eq!(apply_invitation(&s, Method::Reply, &[answer]), 1);
+        // Someone else answering for Zoe changes nothing.
+        assert_eq!(apply_invitation(&s, Method::Reply, std::slice::from_ref(&answer), "eve@elsewhere.example"), (0, Some(Refusal::NotFromTheGuest)));
+        assert_eq!(apply_invitation(&s, Method::Reply, &[answer], "zoe@studio.example"), (1, None));
         assert_eq!(s.events(LOCAL)[0].attendee("zoe@studio.example").map(|a| a.response), Some(Response::Accepted));
         let _ = std::fs::remove_dir_all(dir);
     }
