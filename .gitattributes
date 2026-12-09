@@ -2,3 +2,5 @@
 *.manifest text eol=crlf
 # The Public Suffix List, embedded as published (LF endings, checked by its SHA-256 in CI).
 crates/safety/data/public_suffix_list.dat -text
+# Its sum file is read by sha256sum in CI: LF endings on every checkout, or the name ends in \r.
+crates/safety/data/public_suffix_list.dat.sha256 text eol=lf
