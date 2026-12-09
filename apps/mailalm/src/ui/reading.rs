@@ -89,8 +89,21 @@ impl MailApp {
         (auth, check)
     }
 
+    /// Whether a message is in a Junk folder.
+    fn in_junk(&self, key: &MessageKey) -> bool {
+        self.boxes.account(key.account).and_then(|st| st.folder(&key.folder)).is_some_and(|f| f.role == FolderRole::Junk)
+    }
+
+    /// Whether a message's pictures from the internet may load by its sender's approval, and its
+    /// sender be approved (R-7): its sender checks passed for the From address shown, by its
+    /// provider's own header, and it is not in Junk. A spoofed approved sender gets nothing.
+    fn sender_may_load_pictures(&self, key: &MessageKey, parsed: &Parsed) -> bool {
+        !self.in_junk(key) && self.sender_checks(key.account, parsed).1 == SenderCheck::Passed
+    }
+
     /// The view of the message being read, made when it has arrived.
     fn refresh_view(&mut self, ctx: &egui::Context) {
+        let trusted = self.reading.as_ref().and_then(|r| r.parsed.as_ref().map(|p| self.sender_may_load_pictures(&r.key, p))).unwrap_or(false);
         let Some(r) = &mut self.reading else {
             self.message_view = None;
             return;
@@ -101,7 +114,7 @@ impl MailApp {
         }
         self.next_view += 1;
         let mut view = MessageView::new(r.key.clone(), r.html.take(), self.next_view);
-        if self.settings.pictures_approved(&parsed.from.address) {
+        if trusted && self.settings.pictures_approved(&parsed.from.address) {
             view.load_pictures(ctx);
         }
         self.message_view = Some(view);
@@ -143,8 +156,7 @@ impl MailApp {
         let listed = summary.as_ref().map(|s| s.dmarc).unwrap_or_default();
         let picture = self.reading.as_ref().and_then(|r| {
             let address = r.parsed.as_ref()?.from.address.clone();
-            let junk = self.boxes.account(r.key.account).and_then(|st| st.folder(&r.key.folder)).is_some_and(|f| f.role == FolderRole::Junk);
-            Some((address, r.key.clone(), junk))
+            Some((address, r.key.clone(), self.in_junk(&r.key)))
         });
         if let Some((address, key, junk)) = &picture {
             self.senders.want(address, Some(key), listed, *junk);
@@ -156,6 +168,8 @@ impl MailApp {
             .as_ref()
             .and_then(|r| r.parsed.as_ref().map(|p| self.sender_checks(r.key.account, p)))
             .unwrap_or_else(|| (Authentication::default(), SenderCheck::NotVerified));
+        // "Always for this sender" only where the approval would count (R-7).
+        let may_approve = check == SenderCheck::Passed && !self.reading.as_ref().is_some_and(|r| self.in_junk(&r.key));
         let mut snooze_until: Option<i64> = None;
         egui::CentralPanel::default().frame(Frame::new().fill(t::panel())).show(ui, |ui| {
             let Some(r) = &self.reading else {
@@ -275,7 +289,7 @@ impl MailApp {
                         }
                         if let Some(v) = &mut view
                             && v.key == r.key
-                            && let Some(a) = v.pictures_banner(ui, &parsed.from.address)
+                            && let Some(a) = v.pictures_banner(ui, &parsed.from.address, may_approve)
                         {
                             view_action = Some(a);
                         }

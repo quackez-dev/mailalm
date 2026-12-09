@@ -116,8 +116,10 @@ impl MessageView {
         }
     }
 
-    /// The banner about the pictures from the internet; `sender` is who sent the message.
-    pub fn pictures_banner(&mut self, ui: &mut egui::Ui, sender: &str) -> Option<ViewAction> {
+    /// The banner about the pictures from the internet; `sender` is who sent the message, and
+    /// `may_approve` whether "Always for this sender" is offered: only for a message whose sender
+    /// checks passed for that address, out of Junk (R-7).
+    pub fn pictures_banner(&mut self, ui: &mut egui::Ui, sender: &str, may_approve: bool) -> Option<ViewAction> {
         if self.remote.is_empty() && self.loaded.is_empty() {
             return None;
         }
@@ -160,7 +162,7 @@ impl MessageView {
                     if ui.small_button(tr("Load for this message")).on_hover_text(tr("Fetches them now: their servers see that the message was opened, and from where.")).clicked() {
                         self.load_pictures(ui.ctx());
                     }
-                    if !sender.is_empty() && ui.small_button(tr("Always for this sender")).on_hover_text(trf!("Loads the pictures of {sender}'s messages without asking (Settings, Writing and reading)", sender = sender)).clicked() {
+                    if may_approve && !sender.is_empty() && ui.small_button(tr("Always for this sender")).on_hover_text(trf!("Loads the pictures of {sender}'s messages without asking (Settings, Writing and reading)", sender = sender)).clicked() {
                         self.load_pictures(ui.ctx());
                         action = Some(ViewAction::ApproveSender);
                     }
