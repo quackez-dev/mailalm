@@ -41,7 +41,9 @@
 //!
 //! A message in Junk, or whose DMARC failed (the reading pane's red alert), shows no picture at
 //! all, not even a contact's photo: a forged sender doesn't get the real one's face. Off in
-//! Settings, Security: nothing is looked up, nothing is shown, nothing is written.
+//! Settings, Security: nothing is looked up, nothing is shown, nothing is written (a lookup
+//! under way when it was turned off, or when every picture was forgotten, writes nothing: the
+//! [`Gate`]). A source turned off has its lookups waiting dropped.
 //!
 //! Every picture is cut to a disc of [`SIDE`] pixels, kept on disk with its date
 //! (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed;
@@ -61,6 +63,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
@@ -268,6 +271,35 @@ enum Got {
 /// it was of, what it found.
 type Done = (u64, Lane, Key, Got);
 
+/// The session's count of times every picture was forgotten or pictures turned off, shared with
+/// the lookups under way: one started under an older count writes nothing to the cache. A lookup
+/// writes holding it, and the count moves on holding it, so nothing is written once it has.
+#[derive(Clone, Default)]
+struct Gate(Arc<Mutex<u64>>);
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, u64> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The count moves on: the lookups under way write nothing more. The new count.
+    fn close(&self) -> u64 {
+        let mut count = self.lock();
+        *count += 1;
+        *count
+    }
+
+    /// `write` run, holding the count, when it is still `epoch`: whether it was.
+    fn write_if(&self, epoch: u64, write: impl FnOnce()) -> bool {
+        let count = self.lock();
+        if *count != epoch {
+            return false;
+        }
+        write();
+        true
+    }
+}
+
 /// The sender pictures of the session.
 pub(crate) struct Senders {
     /// The switches of Settings, Security.
@@ -290,8 +322,10 @@ pub(crate) struct Senders {
     asked: HashMap<Key, (PathBuf, String)>,
     /// What to ask of the workers at the next tick.
     asks: Vec<(AccountId, String)>,
-    /// How many times every picture was forgotten: a lookup started before brings nothing.
+    /// How many times every picture was forgotten or pictures turned off: a lookup started
+    /// before brings nothing, and writes nothing ([`Gate`], which holds the same count).
     epoch: u64,
+    gate: Gate,
     tx: Sender<Done>,
     rx: Receiver<Done>,
     next_texture: u64,
@@ -318,6 +352,7 @@ impl Senders {
             asked: HashMap::new(),
             asks: Vec::new(),
             epoch: 0,
+            gate: Gate::default(),
             tx,
             rx,
             next_texture: 0,
@@ -326,17 +361,50 @@ impl Senders {
         }
     }
 
-    /// The switches changed (Settings, Security). All off: nothing is shown or looked up. A
-    /// source turned off is no longer shown; a lookup of it already queued may still end.
+    /// The switches changed (Settings, Security). All off: nothing is shown or looked up, and
+    /// the lookups under way write nothing more. A source turned off is no longer shown, and its
+    /// lookups waiting are dropped (one under way ends; [`Senders::tick`] checks the switch again
+    /// before it starts one).
     pub(crate) fn set_choice(&mut self, choice: SenderPictures) {
         self.choice = choice;
         if !choice.on {
+            self.epoch = self.gate.close();
             self.jobs.clear();
             for s in self.slots.values_mut() {
                 s.busy = false;
             }
             self.asked.clear();
             self.asks.clear();
+            return;
+        }
+        let (kept, dropped): (VecDeque<Job>, VecDeque<Job>) = std::mem::take(&mut self.jobs).into_iter().partition(|j| self.source_on(j.key()));
+        self.jobs = kept;
+        for job in dropped {
+            self.free(job.key());
+        }
+        let asks = std::mem::take(&mut self.asks);
+        self.asks = asks.into_iter().filter(|(account, id)| self.source_on(&Key::Contact(*account, id.clone()))).collect();
+    }
+
+    /// Whether a source is on: pictures at all, and its own switch (a contact's: its origin's).
+    fn source_on(&self, key: &Key) -> bool {
+        self.choice.on
+            && match key {
+                Key::Domain(_) => self.choice.bimi,
+                Key::Gravatar(_) => self.choice.gravatar,
+                Key::Site(_) => self.choice.website,
+                Key::Contact(account, id) => self.contacts.values().flatten().find(|k| k.account == *account && k.id == *id).is_some_and(|k| match k.origin {
+                    ContactOrigin::Own | ContactOrigin::Other => self.choice.contacts,
+                    ContactOrigin::Directory => self.choice.directory,
+                }),
+            }
+    }
+
+    /// A lookup dropped before it ran: its slot no longer under way, to be looked up when it is
+    /// wanted again.
+    fn free(&mut self, key: &Key) {
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.busy = false;
         }
     }
 
@@ -608,14 +676,20 @@ impl Senders {
             let Some(job) = self.jobs.remove(i) else { break };
             let lane = job.lane();
             let key = job.key().clone();
+            // Its source turned off since it was queued: dropped.
+            if !self.source_on(&key) {
+                self.free(&key);
+                continue;
+            }
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             let mine = key.clone();
             let epoch = self.epoch;
+            let gate = self.gate.clone();
             let spawned = std::thread::Builder::new().name("mailalm-sender-picture".to_owned()).spawn(move || {
                 let now = crate::time::now();
                 // A lookup that panics ends as one that found nothing: its slot is freed.
-                let (key, got) = std::panic::catch_unwind(move || run(job, now)).unwrap_or((mine, Got::Nothing(now + cache::KEEP)));
+                let (key, got) = std::panic::catch_unwind(move || run(job, now, &gate, epoch)).unwrap_or((mine, Got::Nothing(now + cache::KEEP)));
                 let _ = tx.send((epoch, lane, key, got));
                 ctx.request_repaint();
             });
@@ -679,7 +753,8 @@ impl Senders {
     /// forgotten; what a lookup under way brings is dropped. Each is looked for again when it is
     /// next shown. The domains that passed DMARC stay (they are not pictures).
     pub(crate) fn forget_all(&mut self) -> std::io::Result<()> {
-        self.epoch += 1;
+        // First: a lookup under way writes nothing after this (one writing now has finished).
+        self.epoch = self.gate.close();
         self.slots.clear();
         self.jobs.clear();
         self.asked.clear();
@@ -748,8 +823,9 @@ fn contacts_by_address(pim: &Pim, accounts: &[Account]) -> HashMap<String, Vec<K
     out
 }
 
-/// A lookup, on its thread.
-fn run(job: Job, now: i64) -> (Key, Got) {
+/// A lookup, on its thread: what it finds is written to the cache only while the session's
+/// count is still `epoch` ([`Gate`]).
+fn run(job: Job, now: i64, gate: &Gate, epoch: u64) -> (Key, Got) {
     match job {
         Job::Cached { key, path, tag } => {
             let got = match cache::read(&path) {
@@ -765,7 +841,7 @@ fn run(job: Job, now: i64) -> (Key, Got) {
                 Err(_) => (Kind::Failed, Vec::new()),
             };
             let old = cache::read(&path);
-            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now)))
+            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now), gate, epoch))
         }
         Job::Kept { key, path, tag } => {
             let got = match cache::read(&path) {
@@ -786,7 +862,7 @@ fn run(job: Job, now: i64) -> (Key, Got) {
                 Key::Site(domain) => look_up_site(domain, until),
                 Key::Contact(..) => (Kind::None, Vec::new()),
             };
-            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now)))
+            (key, keep(&path, &within, settled(old, Entry { kind, at: now, tag, pixels }, now), gate, epoch))
         }
     }
 }
@@ -809,9 +885,12 @@ fn from_entry(e: Entry) -> Got {
     }
 }
 
-/// An entry kept on disk (a failure to write is only logged), and what it gives.
-fn keep(path: &std::path::Path, within: &std::path::Path, e: Entry) -> Got {
-    if let Err(err) = cache::write(path, within, &e) {
+/// An entry kept on disk, while the session's count is still `epoch` (a failure to write is
+/// only logged), and what it gives.
+fn keep(path: &std::path::Path, within: &std::path::Path, e: Entry, gate: &Gate, epoch: u64) -> Got {
+    let mut written = Ok(());
+    gate.write_if(epoch, || written = cache::write(path, within, &e));
+    if let Err(err) = written {
         log::warn!("a sender picture could not be kept: {err}");
     }
     from_entry(e)

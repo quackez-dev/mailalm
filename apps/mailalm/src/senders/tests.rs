@@ -413,6 +413,56 @@ fn forgetting_all_pictures_deletes_them_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A source turned off has its lookups waiting dropped, their slots freed; turned on again, they
+/// are looked up when wanted.
+#[test]
+fn turning_a_source_off_drops_its_lookups_waiting() {
+    let folder = scratch("switch");
+    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    s.message_read(&key(1), Some("mx; dmarc=pass header.from=example.com"), "zoe@example.com");
+    s.want("zoe@example.com", Some(&key(1)), Dmarc::Unknown, false);
+    assert_eq!(s.jobs.len(), 1, "Gravatar first");
+    s.set_choice(SenderPictures { gravatar: false, ..SenderPictures::default() });
+    assert!(s.jobs.is_empty(), "nothing more goes to Gravatar");
+    let gravatar = Key::Gravatar("zoe@example.com".to_owned());
+    assert!(s.slots.get(&gravatar).is_some_and(|slot| !slot.busy && !slot.done));
+    assert!(!s.source_on(&gravatar) && s.source_on(&Key::Domain("example.com".to_owned())));
+    // The next source is asked instead.
+    s.want("zoe@example.com", Some(&key(1)), Dmarc::Unknown, false);
+    assert_eq!(s.jobs.iter().map(|j| j.key().clone()).collect::<Vec<_>>(), [Key::Domain("example.com".to_owned())]);
+    // A contact unknown (or whose kind is off) is off.
+    assert!(!s.source_on(&Key::Contact(AccountId(1), "nobody".to_owned())));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Once every picture is forgotten, or pictures are turned off, a lookup under way writes nothing
+/// to the cache.
+#[test]
+fn a_lookup_under_way_writes_nothing_once_forgotten_or_off() {
+    let folder = scratch("gate-write");
+    std::fs::create_dir_all(folder.join("3")).expect("an account's cache");
+    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    let photo = |id: &str| Job::Photo {
+        key: Key::Contact(AccountId(3), id.to_owned()),
+        path: cache::photo_path(&folder, 3, id),
+        within: folder.join("3"),
+        tag: "t".to_owned(),
+        result: Ok(None),
+    };
+    let (gate, before) = (s.gate.clone(), s.epoch);
+    let _ = run(photo("a"), 1_800_000_000, &gate, before);
+    assert!(cache::photo_path(&folder, 3, "a").is_file(), "written while current");
+    s.forget_all().expect("forgotten");
+    let _ = run(photo("b"), 1_800_000_000, &gate, before);
+    assert!(!cache::photo_path(&folder, 3, "b").exists(), "nothing written after forgetting");
+    let now = s.epoch;
+    s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
+    let _ = run(photo("c"), 1_800_000_000, &gate, now);
+    assert!(!cache::photo_path(&folder, 3, "c").exists(), "nothing written once off");
+    assert_eq!(s.epoch, 2);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 // ---- the pictures ----
 
 #[test]
@@ -553,7 +603,7 @@ fn the_people_search_shows_known_pictures_only() {
     s.want_person("jo@example.com");
     assert_eq!(s.jobs.len(), 2);
     // Gravatar had nothing kept for this address: looked up at once if this person writes.
-    let (key, got) = run(s.jobs.pop_front().expect("the Gravatar job"), 1_800_000_000);
+    let (key, got) = run(s.jobs.pop_front().expect("the Gravatar job"), 1_800_000_000, &s.gate, s.epoch);
     assert_eq!(key, Key::Gravatar("jo@example.com".to_owned()));
     assert!(matches!(got, Got::Nothing(1_800_000_000)));
     // Off: nothing.
