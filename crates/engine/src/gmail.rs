@@ -243,6 +243,36 @@ fn removable(wire: &str) -> bool {
     wire == "INBOX" || wire.starts_with("CATEGORY_") || (!wire.is_empty() && !SYSTEM.iter().any(|(id, _, _)| *id == wire))
 }
 
+fn is_category(wire: &str) -> bool {
+    wire.starts_with("CATEGORY_")
+}
+
+/// The labels a move from the folder of label `from` to that of `to` takes off (Trash, Sent and
+/// Drafts aside): the one it leaves, if MailALM may take it off; out of the Inbox too to Spam
+/// ("Report spam"), and Spam's own from it. A category (Primary, Social…) is a view of the Inbox:
+/// a message moved from it to another folder leaves the Inbox (its category stays, as Gmail's
+/// own "Move to" does), and moved to another category changes category in the Inbox.
+fn labels_taken_off<'a>(from: &'a str, from_role: FolderRole, to: &str, to_role: FolderRole) -> Vec<&'a str> {
+    let mut remove: Vec<&str> = Vec::new();
+    if to_role == FolderRole::Junk {
+        remove.push("INBOX");
+    } else if from_role == FolderRole::Junk {
+        remove.push("SPAM");
+    }
+    let leaves = if is_category(from) && !is_category(to) {
+        // Moved to the Inbox itself: nothing to take off (the move adds INBOX, there already).
+        (to != "INBOX").then_some("INBOX")
+    } else {
+        removable(from).then_some(from)
+    };
+    if let Some(label) = leaves
+        && !remove.contains(&label)
+    {
+        remove.push(label);
+    }
+    remove
+}
+
 /// A path not yet taken: `path`, else `path (2)`, `path (3)`…
 fn unique(path: String, taken: &HashSet<String>) -> String {
     if !taken.contains(&path) {
@@ -1134,16 +1164,7 @@ impl Gmail {
             self.call(|c| c.untrash(ids))?;
             return if add.is_empty() { Ok(()) } else { self.call(|c| c.modify(ids, &add, &[])) };
         }
-        let mut remove: Vec<&str> = Vec::new();
-        if to.role == FolderRole::Junk {
-            // As "Report spam": out of the Inbox too.
-            remove.push("INBOX");
-        } else if from.role == FolderRole::Junk {
-            remove.push("SPAM");
-        }
-        if removable(&from.wire) && !remove.contains(&from.wire.as_str()) {
-            remove.push(from.wire.as_str());
-        }
+        let remove = labels_taken_off(&from.wire, from.role, &to.wire, to.role);
         if add.is_empty() && remove.is_empty() {
             return Ok(());
         }
@@ -1262,6 +1283,23 @@ mod tests {
         assert!(!removable("DRAFT"));
         assert!(!removable("STARRED"));
         assert!(!removable(""));
+    }
+
+    /// Moved or snoozed from a category, a message leaves the Inbox; between categories, it only
+    /// changes category.
+    #[test]
+    fn a_move_from_a_category_leaves_the_inbox() {
+        use FolderRole::{Archive, Inbox, Junk, Other};
+        let off = |from: &str, from_role, to: &str, to_role| labels_taken_off(from, from_role, to, to_role).join(",");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "Label_7", Other), "INBOX");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "", Archive), "INBOX");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "CATEGORY_UPDATES", Other), "CATEGORY_SOCIAL");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "INBOX", Inbox), "");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "SPAM", Junk), "INBOX");
+        assert_eq!(off("INBOX", Inbox, "Label_7", Other), "INBOX");
+        assert_eq!(off("Label_7", Other, "INBOX", Inbox), "Label_7");
+        assert_eq!(off("SPAM", Junk, "INBOX", Inbox), "SPAM");
+        assert_eq!(off("STARRED", Other, "Label_7", Other), "");
     }
 
     /// A quick check lists a folder again only when the history since its mark touched it.
