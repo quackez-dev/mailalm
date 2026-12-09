@@ -7,7 +7,7 @@ use egui::{Align, Color32, Frame, Id, Layout, Margin, RichText, ScrollArea, Sens
 use mailalm_engine::{Command, UnsubscribeHow};
 use mailalm_mime::{AttachmentInfo, Outgoing, Parsed, Unsubscribe};
 use mailalm_model::{AccountId, FolderRole, Person};
-use mailalm_safety::{Authentication, Verdict};
+use mailalm_safety::{Authentication, SenderCheck, Verdict};
 
 use super::strip::{self, StripAction};
 use super::{MailApp, MenuPlace, avatar_color, menu_item, menu_of, pane_button, paint_avatar, people};
@@ -42,9 +42,20 @@ enum Action {
     Unread,
 }
 
-/// SPF, DKIM and DMARC all pass: the mockup's "Sender verified".
-fn verified(a: &Authentication) -> bool {
-    [&a.spf, &a.dkim, &a.dmarc].iter().all(|c| c.verdict == Verdict::Pass)
+/// The mockup's "Sender verified": SPF, DKIM and DMARC all pass, the DMARC result names its
+/// domain, and that is the domain of the From address shown, of a message naming one sender
+/// (`check`, [`mailalm_mime::sender_check`]: MSG-2).
+fn verified(a: &Authentication, check: SenderCheck) -> bool {
+    check == SenderCheck::Passed && a.dmarc_domain.is_some() && [&a.spf, &a.dkim, &a.dmarc].iter().all(|c| c.verdict == Verdict::Pass)
+}
+
+/// The domain of the sender shown (`security@bank.example` → `bank.example`), lowercase; what is
+/// shown of it when it has no domain.
+fn shown_domain(from: &Person) -> String {
+    match from.address.rsplit_once('@') {
+        Some((_, domain)) => domain.trim_end_matches('.').to_ascii_lowercase(),
+        None => from.display().to_owned(),
+    }
 }
 
 /// A badge of the reading pane: its 14-point icon and its text in 12 points, on `bg` (framed by
@@ -69,10 +80,13 @@ fn full_width_line(ui: &mut Ui) {
 
 impl MailApp {
     /// A message's sender checks as MailALM believes them (R-1): only those its account's own
-    /// provider wrote; none for mail kept on this PC.
-    pub(super) fn sender_auth(&self, account: AccountId, parsed: &Parsed) -> Authentication {
+    /// provider wrote, none for mail kept on this PC; and what they say of the sender shown
+    /// (a failure for a message naming several: MSG-2).
+    pub(super) fn sender_checks(&self, account: AccountId, parsed: &Parsed) -> (Authentication, SenderCheck) {
         let verifier = mailalm_mime::verifier_of(self.account(account));
-        mailalm_safety::authentication(parsed.authentication_results.as_deref(), &verifier)
+        let auth = mailalm_safety::authentication(parsed.authentication_results.as_deref(), &verifier);
+        let check = mailalm_mime::sender_check(&auth, &parsed.from.address, parsed.several_senders);
+        (auth, check)
     }
 
     /// The view of the message being read, made when it has arrived.
@@ -103,7 +117,7 @@ impl MailApp {
             self.strips.retain(|k, _| open.contains(k));
         }
         // Review… clicked: which attachment, from whom, and the message's sender checks.
-        let mut review_request: Option<(usize, AttachmentInfo, Person, Authentication)> = None;
+        let mut review_request: Option<(usize, AttachmentInfo, Person, Authentication, SenderCheck)> = None;
         // What else the attachment strip asked.
         let mut strip_request: Option<StripAction> = None;
         let mut action: Option<Action> = None;
@@ -137,7 +151,11 @@ impl MailApp {
         }
         let picture = picture.and_then(|(address, key, junk)| self.senders.picture(&address, Some(&key), listed, junk));
         // The message's sender checks: its provider's only.
-        let auth = self.reading.as_ref().and_then(|r| r.parsed.as_ref().map(|p| self.sender_auth(r.key.account, p))).unwrap_or_default();
+        let (auth, check) = self
+            .reading
+            .as_ref()
+            .and_then(|r| r.parsed.as_ref().map(|p| self.sender_checks(r.key.account, p)))
+            .unwrap_or_else(|| (Authentication::default(), SenderCheck::NotVerified));
         let mut snooze_until: Option<i64> = None;
         egui::CentralPanel::default().frame(Frame::new().fill(t::panel())).show(ui, |ui| {
             let Some(r) = &self.reading else {
@@ -224,16 +242,24 @@ impl MailApp {
                         });
                         ui.label(RichText::new(date).size(12.0).color(t::muted()));
                     });
-                    if let Some(alert) = mailalm_safety::dmarc_alert(&auth, &parsed.from.address) {
+                    // The red banner: a sender that fails DMARC, or a message naming several
+                    // senders (MSG-2: its checks can't say which one they were about).
+                    let alert = mailalm_safety::dmarc_alert(&auth, &parsed.from.address);
+                    if alert.is_some() || parsed.several_senders {
+                        let domain = alert.as_ref().map_or_else(|| shown_domain(&parsed.from), |a| a.domain.clone());
                         Frame::new().fill(t::danger_bg()).stroke(Stroke::new(1.0, t::danger())).corner_radius(6).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(trf!("This message may not come from {domain}", domain = alert.domain)).strong().color(t::danger()));
-                            let text = match (&alert.checked_by, &alert.action) {
-                                (None, None) => trf!("It says it comes from {domain}, but that domain's DMARC check failed. Don't trust its links, its attachments or what it asks of you.", domain = alert.domain),
-                                (Some(by), None) => trf!("It says it comes from {domain}, but that domain's DMARC check failed (checked by {by}). Don't trust its links, its attachments or what it asks of you.", domain = alert.domain, by = by),
-                                (None, Some(policy)) => trf!("It says it comes from {domain}, but that domain's DMARC check failed; the domain asks for such mail to be handled as: {action}. Don't trust its links, its attachments or what it asks of you.", domain = alert.domain, action = policy),
-                                (Some(by), Some(policy)) => trf!("It says it comes from {domain}, but that domain's DMARC check failed (checked by {by}); the domain asks for such mail to be handled as: {action}. Don't trust its links, its attachments or what it asks of you.", domain = alert.domain, by = by, action = policy),
+                            ui.label(RichText::new(trf!("This message may not come from {domain}", domain = domain)).strong().color(t::danger()));
+                            let text = match &alert {
+                                _ if parsed.several_senders => tr("It names more than one sender, so its sender checks can't tell which one sent it. Don't trust its links, its attachments or what it asks of you.").to_owned(),
+                                None => String::new(),
+                                Some(alert) => match (&alert.checked_by, &alert.action) {
+                                    (None, None) => trf!("It says it comes from {domain}, but that domain's DMARC check failed. Don't trust its links, its attachments or what it asks of you.", domain = alert.domain),
+                                    (Some(by), None) => trf!("It says it comes from {domain}, but that domain's DMARC check failed (checked by {by}). Don't trust its links, its attachments or what it asks of you.", domain = alert.domain, by = by),
+                                    (None, Some(policy)) => trf!("It says it comes from {domain}, but that domain's DMARC check failed; the domain asks for such mail to be handled as: {action}. Don't trust its links, its attachments or what it asks of you.", domain = alert.domain, action = policy),
+                                    (Some(by), Some(policy)) => trf!("It says it comes from {domain}, but that domain's DMARC check failed (checked by {by}); the domain asks for such mail to be handled as: {action}. Don't trust its links, its attachments or what it asks of you.", domain = alert.domain, by = by, action = policy),
+                                },
                             };
                             ui.label(RichText::new(text).size(12.5).color(t::text()));
                         });
@@ -242,7 +268,7 @@ impl MailApp {
                     // follow-up.
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        if verified(&auth) {
+                        if verified(&auth, check) {
                             badge(ui, Icon::ShieldCheck, tr("Sender verified · SPF, DKIM, DMARC pass"), t::ok(), t::ok_bg(), false);
                         } else {
                             attachments::auth_pills(ui, &auth);
@@ -303,7 +329,7 @@ impl MailApp {
                     match strip::show(ui, &parsed.attachments, state, &reviewed) {
                         Some(StripAction::Review(index)) => {
                             if let Some(a) = parsed.attachments.get(index) {
-                                review_request = Some((index, a.clone(), parsed.from.clone(), auth.clone()));
+                                review_request = Some((index, a.clone(), parsed.from.clone(), auth.clone(), check));
                             }
                         }
                         Some(other) => strip_request = Some(other),
@@ -349,10 +375,10 @@ impl MailApp {
         if let Some(a) = view_action {
             self.view_action(a);
         }
-        if let Some((index, info, sender, auth)) = review_request
+        if let Some((index, info, sender, auth, check)) = review_request
             && let Some(key) = self.reading.as_ref().map(|r| r.key.clone())
         {
-            self.start_review(key, index, info, sender, auth);
+            self.start_review(key, index, info, sender, auth, check);
         }
         if let Some(a) = strip_request {
             self.strip_action(a);
@@ -387,10 +413,10 @@ impl MailApp {
     }
 
     /// Asks the account's worker for one attachment, and opens its approval dialog.
-    pub(super) fn start_review(&mut self, key: MessageKey, index: usize, info: AttachmentInfo, sender: Person, auth: mailalm_safety::Authentication) {
+    pub(super) fn start_review(&mut self, key: MessageKey, index: usize, info: AttachmentInfo, sender: Person, auth: Authentication, check: SenderCheck) {
         let command = Command::Attachment { folder: key.folder.clone(), uid: key.uid, index };
         if self.send(key.account, command) {
-            self.review = Some(Review::new(key, index, info, sender, auth));
+            self.review = Some(Review::new(key, index, info, sender, auth, check));
         } else {
             self.warn(tr("The account is not running: the attachment cannot be read."));
         }

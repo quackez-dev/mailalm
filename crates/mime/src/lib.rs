@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mail_builder::mime::MimePart;
 use mail_parser::{AddressList, Message, MessagePart, MessageParser, PartKind};
 use mailalm_model::{Account, Flags, Person, Provider, SenderDmarc, Summary};
-use mailalm_safety::SenderCheck;
+use mailalm_safety::{Authentication, SenderCheck};
 
 mod unsubscribe;
 
@@ -90,6 +90,10 @@ pub struct Parsed {
     /// receiving provider made (read by `mailalm_safety::authentication`, believed only when the
     /// account's provider wrote it: [`verifier_of`]).
     pub authentication_results: Option<String>,
+    /// The message names more than one sender: several From headers, or several addresses (or a
+    /// group) in its From. The sender checks can't say which one they were about, and the one
+    /// shown may not be the one checked: it is treated as a failure ([`sender_check`], MSG-2).
+    pub several_senders: bool,
     /// How to leave the mailing list the message came from (`List-Unsubscribe`, RFC 2369 and
     /// 8058), when it says.
     pub unsubscribe: Option<Unsubscribe>,
@@ -128,6 +132,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
         references: references(&m),
         unsubscribe: unsubscribe_of(&m),
         authentication_results: first_authentication_results(&m),
+        several_senders: several_senders(&m),
         ..Parsed::default()
     };
 
@@ -216,7 +221,7 @@ pub fn summary_from_header(uid: u32, header: &[u8], flags: Flags, size: u32, int
         s.has_attachments = m.content_type().is_some_and(|c| {
             c.ctype().eq_ignore_ascii_case("multipart") && c.subtype().is_some_and(|sub| sub.eq_ignore_ascii_case("mixed"))
         });
-        s.dmarc = sender_dmarc(first_authentication_results(&m).as_deref(), &s.from.address, verifier);
+        s.dmarc = sender_dmarc(first_authentication_results(&m).as_deref(), &s.from.address, several_senders(&m), verifier);
     }
     s
 }
@@ -225,6 +230,11 @@ pub fn summary_from_header(uid: u32, header: &[u8], flags: Flags, size: u32, int
 /// [`MAX_AUTH_HEADER`] characters: the receiving provider's sender checks.
 fn first_authentication_results(m: &Message<'_>) -> Option<String> {
     m.headers().all("Authentication-Results").next().map(|h| String::from_utf8_lossy(h.raw_value()).chars().take(MAX_AUTH_HEADER).collect())
+}
+
+/// Whether a message names more than one sender (see [`Parsed::several_senders`]).
+fn several_senders(m: &Message<'_>) -> bool {
+    m.headers().all("From").nth(1).is_some() || m.from().is_some_and(|l| l.has_groups() || l.mailboxes().nth(1).is_some())
 }
 
 /// Whose sender checks MailALM believes for an account's mail (R-1): Gmail's for a Gmail
@@ -250,12 +260,19 @@ fn listed(check: SenderCheck) -> SenderDmarc {
     }
 }
 
+/// What a message's sender checks (`auth`) say of its sender, the From address shown
+/// (`mailalm_safety::sender_dmarc`); a failure when the message names several senders, whatever
+/// the checks say (MSG-2).
+pub fn sender_check(auth: &Authentication, from_address: &str, several_senders: bool) -> SenderCheck {
+    if several_senders { SenderCheck::Failed } else { mailalm_safety::sender_dmarc(auth, from_address) }
+}
+
 /// What a message's DMARC result says of its sender, as the reading pane reads it
-/// (`mailalm_safety`): its first `Authentication-Results`, believed only when `verifier` wrote it,
-/// and its From address.
-fn sender_dmarc(authentication_results: Option<&str>, from_address: &str, verifier: &Verifier) -> SenderDmarc {
+/// ([`sender_check`]): its first `Authentication-Results`, believed only when `verifier` wrote it,
+/// its From address, and whether it names several senders.
+fn sender_dmarc(authentication_results: Option<&str>, from_address: &str, several_senders: bool, verifier: &Verifier) -> SenderDmarc {
     let auth = mailalm_safety::authentication(authentication_results, verifier);
-    listed(mailalm_safety::sender_dmarc(&auth, from_address))
+    listed(sender_check(&auth, from_address, several_senders))
 }
 
 /// The most of a message's source read for its header in [`sender_dmarc_of_source`].
@@ -290,7 +307,7 @@ pub fn complete_summary(s: &mut Summary, parsed: &Parsed, verifier: &Verifier) {
         s.references = mailalm_model::mail::capped_references(parsed.references.clone());
     }
     // What DMARC says of the sender: Graph's listings don't give it, the whole message does.
-    s.dmarc = sender_dmarc(parsed.authentication_results.as_deref(), &parsed.from.address, verifier);
+    s.dmarc = sender_dmarc(parsed.authentication_results.as_deref(), &parsed.from.address, parsed.several_senders, verifier);
 }
 
 /// The first identifier of `In-Reply-To`, cleaned, without angle brackets.

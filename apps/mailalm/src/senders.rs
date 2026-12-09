@@ -290,13 +290,14 @@ impl Senders {
     }
 
     /// A message was read: its DMARC result (`auth`, its sender checks as the account's provider
-    /// made them) is kept for its pictures, and a domain that passed is remembered (on disk) as
-    /// one whose logo may be looked up.
-    pub(crate) fn message_read(&mut self, key: &MessageKey, auth: &Authentication, from: &str) {
+    /// made them; a failure when it names several senders) is kept for its pictures, and a domain
+    /// that passed is remembered (on disk) as one whose logo may be looked up.
+    pub(crate) fn message_read(&mut self, key: &MessageKey, auth: &Authentication, from: &str, several_senders: bool) {
         if !self.choice.on {
             return;
         }
         let (domain, dmarc) = dmarc_of(auth, from);
+        let dmarc = if several_senders { Dmarc::Failed } else { dmarc };
         if self.seen.len() >= MAX_SEEN {
             self.seen.clear();
         }

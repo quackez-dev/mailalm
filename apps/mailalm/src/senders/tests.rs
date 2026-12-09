@@ -279,14 +279,19 @@ fn the_internet_is_asked_only_for_a_message_that_passed() {
     s.want("zoe@example.com", None, Dmarc::Failed, false);
     assert!(s.jobs.is_empty());
     // A message read fails: what the list says of it no longer counts.
-    s.message_read(&key(1), &auth("mx.google.com; dmarc=fail header.from=example.com"), "zoe@example.com");
+    s.message_read(&key(1), &auth("mx.google.com; dmarc=fail header.from=example.com"), "zoe@example.com", false);
     s.want("zoe@example.com", Some(&key(1)), Dmarc::Passed, false);
     assert!(s.jobs.is_empty());
+    // A message naming several senders fails, even with a pass (MSG-2).
+    s.message_read(&key(4), &auth("mx.google.com; dmarc=pass header.from=example.com"), "zoe@example.com", true);
+    s.want("zoe@example.com", Some(&key(4)), Dmarc::Passed, false);
+    assert!(s.jobs.is_empty(), "several senders");
+    assert_eq!(s.seen.get(&key(4)), Some(&Dmarc::Failed));
     // In Junk: nothing, even passed.
     s.want("zoe@example.com", None, Dmarc::Passed, true);
     assert!(s.jobs.is_empty(), "nothing in Junk");
     // A message read passes: the domain is remembered (on disk too); its Gravatar is asked first.
-    s.message_read(&key(2), &auth("mx.google.com; dmarc=pass header.from=example.com"), "zoe@example.com");
+    s.message_read(&key(2), &auth("mx.google.com; dmarc=pass header.from=example.com"), "zoe@example.com", false);
     assert!(dir.join("senders").join("dmarc.json").is_file());
     s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 1);
@@ -308,7 +313,7 @@ fn the_internet_is_asked_only_for_a_message_that_passed() {
     // Off: nothing more is recorded or asked.
     s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
     assert!(s.jobs.is_empty());
-    s.message_read(&key(3), &auth("mx.google.com; dmarc=pass header.from=third.example"), "a@third.example");
+    s.message_read(&key(3), &auth("mx.google.com; dmarc=pass header.from=third.example"), "a@third.example", false);
     s.want("a@third.example", None, Dmarc::Passed, false);
     assert!(s.jobs.is_empty() && !s.seen.contains_key(&key(3)));
     let _ = std::fs::remove_dir_all(&dir);
@@ -372,7 +377,7 @@ fn forgetting_all_pictures_deletes_them_only() {
     cache::write(&cache::site_path(&dir, "example.com"), &dir, &none).expect("written");
     std::fs::create_dir_all(dir.join("3")).expect("an account's cache");
     cache::write(&cache::photo_path(&dir, 3, "c1"), &dir.join("3"), &picture).expect("written");
-    s.message_read(&key(1), &auth("mx.google.com; dmarc=pass header.from=example.com"), "zoe@example.com");
+    s.message_read(&key(1), &auth("mx.google.com; dmarc=pass header.from=example.com"), "zoe@example.com", false);
     let k = s.kept();
     assert_eq!(k.pictures, 3, "the entry saying there is none is not a picture");
     assert!(k.bytes >= 3 * u64::from(SIDE * SIDE * 4));

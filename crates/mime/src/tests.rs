@@ -132,6 +132,34 @@ From: zoe@example.com\r\n\r\n";
     assert_eq!(summary_from_header(1, imap, Flags::default(), 1, None, &Verifier::Imap("imap.example.net".to_owned())).dmarc, SenderDmarc::Passed);
 }
 
+/// A message that names several senders fails, whatever its checks say: they can't tell which
+/// sender they were about, and the one shown may not be the one checked (MSG-2).
+#[test]
+fn several_senders_fail() {
+    let pass = "Authentication-Results: mx.google.com; dkim=pass header.d=bank.example; dmarc=pass header.from=bank.example\r\n";
+    let two_headers = format!("{pass}From: security@bank.example\r\nFrom: security@evil.example\r\nSubject: x\r\n\r\nbody\r\n");
+    let two_addresses = format!("{pass}From: security@bank.example, security@evil.example\r\nSubject: x\r\n\r\nbody\r\n");
+    let group = format!("{pass}From: Bank: security@bank.example;\r\nSubject: x\r\n\r\nbody\r\n");
+    let one = format!("{pass}From: Bank <security@bank.example>\r\nSubject: x\r\n\r\nbody\r\n");
+    for raw in [&two_headers, &two_addresses, &group] {
+        let p = parse(raw.as_bytes()).expect("a message");
+        assert!(p.several_senders, "{raw}");
+        assert_eq!(summary_from_header(1, raw.as_bytes(), Flags::default(), 1, None, &Verifier::Gmail).dmarc, SenderDmarc::Failed, "{raw}");
+        let mut s = Summary::default();
+        complete_summary(&mut s, &p, &Verifier::Gmail);
+        assert_eq!(s.dmarc, SenderDmarc::Failed, "{raw}");
+        let auth = mailalm_safety::authentication(p.authentication_results.as_deref(), &Verifier::Gmail);
+        assert_eq!(sender_check(&auth, &p.from.address, p.several_senders), SenderCheck::Failed);
+    }
+    let p = parse(one.as_bytes()).expect("a message");
+    assert!(!p.several_senders);
+    assert_eq!(summary_from_header(1, one.as_bytes(), Flags::default(), 1, None, &Verifier::Gmail).dmarc, SenderDmarc::Passed);
+    let auth = mailalm_safety::authentication(p.authentication_results.as_deref(), &Verifier::Gmail);
+    assert_eq!(sender_check(&auth, &p.from.address, p.several_senders), SenderCheck::Passed);
+    // Several senders fail even when nothing is believed (mail kept on this PC).
+    assert_eq!(summary_from_header(1, two_headers.as_bytes(), Flags::default(), 1, None, &Verifier::Nobody).dmarc, SenderDmarc::Failed);
+}
+
 /// Whose checks each kind of account believes.
 #[test]
 fn each_account_has_its_verifier() {
