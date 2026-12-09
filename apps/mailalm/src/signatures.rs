@@ -1,9 +1,12 @@
 //! What each account writes with (C4, PLAN.md section 8): its signature, its templates and its
 //! quick replies, kept in the settings, and where a signature goes in a message. A signature and
 //! a template are kept as the small HTML MailALM's editor writes (`mailalm_compose::to_html`),
-//! read back through the editor's import like any HTML; a quick reply is plain text.
+//! read back through the editor's import like any HTML, with their pictures (kept in files of
+//! their own beside the settings, [`pictures`]); a quick reply is plain text.
 
-use mailalm_compose::{Document, import_html, plain_text};
+pub mod pictures;
+
+use mailalm_compose::{Document, InlineImage, Kind, import_html, plain_text};
 use mailalm_model::AccountId;
 use serde::{Deserialize, Serialize};
 
@@ -21,11 +24,76 @@ pub struct Writing {
     pub templates: Vec<Template>,
     #[serde(default)]
     pub quick_replies: Vec<QuickReply>,
+    /// The pictures its signature and templates show, by content id (each once): kept in files
+    /// of their own ([`pictures`]), not in the settings file.
+    #[serde(skip)]
+    pub pictures: Vec<InlineImage>,
 }
 
 impl Writing {
     pub fn new(account: AccountId) -> Writing {
-        Writing { account, signature: String::new(), templates: Vec::new(), quick_replies: Vec::new() }
+        Writing { account, signature: String::new(), templates: Vec::new(), quick_replies: Vec::new(), pictures: Vec::new() }
+    }
+
+    /// The HTML of its signature and of each template.
+    fn htmls(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.signature.as_str()).chain(self.templates.iter().map(|t| t.html.as_str()))
+    }
+
+    /// The content ids of the pictures its signature and templates show, each once.
+    pub fn shown_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for html in self.htmls() {
+            for id in pictures::picture_ids(html) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// The signature as the editor puts it in a message or opens it, with its pictures; `None`
+    /// for none.
+    pub fn signature_document(&self) -> Option<Document> {
+        signature_document(&self.signature, &self.pictures)
+    }
+
+    /// A template's text, with its pictures.
+    pub fn template_document(&self, template: &Template) -> Document {
+        import_html(&template.html, &pictures::shown_in(&template.html, &self.pictures))
+    }
+
+    /// `doc` (a signature or a template being saved) as it is kept with this account's pictures:
+    /// each of its pictures under a content id that can name its file and that no other picture
+    /// of the account has (else a new one, its paragraphs following); and the account's pictures
+    /// with its own added.
+    pub fn with_pictures_of(&self, doc: &Document) -> (Document, Vec<InlineImage>) {
+        let mut pool = self.pictures.clone();
+        let mut paragraphs = doc.paragraphs.clone();
+        let mut images: Vec<InlineImage> = Vec::with_capacity(doc.images.len());
+        for image in &doc.images {
+            let keeps_id = pictures::file_safe(&image.content_id) && pool.iter().all(|p| p.content_id != image.content_id || p == image);
+            let kept = if keeps_id { image.clone() } else { image.renamed() };
+            if kept.content_id != image.content_id {
+                for p in &mut paragraphs {
+                    if matches!(&p.kind, Kind::Image(id) if *id == image.content_id) {
+                        p.kind = Kind::Image(kept.content_id.clone());
+                    }
+                }
+            }
+            if !pool.iter().any(|p| p.content_id == kept.content_id) {
+                pool.push(kept.clone());
+            }
+            images.push(kept);
+        }
+        (Document::from_parts(paragraphs, images), pool)
+    }
+
+    /// Forgets the pictures its signature and templates no longer show.
+    pub fn drop_unused_pictures(&mut self) {
+        let shown = self.shown_ids();
+        self.pictures.retain(|p| shown.contains(&p.content_id));
     }
 }
 
@@ -48,9 +116,9 @@ pub struct QuickReply {
 }
 
 /// The signature as the editor puts it in a message (where `mailalm_compose::signature_slot`
-/// says); `None` for none.
-pub fn signature_document(html: &str) -> Option<Document> {
-    let doc = import_html(html, &[]);
+/// says), with those of `pool` its HTML shows; `None` for none.
+pub fn signature_document(html: &str, pool: &[InlineImage]) -> Option<Document> {
+    let doc = import_html(html, &pictures::shown_in(html, pool));
     (!doc.is_empty()).then_some(doc)
 }
 
@@ -108,10 +176,10 @@ mod tests {
 
     #[test]
     fn a_signature_as_the_editor_puts_it() {
-        let doc = signature_document("<p>Alex <b>Morin</b></p><p>Videotron</p>").expect("a signature");
+        let doc = signature_document("<p>Alex <b>Morin</b></p><p>Videotron</p>", &[]).expect("a signature");
         let texts: Vec<String> = doc.paragraphs.iter().map(Paragraph::text).collect();
         assert_eq!(texts, ["Alex Morin", "Videotron"]);
-        assert!(signature_document("  <p> </p>").is_none());
+        assert!(signature_document("  <p> </p>", &[]).is_none());
         assert_eq!(signature_text("<p>Alex</p>").as_deref(), Some("-- \nAlex"));
         assert_eq!(signature_text(""), None);
     }
@@ -145,6 +213,7 @@ mod tests {
             signature: "<p>Alex</p>".into(),
             templates: vec![Template { name: "Invoice".into(), subject: "Your invoice".into(), html: "<p>Here it is.</p>".into() }],
             quick_replies: vec![QuickReply { name: "Thanks".into(), text: "Thank you!".into() }],
+            pictures: Vec::new(),
         };
         let json = serde_json::to_string(&w).expect("written");
         assert_eq!(serde_json::from_str::<Writing>(&json).expect("read"), w);

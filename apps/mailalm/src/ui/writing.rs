@@ -10,10 +10,11 @@ use mailalm_model::AccountId;
 use super::MailApp;
 use super::controls::{self, Look, card, card_title, muted, note};
 use crate::fonts;
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::icons::Icon;
 use crate::send_queue::{UNDO_MAX, UNDO_MIN};
-use crate::signatures::{MAX_SAVED, QuickReply, Template};
+use crate::settings::Settings;
+use crate::signatures::{MAX_SAVED, QuickReply, Template, Writing, pictures};
 use crate::theme as t;
 
 /// What is being edited.
@@ -140,8 +141,22 @@ impl MailApp {
             note(ui, tr("The text goes to the Antidote installed on this PC only (127.0.0.1), never elsewhere."));
         });
 
-        if changed && let Err(e) = self.settings.save() {
-            self.warn(e);
+        if changed {
+            match self.settings.save() {
+                Err(e) => self.warn(e),
+                Ok(()) => self.prune_writing_pictures(),
+            }
+        }
+    }
+
+    /// Deletes the pictures the signatures and templates no longer show (after the settings are
+    /// saved: the file on the disk never names a picture that is gone).
+    fn prune_writing_pictures(&self) {
+        let Some(base) = Settings::writing_pictures_dir() else { return };
+        for w in &self.settings.writing {
+            if let Err(e) = pictures::prune(&base, w) {
+                log::warn!("the pictures no longer used by a signature or template could not be deleted: {e}");
+            }
         }
     }
 
@@ -172,6 +187,7 @@ impl MailApp {
     fn writing_lists(&mut self, ui: &mut Ui, account: AccountId) -> bool {
         let w = self.settings.writing(account).cloned();
         let signature = w.as_ref().map(|w| w.signature.clone()).unwrap_or_default();
+        let signature_doc = || w.as_ref().and_then(Writing::signature_document).unwrap_or_default();
         let templates = w.as_ref().map(|w| w.templates.clone()).unwrap_or_default();
         let replies = w.as_ref().map(|w| w.quick_replies.clone()).unwrap_or_default();
         let mut open: Option<(What, Document, String, String, String)> = None;
@@ -182,7 +198,7 @@ impl MailApp {
             let preview = if preview.trim().is_empty() { tr("none").to_owned() } else { preview.lines().take(2).collect::<Vec<_>>().join(" · ") };
             ui.add(egui::Label::new(RichText::new(preview).size(13.0).color(t::muted())).wrap());
             if controls::secondary(ui, tr("Edit…")).clicked() {
-                open = Some((What::Signature, import_html(&signature, &[]), String::new(), String::new(), String::new()));
+                open = Some((What::Signature, signature_doc(), String::new(), String::new(), String::new()));
             }
         });
         ui.add_space(16.0);
@@ -202,7 +218,10 @@ impl MailApp {
                     }
                     for (i, tpl) in templates.iter().enumerate() {
                         match list_row(ui, &tpl.name, &tpl.subject, &[tr("Edit…"), tr("Delete")]) {
-                            Some(0) => open = Some((What::Template(Some(i)), import_html(&tpl.html, &[]), tpl.name.clone(), tpl.subject.clone(), String::new())),
+                            Some(0) => {
+                                let doc = w.as_ref().map_or_else(Document::new, |w| w.template_document(tpl));
+                                open = Some((What::Template(Some(i)), doc, tpl.name.clone(), tpl.subject.clone(), String::new()));
+                            }
                             Some(_) => delete = Some(What::Template(Some(i))),
                             None => {}
                         }
@@ -241,6 +260,7 @@ impl MailApp {
                 if i < w.templates.len() {
                     w.templates.remove(i);
                 }
+                w.drop_unused_pictures();
                 self.writing_page.editing = None;
                 true
             }
@@ -259,7 +279,7 @@ impl MailApp {
     /// The signature, template or quick reply being edited; whether it was saved.
     fn writing_editor(&mut self, ui: &mut Ui) -> bool {
         let Some(e) = &mut self.writing_page.editing else { return false };
-        let (mut save, mut cancel) = (false, false);
+        let (mut save, mut cancel, mut picture) = (false, false, false);
         controls::accent_card(ui, |ui| {
             let title = match e.what {
                 What::Signature => tr("Signature"),
@@ -283,11 +303,15 @@ impl MailApp {
                 ui.add(TextEdit::multiline(&mut e.text).desired_rows(4).desired_width(f32::INFINITY));
             } else {
                 if toolbar(ui, &mut e.editor, &mut e.toolbar) == Some(ToolbarRequest::InsertImage) {
-                    e.error = Some(tr("Pictures are not kept in signatures and templates yet.").to_owned());
+                    picture = true;
                 }
                 Frame::new().fill(t::panel()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
                     RichEditor::new(&mut e.editor).id(Id::unique("mailalm-writing-editor")).min_height(110.0).show(ui);
                 });
+                // A picture pasted that could not be put in (too large, too many).
+                if let Some(problem) = e.editor.take_problem() {
+                    e.error = Some(problem.to_string());
+                }
             }
             if let Some(err) = &e.error {
                 ui.label(RichText::new(err).color(t::danger()));
@@ -305,10 +329,19 @@ impl MailApp {
             self.writing_page.editing = None;
             return false;
         }
+        if picture && let Some(picked) = crate::compose::pick_picture() {
+            match picked.and_then(|image| e.editor.insert_image(image).map_err(|err| err.to_string())) {
+                Ok(()) => e.error = None,
+                Err(err) => e.error = Some(err),
+            }
+        }
         if !save {
             return false;
         }
-        let html = if e.editor.document().is_empty() { String::new() } else { to_html(e.editor.document()) };
+        // Its pictures under content ids of the account's own, kept beside the settings.
+        let mut w = self.settings.writing(e.account).cloned().unwrap_or_else(|| Writing::new(e.account));
+        let (doc, pool) = w.with_pictures_of(e.editor.document());
+        let html = if doc.is_empty() { String::new() } else { to_html(&doc) };
         if html.len() > MAX_SAVED || e.text.len() > MAX_SAVED {
             e.error = Some(tr("This is too long to keep (256 KB at most).").to_owned());
             return false;
@@ -318,7 +351,6 @@ impl MailApp {
             return false;
         }
         let (account, what, name, subject, text) = (e.account, e.what, e.name.trim().to_owned(), e.subject.trim().to_owned(), e.text.clone());
-        let w = self.settings.writing_mut(account);
         match what {
             What::Signature => w.signature = html,
             What::Template(at) => {
@@ -336,6 +368,16 @@ impl MailApp {
                 }
             }
         }
+        w.pictures = pool;
+        w.drop_unused_pictures();
+        // The pictures' files first: the settings saved next name them.
+        if let Some(base) = Settings::writing_pictures_dir()
+            && let Err(err) = pictures::write(&base, &w)
+        {
+            e.error = Some(trf!("The pictures could not be saved: {error}", error = err));
+            return false;
+        }
+        *self.settings.writing_mut(account) = w;
         self.writing_page.editing = None;
         true
     }

@@ -406,6 +406,70 @@ fn a_message_holds_a_limited_number_of_pictures() {
     ed.check();
 }
 
+/// A document of one picture paragraph (`width` chosen) under `content_id`, then a line.
+fn picture_doc(content_id: &str, bytes: Vec<u8>, width: Option<u32>) -> Document {
+    let image = InlineImage::with_content_id(bytes, content_id).unwrap();
+    let mut p = Paragraph::image(content_id);
+    p.width = width;
+    Document::from_parts(vec![p, Paragraph::new(vec![Run::plain("Alex")])], vec![image])
+}
+
+/// The picture the paragraph `para` shows.
+fn shown(ed: &Editor, para: usize) -> InlineImage {
+    let Kind::Image(id) = &ed.document().paragraphs[para].kind else { panic!("no picture in {para}") };
+    ed.document().image(id).unwrap().clone()
+}
+
+/// A signature's or a template's picture whose content id the message already gives another
+/// picture (one quoted from a message, another account's signature) comes in under a new id;
+/// the same picture is shared, sent once; its chosen width comes with it.
+#[test]
+fn pictures_brought_in_never_take_another_ones_content_id() {
+    // The message quotes a picture named "logo@example.com".
+    let quoted = picture_doc("logo@example.com", png(40, 20), None).quoted();
+    let mut ed = Editor::from_document(quoted);
+    ed.set_signature(Some(&picture_doc("logo@example.com", png(80, 30), Some(50))));
+    ed.check();
+    let pictures: Vec<usize> = ed.document().paragraphs.iter().enumerate().filter(|(_, p)| p.kind.is_image()).map(|(i, _)| i).collect();
+    assert_eq!(pictures.len(), 2);
+    let (a, b) = (shown(&ed, pictures[0]), shown(&ed, pictures[1]));
+    assert_ne!(a.content_id, b.content_id, "two pictures, two content ids");
+    let signature = if ed.document().paragraphs[pictures[0]].signature { pictures[0] } else { pictures[1] };
+    assert_eq!((shown(&ed, signature).width, ed.document().paragraphs[signature].width), (80, Some(50)));
+    assert_eq!(ed.document().images.len(), 2);
+    assert!(ed.take_problem().is_none());
+
+    // The same picture again (a template with the logo the message shows): shared.
+    let same = picture_doc("logo@example.com", png(40, 20), None);
+    ed.move_to(at(0, 0), false);
+    ed.insert_document(&same);
+    ed.check();
+    assert_eq!(ed.document().images.len(), 2, "the same picture is not added twice");
+    // A template with another picture under that id: renamed, its paragraphs following.
+    let other = picture_doc("logo@example.com", gif(10, 10), None);
+    ed.move_to(at(0, 0), false);
+    ed.insert_document(&other);
+    ed.check();
+    assert_eq!(ed.document().images.len(), 3);
+    assert!(ed.document().images.iter().any(|i| i.content_type == "image/gif" && i.content_id != "logo@example.com"));
+    let body = html_body(ed.document());
+    assert_eq!(body.images.len(), 3, "each picture its own part");
+}
+
+/// A signature whose pictures don't fit in the message any more comes without them, and says so.
+#[test]
+fn a_signatures_pictures_stay_within_the_messages_limits() {
+    let mut ed = Editor::new();
+    for _ in 0..MAX_IMAGES {
+        ed.insert_image(InlineImage::new(png(1, 1)).unwrap()).unwrap();
+    }
+    ed.set_signature(Some(&picture_doc("sig@example.com", png(3, 3), None)));
+    ed.check();
+    assert_eq!(ed.document().images.len(), MAX_IMAGES);
+    assert!(ed.document().paragraphs.iter().any(|p| p.signature && p.text() == "Alex"), "its text comes in");
+    assert_eq!(ed.take_problem(), Some(ImageError::TooMany));
+}
+
 /// A picture's width is kept narrower than the picture itself (its own width otherwise) and no
 /// narrower than the minimum; its height follows its proportions.
 #[test]
