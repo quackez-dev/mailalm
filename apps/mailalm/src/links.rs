@@ -45,7 +45,9 @@ pub fn check(target: &str, text: &str) -> LinkCheck {
     let Some((https, rest)) = strip_ci(target, "https://").map(|r| (true, r)).or_else(|| strip_ci(target, "http://").map(|r| (false, r))) else {
         return LinkCheck { warnings: vec![tr("Only http, https and mailto links are opened.").to_owned()], ..LinkCheck::default() };
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // A browser reads `\` as `/` in a web address: `https://evil.example\@bank.example` goes to
+    // evil.example.
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let mut warnings = Vec::new();
     let host_port = match authority.rsplit_once('@') {
         Some((user, host)) => {
@@ -478,7 +480,7 @@ fn text_domain(text: &str) -> Option<String> {
         return None;
     }
     let rest = strip_ci(t, "https://").or_else(|| strip_ci(t, "http://")).unwrap_or(t);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let host = host_of(authority);
     let labels: Vec<&str> = host.split('.').collect();
@@ -588,6 +590,11 @@ mod tests {
         assert!(check("https://bank\u{3002}example/", "").domain == "bank.example");
         assert_eq!(check("javascript:alert(1)", "x").opens, None);
         assert_eq!(check("https:///path", "x").opens, None);
+        // A backslash ends the site's name, as in a browser: the name after the @ is a path.
+        let c = check("https://evil.example\\@bank.example/", "bank.example");
+        assert_eq!(c.domain, "evil.example");
+        assert!(c.warnings.iter().any(|w| w.contains("text shows")), "{:?}", c.warnings);
+        assert_eq!(check("https://x.example/", "bank.example\\login").warnings.len(), 1, "the text's site ends at its backslash too");
     }
 
     #[test]
