@@ -148,6 +148,25 @@ fn an_oversize_line_is_refused() {
 }
 
 #[test]
+fn an_answer_longer_than_the_client_reads_becomes_an_error() {
+    let (server, dir) = boot("big-answer", Limits::DEFAULT);
+    let app = App::run(server, |i| {
+        assert!(i.start() && i.begin_run());
+        i.answer(Ok(json!({"text": "x".repeat(crate::wire::MAX_ANSWER_LINE)})));
+    });
+    let mut client = Client::new(dir.clone());
+    match client.call(Tool::ReadThread, &json!({"message": {"account": 1, "folder": "INBOX", "uid": 1}})) {
+        Err(ClientError::Tool(e)) => {
+            assert_eq!(e.code, ErrorCode::Failed, "{e}");
+            assert!(e.message.contains("ask for less"), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn malformed_requests_are_refused() {
     let (server, dir) = boot("malformed", Limits::DEFAULT);
     let port = server.port();

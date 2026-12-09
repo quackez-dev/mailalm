@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use crate::catalog::Tool;
 use crate::key::{self, ControlError, Key};
-use crate::wire::{Answer, ErrorCode, Line, MAX_REQUEST_LINE, RequestIn, ToolError, read_line, skip_line};
+use crate::wire::{Answer, ErrorCode, Line, MAX_ANSWER_LINE, MAX_REQUEST_LINE, RequestIn, ToolError, read_line, skip_line};
 
 /// Connections served at once; more are closed at once.
 pub const MAX_CONNECTIONS: usize = 8;
@@ -408,6 +408,11 @@ fn serve(stream: TcpStream, shared: &Shared, _slot: Slot) {
 
 fn send(out: &mut TcpStream, answer: &Answer) {
     let mut line = answer.to_line();
+    // More than the client reads: it gets an error it can act on instead.
+    if line.len() > MAX_ANSWER_LINE {
+        let message = format!("MailALM's answer is longer than the channel allows ({} bytes): ask for less (read_message gives one message)", line.len());
+        line = Answer::error(answer.id, ToolError::failed(message)).to_line();
+    }
     line.push('\n');
     let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
 }

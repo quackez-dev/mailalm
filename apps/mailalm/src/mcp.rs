@@ -33,7 +33,7 @@ pub const MCP_COMPOSE: u64 = u64::MAX;
 const MAX_SCANNED: usize = 200_000;
 /// The most matches a search keeps before sorting them.
 const MAX_MATCHES: usize = 2_000;
-/// The most messages of a thread returned.
+/// The most messages of a thread returned (the newest).
 const MAX_THREAD: usize = 50;
 /// The most events one calendar read returns.
 const MAX_EVENTS: usize = 2_000;
@@ -566,8 +566,11 @@ impl Backend for AppBackend<'_> {
             seen.push(s.message_id.clone());
             true
         }));
+        // The newest messages of a long thread.
+        let older = members.len().saturating_sub(MAX_THREAD);
+        let more = older > 0;
         let mut out = Vec::new();
-        for (folder, s) in members.into_iter().take(MAX_THREAD) {
+        for (folder, s) in members.into_iter().skip(older) {
             let m = message_ref(id, &folder, s.uid);
             let text = self.mail.message(id, &folder, s.uid).and_then(|raw| message_text(&m, &raw));
             // Not in the cache: its summary, its text cut to the preview.
@@ -584,7 +587,7 @@ impl Backend for AppBackend<'_> {
                 sender_check: String::new(),
             }));
         }
-        Ok(ct::ThreadAnswer { external_content: External::new(out) })
+        Ok(ct::ThreadAnswer::new(out, more))
     }
 
     fn list_attachments(&mut self, args: &ct::MessageArgs) -> Result<ct::AttachmentsAnswer, ToolError> {
