@@ -85,11 +85,11 @@ pub fn parse_unsubscribe(list: &str, post: Option<&str>) -> Option<Unsubscribe> 
         let lower = uri.to_ascii_lowercase();
         if lower.starts_with("https://") {
             if https.is_none() && web_ok(&uri, "https://") {
-                https = Some(uri);
+                https = Some(lower_scheme(&uri, "https://"));
             }
         } else if lower.starts_with("http://") {
             if http.is_none() && web_ok(&uri, "http://") {
-                http = Some(uri);
+                http = Some(lower_scheme(&uri, "http://"));
             }
         } else if lower.starts_with("mailto:") && out.mailto.is_none() {
             out.mailto = mailto(uri.get("mailto:".len()..).unwrap_or_default());
@@ -100,6 +100,12 @@ pub fn parse_unsubscribe(list: &str, post: Option<&str>) -> Option<Unsubscribe> 
     }
     out.web = https.or(http);
     (out.one_click.is_some() || out.mailto.is_some() || out.web.is_some()).then_some(out)
+}
+
+/// `uri` with its scheme (`scheme`, in any case) written in lower case, as the one-click request
+/// and the link check read it (`HTTPS://` is the same address).
+fn lower_scheme(uri: &str, scheme: &str) -> String {
+    format!("{scheme}{}", uri.get(scheme.len()..).unwrap_or_default())
 }
 
 /// The texts between `<` and `>`, outside comments.
@@ -221,6 +227,11 @@ mod tests {
         let http = parse_unsubscribe("<http://lists.example/u>", Some("List-Unsubscribe=One-Click")).unwrap();
         assert!(http.one_click.is_none());
         assert_eq!(http.web.as_deref(), Some("http://lists.example/u"));
+        // A scheme in capitals is the same: written in lower case, so the request goes.
+        let caps = parse_unsubscribe("<HTTPS://lists.example/U?T=Abc>", Some("List-Unsubscribe=One-Click")).unwrap();
+        assert_eq!(caps.one_click.as_deref(), Some("https://lists.example/U?T=Abc"));
+        assert_eq!(caps.web.as_deref(), Some("https://lists.example/U?T=Abc"));
+        assert_eq!(parse_unsubscribe("<Http://lists.example/u>", None).unwrap().web.as_deref(), Some("http://lists.example/u"));
     }
 
     #[test]
