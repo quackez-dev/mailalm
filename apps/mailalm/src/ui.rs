@@ -66,10 +66,11 @@ mod writing;
 /// columns change them; the reading pane takes what is left.
 const FOLDERS_WIDTH: f32 = 264.0;
 const MESSAGES_WIDTH: f32 = 400.0;
-/// A message's line in the list (the mockup's: 9 points above and below three lines of text,
-/// and its bottom line), and the chip some have under them ("No reply yet").
-const ROW_HEIGHT: f32 = 74.0;
-const CHIP_HEIGHT: f32 = 23.0;
+/// A message's line in the list (eM Client's, measured on the user's screenshot: two lines of
+/// text, the sender's and the subject's, and its bottom line), and what the chip some have under
+/// them ("No reply yet") adds.
+const ROW_HEIGHT: f32 = 48.0;
+const CHIP_HEIGHT: f32 = 25.0;
 const GROUP_HEIGHT: f32 = 28.0;
 
 /// What the message list shows.
@@ -2198,36 +2199,44 @@ struct RowLook {
 /// The middle of the column before the avatar (24 points after the account's colour), where the
 /// unread dot and the flag are.
 const ROW_MARK_X: f32 = 3.0 + 12.0 + 1.0;
-/// The height of the avatar's centre in a line: the unread dot's (as eM Client's), and the flag's
-/// of a message read.
-const ROW_AVATAR_Y: f32 = 25.5;
-/// The flag's height in a line of a message not read: under the unread dot.
-const ROW_FLAG_UNDER_DOT_Y: f32 = 42.0;
+/// The avatar's left edge in a line, and its radius: a 24-point disc (eM Client's), centred in
+/// the line's 48 points.
+const ROW_AVATAR_LEFT: f32 = 27.0;
+const ROW_AVATAR_RADIUS: f32 = 12.0;
+/// The height of the avatar's centre in a line: the flag's of a message read.
+const ROW_AVATAR_Y: f32 = 24.0;
+/// The heights of the two lines of text in a line: the sender's (and the date's, the unread
+/// dot's), then the subject's (and the clip's, the Trash button's).
+const ROW_SENDER_Y: f32 = 17.0;
+const ROW_SUBJECT_Y: f32 = 33.0;
+/// The flag's height in a line of a message not read: under the unread dot, on the subject's
+/// line.
+const ROW_FLAG_UNDER_DOT_Y: f32 = ROW_SUBJECT_Y;
 
 /// The centre of a line's flag: level with the avatar, or under the unread dot when the message is
-/// not read (the mockup's line, version 26).
+/// not read (the mockup's compact line of 2026-12-09).
 fn row_flag_center(row: Rect, unread: bool) -> Pos2 {
     pos2(row.left() + ROW_MARK_X, row.top() + if unread { ROW_FLAG_UNDER_DOT_Y } else { ROW_AVATAR_Y })
 }
 
-/// Where a line's flag takes the click: 24 points around it, the width of its column. The unread
-/// dot above it takes none.
+/// Where a line's flag takes the click: the width of its column, 22 points high around it,
+/// inside the line. The unread dot above it takes none.
 fn row_flag_rect(row: Rect, unread: bool) -> Rect {
     let center = row_flag_center(row, unread);
-    Rect::from_min_max(pos2(row.left() + 3.0, center.y - 12.0), pos2(row.left() + 27.0, center.y + 12.0))
+    Rect::from_min_max(pos2(row.left() + 3.0, center.y - 11.0), pos2(row.left() + 27.0, center.y + 11.0))
 }
 
-/// Where a line's Trash button is: on the right, under the date.
+/// Where a line's Trash button is: on the right, on the subject's line, inside the line.
 fn row_trash_rect(row: Rect) -> Rect {
-    Rect::from_min_size(pos2(row.right() - 9.0 - 24.0, row.top() + 33.0), Vec2::splat(24.0))
+    Rect::from_center_size(pos2(row.right() - 9.0 - 11.0, row.top() + ROW_SUBJECT_Y), Vec2::splat(22.0))
 }
 
-/// A message's line, as the mockup draws it: 3 points of the account's colour, the column of the
-/// unread dot and the flag (red and filled when the message is flagged, its outline when the line
-/// is hovered; under the dot when the message is not read), the
-/// 32-point avatar, 10 points, then the sender and time, the subject with its clip, the preview,
-/// and the chip of a follow-up without an answer; a line under it. While hovered, a Trash button
-/// on the right, under the time.
+/// A message's line, as eM Client's (the mockup's compact line of 2026-12-09): 3 points of the
+/// account's colour, the column of the unread dot and the flag (red and filled when the message is
+/// flagged, its outline when the line is hovered; under the dot when the message is not read),
+/// the 24-point avatar, 10 points, then the sender and the date, the subject with its clip (grey
+/// once read), and the chip of a follow-up without an answer; a line under it. No preview: the
+/// search still finds it. While hovered, a Trash button on the right, on the subject's line.
 fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     if look.selected {
         p.rect_filled(rect, 0.0, t::sel());
@@ -2240,10 +2249,10 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, t::line()));
     let unread = !m.flags.seen;
     let from = m.from.display();
-    // Not read: an accent dot of 8 points level with the avatar's centre (as eM Client's). It
-    // stays while the line is hovered.
+    // Not read: an accent dot of 8 points on the sender's line (as eM Client's). It stays while
+    // the line is hovered.
     if unread {
-        p.circle_filled(pos2(rect.left() + ROW_MARK_X, rect.top() + ROW_AVATAR_Y), 4.0, t::accent());
+        p.circle_filled(pos2(rect.left() + ROW_MARK_X, rect.top() + ROW_SENDER_Y), 4.0, t::accent());
     }
     // The flag, level with the avatar's centre, or under the dot.
     let flag = Rect::from_center_size(row_flag_center(rect, unread), Vec2::splat(13.0));
@@ -2252,18 +2261,18 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     } else if look.hovered {
         icons::paint(p, flag, Icon::Flag, if look.flag_hovered { t::danger() } else { t::faint() });
     }
-    let avatar = pos2(rect.left() + 43.0, rect.top() + 25.0);
-    paint_avatar(p, avatar, 16.0, look.picture, avatar_color(&m.from.address), from, fonts::semibold(12.0));
+    let avatar = pos2(rect.left() + ROW_AVATAR_LEFT + ROW_AVATAR_RADIUS, rect.top() + ROW_AVATAR_Y);
+    paint_avatar(p, avatar, ROW_AVATAR_RADIUS, look.picture, avatar_color(&m.from.address), from, fonts::semibold(9.5));
 
-    let x = rect.left() + 69.0;
+    let x = rect.left() + ROW_AVATAR_LEFT + 2.0 * ROW_AVATAR_RADIUS + 10.0;
     let right = rect.right() - 12.0;
-    let (line1, line2, line3) = (rect.top() + 18.0, rect.top() + 37.0, rect.top() + 55.5);
+    let (line1, line2) = (rect.top() + ROW_SENDER_Y, rect.top() + ROW_SUBJECT_Y);
     let weight = |size: f32| if unread { fonts::semibold(size) } else { fonts::regular(size) };
     // The date always shows; the texts before it end with "…" when too long (as eM Client's).
-    let time_rect = p.text(pos2(right, line1), Align2::RIGHT_CENTER, time::short(m.date), weight(12.0), if unread { t::accent_text() } else { t::faint() });
-    one_line(p, x, line1, time_rect.left() - 8.0, from, weight(13.0), t::text());
-    // The subject and the preview stop before the Trash button while it shows.
-    let text_right = if look.trash.is_some() { right - 26.0 } else { right };
+    let time_rect = p.text(pos2(right, line1), Align2::RIGHT_CENTER, time::short(m.date), weight(11.5), if unread { t::accent_text() } else { t::faint() });
+    one_line(p, x, line1, time_rect.left() - 8.0, from, weight(12.5), t::text());
+    // The subject stops before the Trash button while it shows.
+    let text_right = if look.trash.is_some() { row_trash_rect(rect).left() - 5.0 } else { right };
     // The clip at the end of the subject's line.
     let mut marks_left = text_right;
     if m.has_attachments {
@@ -2271,11 +2280,10 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
         marks_left -= 19.0;
     }
     let subject = if m.subject.is_empty() { tr("(no subject)") } else { m.subject.as_str() };
-    one_line(p, x, line2, marks_left - 4.0, subject, weight(13.0), if unread { t::accent_text() } else { t::text() });
-    one_line(p, x, line3, text_right, &m.preview, fonts::regular(12.0), t::faint());
+    one_line(p, x, line2, marks_left - 4.0, subject, weight(12.5), if unread { t::accent_text() } else { t::muted() });
     if look.no_reply {
         let text = p.layout_no_wrap(tr("No reply yet").to_owned(), fonts::regular(11.0), t::muted());
-        let chip = Rect::from_min_size(pos2(x, rect.top() + 67.0), vec2(7.0 + 11.0 + 4.0 + text.size().x + 7.0, 19.0));
+        let chip = Rect::from_min_size(pos2(x, rect.top() + ROW_HEIGHT - 3.0), vec2(7.0 + 11.0 + 4.0 + text.size().x + 7.0, 19.0));
         p.rect(chip, 10.0, t::raised(), Stroke::new(1.0, t::line()), egui::StrokeKind::Inside);
         icons::paint(p, Rect::from_center_size(pos2(chip.left() + 12.5, chip.center().y), Vec2::splat(11.0)), Icon::Flag, t::muted());
         let text_height = text.size().y;
@@ -2490,13 +2498,35 @@ mod row_tests {
     #[test]
     fn the_unread_dot_is_not_in_the_flags_click() {
         let row = Rect::from_min_size(pos2(100.0, 200.0), vec2(400.0, ROW_HEIGHT));
-        let dot = pos2(row.left() + ROW_MARK_X, row.top() + ROW_AVATAR_Y);
-        // Read: the flag is where the dot would be, level with the avatar.
-        assert!(row_flag_rect(row, false).contains(dot));
-        // Not read: the flag is under the dot, and still inside the line.
+        // The dot, 8 points on the sender's line, all of it.
+        let dot = Rect::from_center_size(pos2(row.left() + ROW_MARK_X, row.top() + ROW_SENDER_Y), Vec2::splat(8.0));
+        // Read: the flag is level with the avatar, in the line.
+        let read = row_flag_rect(row, false);
+        assert!(read.contains(pos2(row.left() + ROW_MARK_X, row.top() + ROW_AVATAR_Y)));
+        assert!(row.contains_rect(read));
+        // Not read: the flag is under the dot, on the subject's line, and still inside the line.
         let under = row_flag_rect(row, true);
-        assert!(!under.contains(dot));
+        assert!(!under.intersects(dot));
         assert!(under.contains(row_flag_center(row, true)));
-        assert!(under.bottom() <= row.bottom());
+        assert_eq!(row_flag_center(row, true).y, row.top() + ROW_SUBJECT_Y);
+        assert!(row.contains_rect(under));
+    }
+
+    #[test]
+    fn a_line_has_two_lines_of_text_and_its_picture_centred() {
+        let row = Rect::from_min_size(pos2(100.0, 200.0), vec2(400.0, ROW_HEIGHT));
+        assert_eq!(row.height(), 48.0);
+        // The picture's 24 points, centred (to the half point) in the line above its bottom line.
+        let picture = Rect::from_center_size(pos2(row.left() + ROW_AVATAR_LEFT + ROW_AVATAR_RADIUS, row.top() + ROW_AVATAR_Y), Vec2::splat(2.0 * ROW_AVATAR_RADIUS));
+        assert_eq!(picture.size(), Vec2::splat(24.0));
+        assert!((picture.center().y - (row.top() + row.bottom() - 1.0) / 2.0).abs() <= 0.5);
+        assert!(row.contains_rect(picture));
+        // The two lines of text around the picture's centre.
+        assert!(row.top() + ROW_SENDER_Y < picture.center().y && picture.center().y < row.top() + ROW_SUBJECT_Y);
+        // The Trash button: on the subject's line, on the right, inside the line.
+        let trash = row_trash_rect(row);
+        assert!(row.contains_rect(trash));
+        assert_eq!(trash.center().y, row.top() + ROW_SUBJECT_Y);
+        assert!(trash.left() > row.center().x);
     }
 }
