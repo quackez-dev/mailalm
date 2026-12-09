@@ -80,22 +80,27 @@ impl ReminderState {
 /// The reminders of these accounts due at `now`, oldest first: each reminder of each occurrence of
 /// an event that takes place (not cancelled, not declined) whose time has come and which ended
 /// less than a day ago, and each reminder of a task not done that came in the last 30 days; less
-/// those dismissed, and those snoozed until later (a snoozed one rings again at its new time).
+/// those dismissed, and those snoozed until later (a snoozed one rings again at its new time,
+/// however long after the event that is).
 /// An event without reminders of its own takes its calendar's defaults when it says so. An
 /// all-day event's reminders count from its first day's midnight in the viewer's zone.
 pub fn due(sources: &[Source<'_>], state: &ReminderState, now: i64, zones: &dyn ZoneRules) -> Vec<Due> {
     let mut out: Vec<Due> = Vec::new();
     let ahead = i64::from(MAX_REMINDER_MINUTES).saturating_mul(60).saturating_add(86_400 * 2);
     for s in sources {
-        for o in occurrences(s.events, now.saturating_sub(EVENT_GRACE + 86_400 * 2), now.saturating_add(ahead), zones) {
+        // A reminder snoozed past the event's end (and its grace) still rings: the occurrences
+        // are looked at from the oldest one snoozed.
+        let mut from = now.saturating_sub(EVENT_GRACE + 86_400 * 2);
+        if let Some(oldest) = state.snoozed.keys().filter_map(|k| snoozed_start(k, s.account)).min() {
+            from = from.min(oldest.saturating_sub(86_400 * 2));
+        }
+        for o in occurrences(s.events, from, now.saturating_add(ahead), zones) {
             let Some(e) = s.events.get(o.event) else { continue };
             if e.status == EventStatus::Cancelled || e.my_response == Some(Response::Declined) {
                 continue;
             }
             let (start, end) = if e.all_day { (utc_time(zones, "", o.start), utc_time(zones, "", o.end)) } else { (o.start, o.end) };
-            if end <= now.saturating_sub(EVENT_GRACE) {
-                continue;
-            }
+            let over = end <= now.saturating_sub(EVENT_GRACE);
             let minutes: &[u32] = if e.default_reminders && e.reminders.is_empty() {
                 s.calendars.iter().find(|c| c.id == e.calendar).map(|c| c.default_reminders.as_slice()).unwrap_or_default()
             } else {
@@ -105,6 +110,10 @@ pub fn due(sources: &[Source<'_>], state: &ReminderState, now: i64, zones: &dyn 
                 let rings = start.saturating_sub(i64::from(*m).saturating_mul(60));
                 let id = if e.remote.id.is_empty() { e.uid.as_str() } else { e.remote.id.as_str() };
                 let key = format!("e|{}|{}|{id}|{}|{m}", s.account.0, e.calendar, o.start);
+                // Long over: only a snoozed reminder comes back.
+                if over && !state.snoozed.contains_key(&key) {
+                    continue;
+                }
                 let what = Reminded::Event { event: o.event, start, end, all_day: e.all_day, location: e.location.clone() };
                 push_due(&mut out, state, now, key, s.account, &e.title, rings, what);
             }
@@ -122,6 +131,15 @@ pub fn due(sources: &[Source<'_>], state: &ReminderState, now: i64, zones: &dyn 
     out.dedup_by(|a, b| a.key == b.key);
     out.truncate(MAX_DUE);
     out
+}
+
+/// The occurrence start an event reminder's key names (`e|account|calendar|id|start|minutes`),
+/// when it is one of `account`'s.
+fn snoozed_start(key: &str, account: AccountId) -> Option<i64> {
+    let rest = key.strip_prefix(&format!("e|{}|", account.0))?;
+    let mut parts = rest.rsplit('|');
+    parts.next()?;
+    parts.next()?.parse().ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -334,6 +352,26 @@ mod tests {
         assert!(due(&s, &ReminderState::default(), DAY + 3 * 86_400, &UtcOnly).is_empty());
         state.prune(DAY + 100 * 86_400);
         assert!(state.dismissed.is_empty() && state.snoozed.is_empty());
+    }
+
+    #[test]
+    fn a_reminder_snoozed_past_the_event_comes_back() {
+        let events = [event("mix", DAY + 10 * H, &[15])];
+        let s = [source(&events, &[], &[])];
+        let mut state = ReminderState::default();
+        let d = due(&s, &state, DAY + 10 * H - 10 * 60, &UtcOnly);
+        assert_eq!(d.len(), 1);
+        // Snoozed for three days: long after the event and its day of grace.
+        let until = DAY + 3 * 86_400 + 10 * H;
+        state.snooze(&d[0], until);
+        assert!(due(&s, &state, until - 60, &UtcOnly).is_empty());
+        let back = due(&s, &state, until + 60, &UtcOnly);
+        assert_eq!(back.len(), 1, "it rings again");
+        assert_eq!((back[0].key.as_str(), back[0].at), (d[0].key.as_str(), until));
+        assert_eq!(snoozed_start(&d[0].key, AccountId(1)), Some(DAY + 10 * H));
+        assert_eq!(snoozed_start(&d[0].key, AccountId(2)), None);
+        state.dismiss(&back[0]);
+        assert!(due(&s, &state, until + 120, &UtcOnly).is_empty());
     }
 
     #[test]
