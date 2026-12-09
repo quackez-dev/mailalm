@@ -206,8 +206,8 @@ pub struct Summary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<String>,
     /// What the receiving provider's DMARC check says of the From address (its first
-    /// `Authentication-Results`, read as the reading pane reads it), worked out when the summary
-    /// is made: the senders' pictures use it without the message being opened. Unchecked in a
+    /// `Authentication-Results`, read as the reading pane reads it, believed only when the
+    /// account's provider wrote it), worked out when the summary is made: the senders' pictures use it without the message being opened. Unchecked in a
     /// cache written before (the sync reads it again), and for an Outlook message until its
     /// whole text is in the cache.
     #[serde(default, skip_serializing_if = "SenderDmarc::is_unchecked")]
@@ -215,9 +215,11 @@ pub struct Summary {
 }
 
 /// The version of the rules [`SenderDmarc`] is worked out with: a folder whose results were
-/// worked out with older ones has its `Unknown` ones looked at again (2: the organizational
-/// domain a DMARC result names counts, and an aligned SPF or DKIM pass when there is no result).
-pub const DMARC_RULES: u32 = 2;
+/// worked out with older ones has them looked at again (2: the organizational domain a DMARC
+/// result names counts, and an aligned SPF or DKIM pass when there is no result; 3: only the
+/// account's provider's `Authentication-Results` counts, alignment follows the Public Suffix
+/// List, a quoted value hides no property, and a message naming several senders fails).
+pub const DMARC_RULES: u32 = 3;
 
 /// What a message's DMARC result says of its sender (the From address's domain).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -229,7 +231,8 @@ pub enum SenderDmarc {
     /// [`Unknown`]: SenderDmarc::Unknown
     #[default]
     Unchecked,
-    /// Looked at: no result, another domain's, a neutral one.
+    /// Looked at: no result, another domain's, a neutral one, or results not believed (not the
+    /// account's provider's, or mail kept on this PC).
     Unknown,
     /// Passed, for the From address's domain.
     Passed,

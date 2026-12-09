@@ -21,27 +21,28 @@ pub(crate) fn apply_to(summaries: &mut Vec<Summary>, change: &Change) {
 }
 
 /// The summaries made before MailALM read the DMARC result ([`SenderDmarc::Unchecked`]) given
-/// it from their message's header, for those whose whole text is in the cache. Whether any
-/// changed.
-pub(crate) fn dmarc_from_cache(store: &Store, path: &str, summaries: &mut [Summary]) -> bool {
+/// it from their message's header, for those whose whole text is in the cache, by the checks
+/// `verifier` writes (the account's provider). Whether any changed.
+pub(crate) fn dmarc_from_cache(store: &Store, path: &str, summaries: &mut [Summary], verifier: &mailalm_mime::Verifier) -> bool {
     let mut changed = false;
     for s in summaries.iter_mut().filter(|s| s.dmarc == SenderDmarc::Unchecked) {
         if let Some(raw) = store.message(path, s.uid) {
-            s.dmarc = mailalm_mime::sender_dmarc_of_source(&raw);
+            s.dmarc = mailalm_mime::sender_dmarc_of_source(&raw, verifier);
             changed = true;
         }
     }
     changed
 }
 
-/// When the folder's DMARC results were worked out with older rules than [`DMARC_RULES`]: its
-/// `Unknown` ones are made `Unchecked`, to be looked at again (a pass or a failure stays). Whether
-/// they were.
+/// When the folder's DMARC results were worked out with older rules than [`DMARC_RULES`]: they
+/// are all made `Unchecked`, to be looked at again; a pass or a failure too, as the rules of 3
+/// can take either back (a header the account's provider didn't write, several senders).
+/// Whether they were.
 pub(crate) fn dmarc_outdated(version: u32, summaries: &mut [Summary]) -> bool {
     if version >= DMARC_RULES {
         return false;
     }
-    for s in summaries.iter_mut().filter(|s| s.dmarc == SenderDmarc::Unknown) {
+    for s in summaries.iter_mut() {
         s.dmarc = SenderDmarc::Unchecked;
     }
     true

@@ -5,8 +5,8 @@
 
 use egui::{Align, Color32, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, vec2};
 use mailalm_engine::{Command, UnsubscribeHow};
-use mailalm_mime::{AttachmentInfo, Outgoing, Unsubscribe};
-use mailalm_model::{FolderRole, Person};
+use mailalm_mime::{AttachmentInfo, Outgoing, Parsed, Unsubscribe};
+use mailalm_model::{AccountId, FolderRole, Person};
 use mailalm_safety::{Authentication, Verdict};
 
 use super::strip::{self, StripAction};
@@ -68,6 +68,13 @@ fn full_width_line(ui: &mut Ui) {
 }
 
 impl MailApp {
+    /// A message's sender checks as MailALM believes them (R-1): only those its account's own
+    /// provider wrote; none for mail kept on this PC.
+    pub(super) fn sender_auth(&self, account: AccountId, parsed: &Parsed) -> Authentication {
+        let verifier = mailalm_mime::verifier_of(self.account(account));
+        mailalm_safety::authentication(parsed.authentication_results.as_deref(), &verifier)
+    }
+
     /// The view of the message being read, made when it has arrived.
     fn refresh_view(&mut self, ctx: &egui::Context) {
         let Some(r) = &mut self.reading else {
@@ -129,6 +136,8 @@ impl MailApp {
             self.senders.want(address, Some(key), listed, *junk);
         }
         let picture = picture.and_then(|(address, key, junk)| self.senders.picture(&address, Some(&key), listed, junk));
+        // The message's sender checks: its provider's only.
+        let auth = self.reading.as_ref().and_then(|r| r.parsed.as_ref().map(|p| self.sender_auth(r.key.account, p))).unwrap_or_default();
         let mut snooze_until: Option<i64> = None;
         egui::CentralPanel::default().frame(Frame::new().fill(t::panel())).show(ui, |ui| {
             let Some(r) = &self.reading else {
@@ -159,7 +168,6 @@ impl MailApp {
             };
             ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let auth = mailalm_safety::authentication(parsed.authentication_results.as_deref());
                 // The header: 18 x 24 points around its rows, 12 between them, a line under it.
                 Frame::new().inner_margin(Margin { left: 24, right: 24, top: 18, bottom: 14 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 12.0;

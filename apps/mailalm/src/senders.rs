@@ -158,13 +158,14 @@ struct Slot {
 
 /// The From address's domain, and what the message's DMARC result says of it: the reading
 /// pane's own reading ([`mailalm_safety::sender_dmarc`]); a pass for an address whose domain
-/// can't be asked about counts as unknown.
+/// can't be asked about counts as unknown, and so do results not believed (not the account's
+/// provider's: R-1).
 pub(crate) fn dmarc_of(auth: &Authentication, from: &str) -> (Option<String>, Dmarc) {
     let domain = bimi::domain_of(from);
     let dmarc = match mailalm_safety::sender_dmarc(auth, from) {
         mailalm_safety::SenderCheck::Failed => Dmarc::Failed,
         mailalm_safety::SenderCheck::Passed if domain.is_some() => Dmarc::Passed,
-        mailalm_safety::SenderCheck::Passed | mailalm_safety::SenderCheck::Unknown => Dmarc::Unknown,
+        mailalm_safety::SenderCheck::Passed | mailalm_safety::SenderCheck::Unknown | mailalm_safety::SenderCheck::NotVerified => Dmarc::Unknown,
     };
     (domain, dmarc)
 }
@@ -288,14 +289,14 @@ impl Senders {
         }
     }
 
-    /// A message was read: its DMARC result is kept for its pictures, and a domain that passed
-    /// is remembered (on disk) as one whose logo may be looked up.
-    pub(crate) fn message_read(&mut self, key: &MessageKey, authentication_results: Option<&str>, from: &str) {
+    /// A message was read: its DMARC result (`auth`, its sender checks as the account's provider
+    /// made them) is kept for its pictures, and a domain that passed is remembered (on disk) as
+    /// one whose logo may be looked up.
+    pub(crate) fn message_read(&mut self, key: &MessageKey, auth: &Authentication, from: &str) {
         if !self.choice.on {
             return;
         }
-        let auth = mailalm_safety::authentication(authentication_results);
-        let (domain, dmarc) = dmarc_of(&auth, from);
+        let (domain, dmarc) = dmarc_of(auth, from);
         if self.seen.len() >= MAX_SEEN {
             self.seen.clear();
         }

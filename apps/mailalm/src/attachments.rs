@@ -23,7 +23,7 @@ use mailalm_engine::Reviewed;
 use mailalm_mime::AttachmentInfo;
 use mailalm_model::Person;
 use mailalm_safety::files::{Mark, TempFolder, save_marked};
-use mailalm_safety::{Authentication, Check, Preview, RealType, Report, Severity, Verdict, Warning};
+use mailalm_safety::{Authentication, Check, Preview, RealType, Report, Severity, Trust, Verdict, Warning};
 
 use crate::agenda::look;
 use crate::fonts;
@@ -222,10 +222,12 @@ impl Review {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         auth_pills(ui, &self.auth);
-                        let by = match (&self.auth.checked_by, self.auth.found) {
-                            (_, false) => tr("The message has no Authentication-Results header: the sender was not checked.").to_owned(),
-                            (Some(by), true) => trf!("As checked by {server}, the server that received the message.", server = by),
-                            (None, true) => tr("As checked by the server that received the message.").to_owned(),
+                        let by = match (&self.auth.checked_by, self.auth.found, self.auth.trust) {
+                            (_, false, _) => tr("The message has no Authentication-Results header: the sender was not checked.").to_owned(),
+                            // Not the account's provider's (R-1): no result is shown.
+                            (_, true, Trust::NotProvider | Trust::Imported) => tr("Its sender checks were not written by your provider: MailALM ignores them.").to_owned(),
+                            (Some(by), true, Trust::Provider) => trf!("As checked by {server}, the server that received the message.", server = by),
+                            (None, true, Trust::Provider) => tr("As checked by the server that received the message.").to_owned(),
                         };
                         ui.add(egui::Label::new(RichText::new(by).size(11.5).color(t::faint())).wrap());
                     });
@@ -288,6 +290,8 @@ fn checks(report: &Report, auth: &Authentication) -> Vec<(Outcome, String)> {
         out.push((Outcome::Bad, text));
     } else if !auth.found {
         out.push((Outcome::Caution, tr("Sender not checked: the message has no authentication results").to_owned()));
+    } else if auth.trust != Trust::Provider {
+        out.push((Outcome::Caution, tr("Sender not checked: its results are not your provider's").to_owned()));
     } else {
         out.push((Outcome::Caution, tr("Sender not fully verified: see its checks above").to_owned()));
     }
@@ -606,7 +610,18 @@ mod tests {
 
     fn auth(spf: Verdict, dkim: Verdict, dmarc: Verdict) -> Authentication {
         let c = |v: Verdict| Check { verdict: v, word: "x".to_owned() };
-        Authentication { found: true, checked_by: None, spf: c(spf), dkim: c(dkim), dmarc: c(dmarc), ..Authentication::default() }
+        Authentication { found: true, checked_by: None, trust: Trust::Provider, spf: c(spf), dkim: c(dkim), dmarc: c(dmarc), ..Authentication::default() }
+    }
+
+    /// Results the account's provider didn't write show none of theirs (R-1).
+    #[test]
+    fn checks_not_written_by_the_provider_say_nothing() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
+        let report = assess(&Input { raw_name: "key.png", name: "key.png", declared_type: "image/png", bytes: png });
+        let forged = mailalm_safety::authentication(Some("mx.forged.example; spf=pass; dkim=pass; dmarc=pass"), &mailalm_safety::Verifier::Gmail);
+        let list = checks(&report, &forged);
+        assert!(!list.iter().any(|(_, t)| t.contains("verified: SPF")), "{list:?}");
+        assert!(list.iter().any(|(o, t)| *o == Outcome::Caution && t.contains("not your provider's")), "{list:?}");
     }
 
     #[test]

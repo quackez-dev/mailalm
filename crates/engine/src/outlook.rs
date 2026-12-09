@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
-use mailalm_mime::Outgoing;
+use mailalm_mime::{Outgoing, Verifier};
 use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole, Summary};
 use mailalm_net::NetError;
 use mailalm_net::graph::{DeltaNext, GraphClient};
@@ -558,7 +558,7 @@ impl Outlook {
             let Some(d) = done_link.as_deref() else { return };
             let partial = summaries.iter().any(|s| s.date == 0);
             // Graph doesn't list the DMARC result: a message read whole since gives it.
-            if !outdated && !partial && !local::dmarc_from_cache(&self.store, &path, &mut summaries) {
+            if !outdated && !partial && !local::dmarc_from_cache(&self.store, &path, &mut summaries, &Verifier::Microsoft) {
                 // Nothing new: the new link is kept, nothing else is written, shown or fetched.
                 if state.delta.as_deref() != Some(d) {
                     let _ = self.store.save_folder_state(&FolderState { delta: Some(d.to_owned()), ..state });
@@ -583,7 +583,7 @@ impl Outlook {
             }
         }
         // Graph doesn't list the DMARC result: a message whose whole text is in the cache gives it.
-        local::dmarc_from_cache(&self.store, &path, &mut summaries);
+        local::dmarc_from_cache(&self.store, &path, &mut summaries, &Verifier::Microsoft);
         self.save_folder(&path, &mut summaries, &ids);
         if let Some(d) = &done_link {
             let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: Some(d.clone()), dmarc_read: false, dmarc_version: DMARC_RULES });
@@ -721,7 +721,7 @@ impl Outlook {
             let _ = self.store.save_message(path, uid, &raw, &parsed.text);
             let mut summaries = self.store.summaries(path);
             if let Some(s) = summaries.iter_mut().find(|s| s.uid == uid) {
-                mailalm_mime::complete_summary(s, &parsed);
+                mailalm_mime::complete_summary(s, &parsed, &Verifier::Microsoft);
                 let _ = self.store.save_summaries(path, &summaries);
                 self.emit(Event::Summaries { account: self.id, folder: path.to_owned(), summaries });
             }

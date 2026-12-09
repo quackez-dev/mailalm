@@ -52,7 +52,7 @@ pub struct FolderState {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dmarc_read: bool,
     /// The version of the DMARC rules ([`mailalm_model::DMARC_RULES`]) the folder's results were
-    /// last reset for: older, its `Unknown` results are looked at again.
+    /// last reset for: older, its results are looked at again.
     #[serde(default)]
     pub dmarc_version: u32,
 }

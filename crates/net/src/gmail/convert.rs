@@ -173,7 +173,8 @@ pub(super) fn summary_of(m: &Value, labels: &[String]) -> Summary {
     let flags = Flags { seen: !has("UNREAD"), flagged: has("STARRED"), answered: false, draft: has("DRAFT") };
     let size = m.get("sizeEstimate").and_then(Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
     let payload = m.get("payload");
-    let mut s = mailalm_mime::summary_from_header(0, &header_block(payload.and_then(|p| p.get("headers"))), flags, size, internal_date(m.get("internalDate")));
+    // Gmail's own sender checks, the header it adds on top, are the ones believed (R-1).
+    let mut s = mailalm_mime::summary_from_header(0, &header_block(payload.and_then(|p| p.get("headers"))), flags, size, internal_date(m.get("internalDate")), &mailalm_mime::Verifier::Gmail);
     let mime_type = payload.and_then(|p| p.get("mimeType")).and_then(Value::as_str).unwrap_or_default();
     s.has_attachments |= mime_type.trim().eq_ignore_ascii_case("multipart/mixed");
     let snippet: String = m.get("snippet").and_then(Value::as_str).unwrap_or_default().chars().take(MAX_SNIPPET).collect();

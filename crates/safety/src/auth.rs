@@ -3,8 +3,12 @@
 //!
 //! Only the first such header is read: the one on top, added by the provider that received the
 //! message. Headers further down were written before, possibly by the sender, and prove nothing.
-//! A provider that adds none (some IMAP providers) leaves the sender's own, if any, on top: the
-//! dialog says which server claims the results (`checked_by`) when the header names it.
+//! The one on top is believed only when the account's own provider wrote it ([`Verifier`], R-1):
+//! a provider that adds none (some IMAP providers) leaves the sender's own, if any, on top, and
+//! mail imported or kept on this PC was checked by no provider of the user's. A header not
+//! believed gives no result at all, neither pass nor failure ([`Trust`]).
+
+use std::net::IpAddr;
 
 use crate::psl;
 
@@ -19,6 +23,59 @@ const MAX_RESULTS: usize = 64;
 const MAX_DKIM_DOMAINS: usize = 8;
 /// The longest domain name (RFC 1035).
 const MAX_DOMAIN: usize = 253;
+
+/// Whose `Authentication-Results` header MailALM believes for an account's mail (the user's
+/// decisions on R-1): the one on top, and only when the account's own provider wrote it, as told
+/// by the server it names (its authserv-id, `checked_by`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verifier {
+    /// A Gmail account: a header naming `mx.google.com`.
+    Gmail,
+    /// An Outlook account (Microsoft Graph): a header naming no server (Outlook.com writes it so),
+    /// or a server in one of Microsoft's domains (`*.protection.outlook.com`…).
+    Microsoft,
+    /// An IMAP account: a header naming a server of the same organization (organizational domain,
+    /// by the Public Suffix List) as the account's IMAP server, whose host name this is.
+    Imap(String),
+    /// Nobody: mail imported, or kept on this PC (no account). No header is believed.
+    Nobody,
+}
+
+/// The organizational domains of Microsoft's mail servers, as a header written by Outlook may
+/// name them (`*.prod.outlook.com`, `*.protection.outlook.com`…).
+const MICROSOFT_DOMAINS: [&str; 3] = ["outlook.com", "office365.com", "microsoft.com"];
+
+impl Verifier {
+    /// How far a message's header on top is believed: `found`, the message has one; `checked_by`,
+    /// the server it names.
+    fn trust(&self, found: bool, checked_by: Option<&str>) -> Trust {
+        let by = checked_by.map(|b| b.trim_end_matches('.'));
+        let provider = match (self, by) {
+            (Verifier::Nobody, _) => return Trust::Imported,
+            (Verifier::Gmail, Some(id)) => id.eq_ignore_ascii_case("mx.google.com"),
+            (Verifier::Microsoft, None) => true,
+            (Verifier::Microsoft, Some(id)) => psl::organizational_domain(id).is_some_and(|d| MICROSOFT_DOMAINS.contains(&d.as_str())),
+            // A server named by its address has no organization.
+            (Verifier::Imap(host), Some(id)) => host.parse::<IpAddr>().is_err() && psl::same_organization(id, host),
+            (Verifier::Gmail | Verifier::Imap(_), None) => false,
+        };
+        if found && provider { Trust::Provider } else { Trust::NotProvider }
+    }
+}
+
+/// Whether a message's sender checks are believed (R-1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trust {
+    /// The header on top is the account's provider's: its results count.
+    Provider,
+    /// The account's provider left none MailALM recognizes on top: no header at all, or one
+    /// another server wrote (perhaps the sender). No result counts.
+    #[default]
+    NotProvider,
+    /// The message was checked by no provider of the user's: mail imported, or kept on this PC.
+    /// No result counts ("Not verified (imported)").
+    Imported,
+}
 
 /// A check's outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +122,9 @@ pub struct Authentication {
     pub found: bool,
     /// The server that wrote it (`mx.google.com`), when the header names it.
     pub checked_by: Option<String>,
+    /// Whether the results are believed ([`Verifier`]). When they are not, every check below is
+    /// missing: nothing passed, nothing failed.
+    pub trust: Trust,
     pub spf: Check,
     /// The domain SPF was checked for: the domain of its `smtp.mailfrom` (the envelope sender),
     /// lowercase, when the header says. Never `smtp.helo`: the server's name says nothing of
@@ -87,6 +147,7 @@ impl Default for Authentication {
         Authentication {
             found: false,
             checked_by: None,
+            trust: Trust::default(),
             spf: Check::missing(),
             spf_domain: None,
             dkim: Check::missing(),
@@ -120,9 +181,10 @@ pub struct DmarcAlert {
 /// another domain proves nothing about this sender, and gives no alert.
 ///
 /// A failure reported for exactly the From address's domain alerts even when that domain has no
-/// dot (`localhost`): an alert too many is safer than one missed.
+/// dot (`localhost`): an alert too many is safer than one missed. Results not believed
+/// ([`Trust`]) never alert.
 pub fn dmarc_alert(auth: &Authentication, from_address: &str) -> Option<DmarcAlert> {
-    if auth.dmarc.verdict != Verdict::Fail {
+    if auth.trust != Trust::Provider || auth.dmarc.verdict != Verdict::Fail {
         return None;
     }
     let domain = from_domain(from_address);
@@ -148,6 +210,9 @@ pub enum SenderCheck {
     Failed,
     /// Anything else: no result, another domain's, a neutral one.
     Unknown,
+    /// Not verified: the results are not believed ([`Trust`]), not being the account's
+    /// provider's, or the message being kept on this PC. Nothing is known of the sender.
+    NotVerified,
 }
 
 /// What the provider's sender checks say of the sender of a message from `from_address`. The
@@ -170,6 +235,7 @@ pub enum SenderCheck {
 ///   Gmail's (`arc=pass (… dmarc=pass …)`) are dropped before reading.
 /// - **Unknown** otherwise: a pass for an unrelated domain, a failure for another domain,
 ///   nothing aligned.
+/// - **NotVerified**, before anything else, when the results are not believed ([`Trust`]).
 ///
 /// "Aligned" is DMARC's relaxed alignment (RFC 7489, section 3.1): the two domains have the same
 /// organizational domain, by the Public Suffix List ([`crate::psl`]), so `mail.bbc.co.uk` aligns
@@ -178,6 +244,9 @@ pub enum SenderCheck {
 /// the From address's domain or a parent of it, in the same organization: a result reported for a
 /// public suffix is about nobody's domain.
 pub fn sender_dmarc(auth: &Authentication, from_address: &str) -> SenderCheck {
+    if auth.trust != Trust::Provider {
+        return SenderCheck::NotVerified;
+    }
     if dmarc_alert(auth, from_address).is_some() {
         return SenderCheck::Failed;
     }
@@ -219,15 +288,29 @@ fn aligned(a: &str, b: &str) -> bool {
     psl::same_organization(a, b)
 }
 
-/// Reads the value of the message's first `Authentication-Results` header (`None`: it has none).
+/// The sender checks of a message of an account whose mail `verifier` checks, from the value of
+/// the message's first `Authentication-Results` header (`None`: it has none). Believed only when
+/// the account's provider wrote it: otherwise only `found`, `checked_by` and `trust` are said,
+/// every check missing (R-1).
 ///
 /// DKIM passes when any signature passes (the domains of all those that pass are kept); SPF and
 /// DMARC take the first result.
-pub fn authentication(header: Option<&str>) -> Authentication {
+pub fn authentication(header: Option<&str>, verifier: &Verifier) -> Authentication {
+    let read = parse(header);
+    let trust = verifier.trust(read.found, read.checked_by.as_deref());
+    if trust == Trust::Provider {
+        return read;
+    }
+    Authentication { found: read.found, checked_by: read.checked_by, trust, ..Authentication::default() }
+}
+
+/// The results of a header as written, believed (`trust` is [`Trust::Provider`] when there is a
+/// header): [`authentication`] decides whether they count.
+pub(crate) fn parse(header: Option<&str>) -> Authentication {
     let Some(header) = header.filter(|h| !h.trim().is_empty()) else { return Authentication::default() };
     let value: String = header.chars().take(MAX_HEADER).collect();
     let parts = split_results(&without_comments(&value));
-    let mut a = Authentication { found: true, ..Authentication::default() };
+    let mut a = Authentication { found: true, trust: Trust::Provider, ..Authentication::default() };
     let mut results = parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).peekable();
     // The first part names the server, unless it already is a result (Outlook.com writes none).
     if let Some(first) = results.peek()

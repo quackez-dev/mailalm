@@ -75,7 +75,7 @@ fn html_becomes_text_and_attachments_are_only_listed() {
 #[test]
 fn a_header_block_makes_a_summary() {
     let header = &PLAIN[..PLAIN.windows(4).position(|w| w == b"\r\n\r\n").map_or(PLAIN.len(), |i| i + 4)];
-    let s = summary_from_header(42, header, Flags { seen: true, ..Flags::default() }, 1234, Some(7));
+    let s = summary_from_header(42, header, Flags { seen: true, ..Flags::default() }, 1234, Some(7), &Verifier::Gmail);
     assert_eq!(s.uid, 42);
     assert_eq!(s.from.display(), "Zoe Park");
     assert_eq!(s.subject, "Storyboard révision");
@@ -85,7 +85,7 @@ fn a_header_block_makes_a_summary() {
     assert!(!s.has_attachments);
 
     let mixed_header = b"From: a@b.example\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n";
-    let m = summary_from_header(1, mixed_header, Flags::default(), 1, Some(99));
+    let m = summary_from_header(1, mixed_header, Flags::default(), 1, Some(99), &Verifier::Gmail);
     assert!(m.has_attachments);
     // No Date header: the server's arrival date.
     assert_eq!(m.date, 99);
@@ -99,28 +99,72 @@ fn summaries_keep_what_dmarc_says_of_the_sender() {
     let header = b"Authentication-Results: mx.google.com; dkim=pass header.i=@example.com; dmarc=pass (p=REJECT) header.from=example.com\r\n\
 Authentication-Results: forged.example; dmarc=fail header.from=example.com\r\n\
 From: Zoe <zoe@example.com>\r\nSubject: x\r\n\r\n";
-    assert_eq!(summary_from_header(1, header, Flags::default(), 1, None).dmarc, SenderDmarc::Passed, "the first header counts");
+    assert_eq!(summary_from_header(1, header, Flags::default(), 1, None, &Verifier::Gmail).dmarc, SenderDmarc::Passed, "the first header counts");
     let failed = b"Authentication-Results: mx.google.com; dmarc=fail (p=REJECT) header.from=example.com\r\nFrom: zoe@example.com\r\n\r\n";
-    assert_eq!(summary_from_header(1, failed, Flags::default(), 1, None).dmarc, SenderDmarc::Failed);
+    assert_eq!(summary_from_header(1, failed, Flags::default(), 1, None, &Verifier::Gmail).dmarc, SenderDmarc::Failed);
     let other = b"Authentication-Results: mx.google.com; dmarc=pass header.from=other.example\r\nFrom: zoe@example.com\r\n\r\n";
-    assert_eq!(summary_from_header(1, other, Flags::default(), 1, None).dmarc, SenderDmarc::Unknown, "another domain's pass");
-    assert_eq!(summary_from_header(1, b"From: zoe@example.com\r\n\r\n", Flags::default(), 1, None).dmarc, SenderDmarc::Unknown);
+    assert_eq!(summary_from_header(1, other, Flags::default(), 1, None, &Verifier::Gmail).dmarc, SenderDmarc::Unknown, "another domain's pass");
+    assert_eq!(summary_from_header(1, b"From: zoe@example.com\r\n\r\n", Flags::default(), 1, None, &Verifier::Gmail).dmarc, SenderDmarc::Unknown);
     let mut bare = Summary::default();
-    complete_summary(&mut bare, &parse(failed).expect("a message"));
+    complete_summary(&mut bare, &parse(failed).expect("a message"), &Verifier::Gmail);
     assert_eq!(bare.dmarc, SenderDmarc::Failed);
+}
+
+/// Only the account's provider's header counts (R-1): another server's on top, or any header of
+/// mail kept on this PC, gives nothing, neither a pass nor a failure.
+#[test]
+fn only_the_accounts_provider_decides_what_the_list_keeps() {
+    let forged = b"Authentication-Results: mx.forged.example; dkim=pass header.d=example.com; dmarc=pass header.from=example.com\r\n\
+Authentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\n\
+From: zoe@example.com\r\n\r\n";
+    assert_eq!(summary_from_header(1, forged, Flags::default(), 1, None, &Verifier::Gmail).dmarc, SenderDmarc::Unknown, "the forged one is on top");
+    let gmail = b"Authentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\nFrom: zoe@example.com\r\n\r\n";
+    let failed = b"Authentication-Results: mx.google.com; dmarc=fail header.from=example.com\r\nFrom: zoe@example.com\r\n\r\n";
+    for verifier in [Verifier::Nobody, Verifier::Microsoft, Verifier::Imap("imap.example.net".to_owned())] {
+        assert_eq!(summary_from_header(1, gmail, Flags::default(), 1, None, &verifier).dmarc, SenderDmarc::Unknown, "{verifier:?}");
+        assert_eq!(summary_from_header(1, failed, Flags::default(), 1, None, &verifier).dmarc, SenderDmarc::Unknown, "{verifier:?}");
+        assert_eq!(sender_dmarc_of_source(gmail, &verifier), SenderDmarc::Unknown, "{verifier:?}");
+        let mut s = Summary::default();
+        complete_summary(&mut s, &parse(gmail).expect("a message"), &verifier);
+        assert_eq!(s.dmarc, SenderDmarc::Unknown, "{verifier:?}");
+    }
+    let imap = b"Authentication-Results: mx2.example.net; dmarc=pass header.from=example.com\r\nFrom: zoe@example.com\r\n\r\n";
+    assert_eq!(summary_from_header(1, imap, Flags::default(), 1, None, &Verifier::Imap("imap.example.net".to_owned())).dmarc, SenderDmarc::Passed);
+}
+
+/// Whose checks each kind of account believes.
+#[test]
+fn each_account_has_its_verifier() {
+    use mailalm_model::{AccountId, ImapPreset, Rgb, Security, Server};
+    let account = |provider: Provider, imap: Option<Server>| Account {
+        id: AccountId(1),
+        name: "Work".into(),
+        address: "me@example.com".into(),
+        provider,
+        color: Rgb(0, 0, 0),
+        username: String::new(),
+        imap,
+        smtp: None,
+    };
+    assert_eq!(verifier_of(Some(&account(Provider::Gmail, None))), Verifier::Gmail);
+    assert_eq!(verifier_of(Some(&account(Provider::Outlook, None))), Verifier::Microsoft);
+    let server = Server::new("imap.example.net", 993, Security::Tls);
+    assert_eq!(verifier_of(Some(&account(Provider::Imap(ImapPreset::Custom), Some(server)))), Verifier::Imap("imap.example.net".into()));
+    assert_eq!(verifier_of(Some(&account(Provider::Imap(ImapPreset::Custom), None))), Verifier::Nobody);
+    assert_eq!(verifier_of(None), Verifier::Nobody, "mail kept on this PC");
 }
 
 /// The thread's ids, for the follow-ups: from the header block, else from the whole message.
 #[test]
 fn summaries_keep_the_thread() {
     let header = b"From: zoe@studio.example\r\nMessage-ID: <r2@studio.example>\r\nIn-Reply-To: <q1@example.com>\r\nReferences: <root@x> <q1@example.com>\r\n\r\n";
-    let s = summary_from_header(1, header, Flags::default(), 1, None);
+    let s = summary_from_header(1, header, Flags::default(), 1, None, &Verifier::Gmail);
     assert_eq!(s.in_reply_to, "q1@example.com");
     assert_eq!(s.references, ["root@x", "q1@example.com"]);
     let p = parse(header).expect("a message");
     assert_eq!(p.in_reply_to, "q1@example.com");
     let mut bare = Summary::default();
-    complete_summary(&mut bare, &p);
+    complete_summary(&mut bare, &p, &Verifier::Gmail);
     assert_eq!((bare.in_reply_to.as_str(), bare.references.len()), ("q1@example.com", 2));
 }
 
@@ -500,11 +544,11 @@ fn a_picture_the_html_shows_is_marked_inline() {
     assert_eq!(attachment(RELATED.as_bytes(), logo).expect("decoded").info.name, "logo.png");
 
     let mut s = Summary::default();
-    complete_summary(&mut s, &p);
+    complete_summary(&mut s, &p, &Verifier::Gmail);
     assert!(s.has_attachments, "the PDF is an attachment");
     let mut only_inline = p.clone();
     only_inline.attachments.retain(|a| a.inline);
-    complete_summary(&mut s, &only_inline);
+    complete_summary(&mut s, &only_inline, &Verifier::Gmail);
     assert!(!s.has_attachments, "a picture of the text alone is not an attachment");
 }
 
@@ -522,11 +566,11 @@ fn cid_addresses_are_read_from_the_html() {
 #[test]
 fn the_dmarc_result_of_an_older_cache_comes_from_the_header() {
     assert_eq!(Summary::default().dmarc, SenderDmarc::Unchecked);
-    assert_eq!(summary_from_header(1, b"", Flags::default(), 1, None).dmarc, SenderDmarc::Unknown, "an unreadable header was looked at");
+    assert_eq!(summary_from_header(1, b"", Flags::default(), 1, None, &Verifier::Gmail).dmarc, SenderDmarc::Unknown, "an unreadable header was looked at");
 
     let source = b"Authentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\nFrom: zoe@example.com\r\n\r\nAuthentication-Results: x; dmarc=fail header.from=example.com\r\n";
-    assert_eq!(sender_dmarc_of_source(source), SenderDmarc::Passed);
+    assert_eq!(sender_dmarc_of_source(source, &Verifier::Gmail), SenderDmarc::Passed);
     let body_only = b"From: zoe@example.com\n\nAuthentication-Results: mx.google.com; dmarc=pass header.from=example.com\n";
-    assert_eq!(sender_dmarc_of_source(body_only), SenderDmarc::Unknown, "the body is not the header");
-    assert_eq!(sender_dmarc_of_source(b""), SenderDmarc::Unknown);
+    assert_eq!(sender_dmarc_of_source(body_only, &Verifier::Gmail), SenderDmarc::Unknown, "the body is not the header");
+    assert_eq!(sender_dmarc_of_source(b"", &Verifier::Gmail), SenderDmarc::Unknown);
 }

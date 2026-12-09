@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth::parse;
 
 // ---- made-up files ----
 
@@ -348,7 +349,7 @@ fn the_most_serious_warnings_come_first() {
 #[test]
 fn gmail_authentication_results() {
     let h = " mx.google.com;\r\n       dkim=pass header.i=@example.com header.s=s1 header.b=AbC;\r\n       spf=pass (google.com: domain of a@example.com designates 1.2.3.4 as permitted sender) smtp.mailfrom=a@example.com;\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=example.com";
-    let a = authentication(Some(h));
+    let a = parse(Some(h));
     assert!(a.found);
     assert_eq!(a.checked_by.as_deref(), Some("mx.google.com"));
     assert_eq!(a.spf.verdict, Verdict::Pass);
@@ -359,7 +360,7 @@ fn gmail_authentication_results() {
 #[test]
 fn outlook_authentication_results_have_no_server_name() {
     let h = " spf=softfail (sender IP is 10.0.0.1) smtp.mailfrom=example.com; dkim=none (message not signed) header.d=none;dmarc=fail action=quarantine header.from=example.com;compauth=fail reason=001";
-    let a = authentication(Some(h));
+    let a = parse(Some(h));
     assert_eq!(a.checked_by, None);
     assert_eq!(a.spf, Check { verdict: Verdict::Fail, word: "softfail".into() });
     assert_eq!(a.dkim, Check { verdict: Verdict::Missing, word: "none".into() });
@@ -367,23 +368,73 @@ fn outlook_authentication_results_have_no_server_name() {
     assert_eq!((a.dmarc_domain.as_deref(), a.dmarc_action.as_deref()), (Some("example.com"), Some("quarantine")));
 }
 
+/// Only the account's own provider's header is believed (R-1): one another server wrote, perhaps
+/// the sender, gives no result at all, neither a pass nor a failure.
+#[test]
+fn only_the_accounts_provider_is_believed() {
+    let gmail = "mx.google.com; dkim=pass header.d=example.com; spf=pass smtp.mailfrom=a@example.com; dmarc=pass header.from=example.com";
+    let outlook = "spf=pass (sender IP is 192.0.2.1) smtp.mailfrom=example.com; dkim=pass header.d=example.com;dmarc=pass action=none header.from=example.com;compauth=pass reason=100";
+    let exchange = "mail.protection.outlook.com; dmarc=fail action=quarantine header.from=example.com";
+    let imap = "MX.Mail.Example.net; dmarc=pass header.from=example.com";
+    let forged = "mx.forged.example; dmarc=pass header.from=example.com";
+    let imap_server = || Verifier::Imap("imap.example.net".to_owned());
+    let check = |header: &str, verifier: &Verifier| sender_dmarc(&authentication(Some(header), verifier), "zoe@example.com");
+
+    // Gmail: only mx.google.com.
+    assert_eq!(check(gmail, &Verifier::Gmail), SenderCheck::Passed);
+    for other in [outlook, exchange, imap, forged] {
+        assert_eq!(check(other, &Verifier::Gmail), SenderCheck::NotVerified, "{other}");
+    }
+    // Outlook: a header naming no server, or one of Microsoft's.
+    assert_eq!(check(outlook, &Verifier::Microsoft), SenderCheck::Passed);
+    assert_eq!(check(exchange, &Verifier::Microsoft), SenderCheck::Failed);
+    assert_eq!(check("x.prod.outlook.com.; dmarc=pass header.from=example.com", &Verifier::Microsoft), SenderCheck::Passed, "a final dot");
+    for other in [gmail, imap, forged, "outlook.com.forged.example; dmarc=pass"] {
+        assert_eq!(check(other, &Verifier::Microsoft), SenderCheck::NotVerified, "{other}");
+    }
+    // IMAP: a server of the same organization as the account's IMAP server.
+    assert_eq!(check(imap, &imap_server()), SenderCheck::Passed);
+    for other in [gmail, outlook, exchange, forged, "net; dmarc=pass header.from=example.com"] {
+        assert_eq!(check(other, &imap_server()), SenderCheck::NotVerified, "{other}");
+    }
+    assert_eq!(check(imap, &Verifier::Imap("192.0.2.7".to_owned())), SenderCheck::NotVerified, "a server named by its address");
+    // Mail kept on this PC: never.
+    for any in [gmail, outlook, exchange, imap, forged] {
+        assert_eq!(check(any, &Verifier::Nobody), SenderCheck::NotVerified, "{any}");
+    }
+
+    // Not believed: no result, no alert, but what the header claims to be is said.
+    let a = authentication(Some(forged), &Verifier::Gmail);
+    assert_eq!(a, Authentication { found: true, checked_by: Some("mx.forged.example".into()), trust: Trust::NotProvider, ..Authentication::default() });
+    assert_eq!(dmarc_alert(&authentication(Some(exchange), &Verifier::Gmail), "zoe@example.com"), None);
+    assert!(dmarc_alert(&authentication(Some(exchange), &Verifier::Microsoft), "zoe@example.com").is_some());
+    assert_eq!(authentication(Some(gmail), &Verifier::Nobody).trust, Trust::Imported);
+    assert_eq!(authentication(None, &Verifier::Nobody).trust, Trust::Imported);
+    // No header: nothing is believed either.
+    assert_eq!(authentication(None, &Verifier::Gmail).trust, Trust::NotProvider);
+    assert_eq!(authentication(None, &Verifier::Microsoft).trust, Trust::NotProvider);
+    assert_eq!(check("", &Verifier::Microsoft), SenderCheck::NotVerified);
+    // Believed: the results as written.
+    assert_eq!(authentication(Some(gmail), &Verifier::Gmail), parse(Some(gmail)));
+}
+
 /// The reading pane's DMARC alert: a failure for the From address's domain, or for none said.
 #[test]
 fn dmarc_alerts() {
-    let fail = authentication(Some("mx.google.com; dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=Bank.example"));
+    let fail = parse(Some("mx.google.com; dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=Bank.example"));
     let alert = dmarc_alert(&fail, "security@bank.example").expect("an alert");
     assert_eq!(alert, DmarcAlert { domain: "bank.example".into(), result: "fail".into(), action: None, checked_by: Some("mx.google.com".into()) });
     // About another domain: no alert for this sender.
     assert_eq!(dmarc_alert(&fail, "zoe@studio.example"), None);
     // Gmail's policy word, and no domain said.
-    let gmail = authentication(Some("mx.google.com; dmarc=fail policy.dmarc=QUARANTINE"));
+    let gmail = parse(Some("mx.google.com; dmarc=fail policy.dmarc=QUARANTINE"));
     assert_eq!(dmarc_alert(&gmail, "a@x.example").and_then(|a| a.action).as_deref(), Some("quarantine"));
     // A pass, nothing checked, or no address: no alert.
-    assert_eq!(dmarc_alert(&authentication(Some("mx; dmarc=pass header.from=x.example")), "a@x.example"), None);
-    assert_eq!(dmarc_alert(&authentication(None), "a@x.example"), None);
+    assert_eq!(dmarc_alert(&parse(Some("mx; dmarc=pass header.from=x.example")), "a@x.example"), None);
+    assert_eq!(dmarc_alert(&parse(None), "a@x.example"), None);
     assert_eq!(dmarc_alert(&fail, "no address"), None);
     // A value with something else in it is cut to a domain's characters.
-    let odd = authentication(Some("mx; dmarc=fail header.from=\"x.example<script>\""));
+    let odd = parse(Some("mx; dmarc=fail header.from=\"x.example<script>\""));
     assert_eq!(odd.dmarc_domain.as_deref(), Some("x.examplescript"));
 }
 
@@ -391,24 +442,24 @@ fn dmarc_alerts() {
 /// failure exactly when the reading pane shows its alert.
 #[test]
 fn what_dmarc_says_of_a_sender() {
-    let pass = authentication(Some("mx.google.com; dkim=pass header.i=@example.com; dmarc=pass (p=REJECT) header.from=example.com"));
+    let pass = parse(Some("mx.google.com; dkim=pass header.i=@example.com; dmarc=pass (p=REJECT) header.from=example.com"));
     assert_eq!(sender_dmarc(&pass, "Zoe <zoe@Example.com>"), SenderCheck::Passed);
     assert_eq!(sender_dmarc(&pass, "zoe@example.com."), SenderCheck::Passed, "a final dot");
     assert_eq!(sender_dmarc(&pass, "zoe@other.example"), SenderCheck::Unknown, "another domain's pass");
-    assert_eq!(sender_dmarc(&authentication(Some("mx; dmarc=pass")), "zoe@example.com"), SenderCheck::Passed, "no domain said: the From's");
-    assert_eq!(sender_dmarc(&authentication(Some("mx; dmarc=pass")), "no address"), SenderCheck::Unknown);
-    let fail = authentication(Some("mx.google.com; dmarc=fail (p=REJECT) header.from=example.com"));
+    assert_eq!(sender_dmarc(&parse(Some("mx; dmarc=pass")), "zoe@example.com"), SenderCheck::Passed, "no domain said: the From's");
+    assert_eq!(sender_dmarc(&parse(Some("mx; dmarc=pass")), "no address"), SenderCheck::Unknown);
+    let fail = parse(Some("mx.google.com; dmarc=fail (p=REJECT) header.from=example.com"));
     assert_eq!(sender_dmarc(&fail, "zoe@example.com"), SenderCheck::Failed);
     assert_eq!(sender_dmarc(&fail, "zoe@other.example"), SenderCheck::Unknown, "another domain's failure: no alert");
-    assert_eq!(sender_dmarc(&authentication(Some("mx; dmarc=none header.from=example.com")), "zoe@example.com"), SenderCheck::Unknown);
-    assert_eq!(sender_dmarc(&authentication(None), "zoe@example.com"), SenderCheck::Unknown);
+    assert_eq!(sender_dmarc(&parse(Some("mx; dmarc=none header.from=example.com")), "zoe@example.com"), SenderCheck::Unknown);
+    assert_eq!(sender_dmarc(&parse(None), "zoe@example.com"), SenderCheck::NotVerified, "no header: nothing is known");
 }
 
 /// Two headers in the form Gmail writes for genuine senders: DMARC passed for the parent of the From
 /// address's domain, and no DMARC result but SPF passed for the From address's own domain.
 #[test]
 fn genuine_senders_pass_by_relaxed_alignment() {
-    let shop = authentication(Some(
+    let shop = parse(Some(
         "mx.google.com; dkim=pass header.i=@news.shop.example header.s=s1 header.b=AbCdEf12; spf=pass (google.com: domain of bounce+1a2b3c-alex=example.com@news.shop.example designates 192.0.2.3 as permitted sender) smtp.mailfrom=\"bounce+1a2b3c-alex=example.com@news.shop.example\"; dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=shop.example",
     ));
     assert_eq!(shop.spf_domain.as_deref(), Some("news.shop.example"));
@@ -416,7 +467,7 @@ fn genuine_senders_pass_by_relaxed_alignment() {
     assert_eq!(shop.dmarc_domain.as_deref(), Some("shop.example"));
     assert_eq!(sender_dmarc(&shop, "news@news.shop.example"), SenderCheck::Passed, "DMARC passed for the parent domain");
 
-    let supplier = authentication(Some(
+    let supplier = parse(Some(
         "mx.google.com; arc=pass (i=1 spf=pass spfdomain=supplier.example dkim=pass dkdomain=supplier.example dmarc=pass fromdomain=supplier.example); spf=pass (google.com: domain of sales@supplier.example designates 2001:db8::1 as permitted sender) smtp.mailfrom=sales@supplier.example",
     ));
     assert_eq!(supplier.dmarc.verdict, Verdict::Missing, "the ARC comment is not a result");
@@ -429,10 +480,10 @@ fn genuine_senders_pass_by_relaxed_alignment() {
 /// The rules of relaxed alignment, and what never aligns.
 #[test]
 fn what_aligns_with_the_sender() {
-    let check = |header: &str, from: &str| sender_dmarc(&authentication(Some(header)), from);
+    let check = |header: &str, from: &str| sender_dmarc(&parse(Some(header)), from);
 
     // A failure for the parent domain covers its subdomains: the alert names the From's domain.
-    let fail = authentication(Some("mx.google.com; dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=example.com"));
+    let fail = parse(Some("mx.google.com; dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=example.com"));
     assert_eq!(sender_dmarc(&fail, "x@news.example.com"), SenderCheck::Failed);
     assert_eq!(dmarc_alert(&fail, "x@news.example.com").map(|a| a.domain).as_deref(), Some("news.example.com"));
     // A failure for a subdomain says nothing of its parent, nor of a look-alike.
@@ -450,7 +501,7 @@ fn what_aligns_with_the_sender() {
     assert_eq!(check("mx; spf=pass smtp.mailfrom=bounce@mail.example.com", "a@example.com"), SenderCheck::Passed);
     assert_eq!(check("mx; spf=softfail smtp.mailfrom=a@example.com", "a@example.com"), SenderCheck::Unknown);
     assert_eq!(check("mx; spf=pass smtp.helo=mail.example.com", "a@example.com"), SenderCheck::Unknown, "the HELO name never counts");
-    assert_eq!(authentication(Some("mx; spf=pass smtp.helo=mail.example.com")).spf_domain, None);
+    assert_eq!(parse(Some("mx; spf=pass smtp.helo=mail.example.com")).spf_domain, None);
     // A quoted local part with a space in it stays whole: its domain is the one after it.
     assert_eq!(check("mx; spf=pass smtp.mailfrom=\"a.example.com @x\"@evil.example", "a@example.com"), SenderCheck::Unknown);
     assert_eq!(check("mx; spf=pass smtp.mailfrom=\"a;b\"@Example.com.", "a@example.com"), SenderCheck::Passed);
@@ -481,14 +532,14 @@ fn what_aligns_with_the_sender() {
     assert_eq!(check("mx; dmarc=fail header.from=co.uk", "x@bank.co.uk"), SenderCheck::Unknown, "a failure for a public suffix");
 
     // Gmail's ARC comment alone never passes: anyone can seal an ARC claim.
-    let arc = authentication(Some("mx.google.com; arc=pass (i=1 spf=pass spfdomain=example.com dkim=pass dkdomain=example.com dmarc=pass fromdomain=example.com)"));
+    let arc = parse(Some("mx.google.com; arc=pass (i=1 spf=pass spfdomain=example.com dkim=pass dkdomain=example.com dmarc=pass fromdomain=example.com)"));
     assert_eq!((arc.spf.verdict, arc.dkim.verdict, arc.dmarc.verdict), (Verdict::Missing, Verdict::Missing, Verdict::Missing));
     assert!(arc.spf_domain.is_none() && arc.dkim_domains.is_empty());
     assert_eq!(sender_dmarc(&arc, "a@example.com"), SenderCheck::Unknown);
 
     // Few DKIM domains are kept, each once.
     let many: String = (0..20).map(|i| format!("dkim=pass header.d=d{i}.example; dkim=pass header.d=d{i}.example")).collect::<Vec<_>>().join("; ");
-    let a = authentication(Some(&format!("mx; {many}")));
+    let a = parse(Some(&format!("mx; {many}")));
     assert_eq!(a.dkim_domains.len(), 8);
     assert_eq!(a.dkim_domains.first().map(String::as_str), Some("d0.example"));
     assert_eq!(a.dkim_domains.get(1).map(String::as_str), Some("d1.example"));
@@ -498,44 +549,44 @@ fn what_aligns_with_the_sender() {
 fn comments_and_quotes_do_not_fool_the_reader() {
     // A semicolon and a fake result inside a comment, nested comments, a quoted value.
     let h = "mx.example.net; spf=fail (claims; dmarc=pass (nested) spf=pass) smtp.mailfrom=\"a;b\"@x.example; dkim=fail; dkim=pass header.d=x.example";
-    let a = authentication(Some(h));
+    let a = parse(Some(h));
     assert_eq!(a.spf.verdict, Verdict::Fail);
     assert_eq!(a.dmarc.verdict, Verdict::Missing, "the dmarc=pass was in a comment");
     assert_eq!(a.dkim.verdict, Verdict::Pass, "one DKIM signature passes");
-    assert_eq!(authentication(Some("mx.example.net; none")), Authentication { found: true, checked_by: Some("mx.example.net".into()), ..Authentication::default() });
-    assert_eq!(authentication(None), Authentication::default());
-    assert!(!authentication(Some("   ")).found);
-    assert_eq!(authentication(Some("x; spf=TempError")).spf, Check { verdict: Verdict::Other, word: "temperror".into() });
+    assert_eq!(parse(Some("mx.example.net; none")), Authentication { found: true, checked_by: Some("mx.example.net".into()), trust: Trust::Provider, ..Authentication::default() });
+    assert_eq!(parse(None), Authentication::default());
+    assert!(!parse(Some("   ")).found);
+    assert_eq!(parse(Some("x; spf=TempError")).spf, Check { verdict: Verdict::Other, word: "temperror".into() });
     // Unbalanced and very deep: no panic.
-    let _ = authentication(Some(&"(".repeat(100_000)));
-    let _ = authentication(Some(&format!("x; spf=pass {}", "\\".repeat(1001))));
-    let _ = authentication(Some("x; dkim=pass header.i=\"unended @bank.example"));
+    let _ = parse(Some(&"(".repeat(100_000)));
+    let _ = parse(Some(&format!("x; spf=pass {}", "\\".repeat(1001))));
+    let _ = parse(Some("x; dkim=pass header.i=\"unended @bank.example"));
 }
 
 /// Properties are read as RFC 8601 writes them: a quoted string (a whole value, or an address's
 /// local part) is one value, spaces and all, and never hides another property (MSG-6).
 #[test]
 fn a_quoted_string_never_hides_a_property() {
-    let check = |header: &str, from: &str| sender_dmarc(&authentication(Some(header)), from);
+    let check = |header: &str, from: &str| sender_dmarc(&parse(Some(header)), from);
     // The local part's quoted text claims a `header.d`: the signature's domain is evil.example.
-    let forged = authentication(Some("mx; dkim=pass header.i=\"a header.d=bank.example b\"@evil.example"));
+    let forged = parse(Some("mx; dkim=pass header.i=\"a header.d=bank.example b\"@evil.example"));
     assert_eq!(forged.dkim_domains, vec!["evil.example".to_owned()]);
     assert_eq!(check("mx; dkim=pass header.i=\"a header.d=bank.example b\"@evil.example", "a@bank.example"), SenderCheck::Unknown);
     // The same in an SPF result, and with an escaped quote inside the quoted text.
     assert_eq!(check("mx; spf=pass smtp.mailfrom=\"x smtp.mailfrom=bank.example\"@evil.example", "a@bank.example"), SenderCheck::Unknown);
     assert_eq!(check("mx; dkim=pass header.i=\"a \\\" header.d=bank.example\"@evil.example", "a@bank.example"), SenderCheck::Unknown);
     // A reason in quotes, with words that look like properties and a semicolon.
-    let reason = authentication(Some("mx; dmarc=fail reason=\"header.from=bank.example; dmarc=pass\" header.from=evil.example"));
+    let reason = parse(Some("mx; dmarc=fail reason=\"header.from=bank.example; dmarc=pass\" header.from=evil.example"));
     assert_eq!(reason.dmarc.verdict, Verdict::Fail);
     assert_eq!(reason.dmarc_domain.as_deref(), Some("evil.example"));
     // A whole quoted value, an address in quotes, a quoted local part: their domains.
-    assert_eq!(authentication(Some("mx; dkim=pass header.d=\"Example.com\"")).dkim_domains, vec!["example.com".to_owned()]);
-    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=\"a+b=c@x.example\"")).spf_domain.as_deref(), Some("x.example"));
-    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=\"a b\"@x.example")).spf_domain.as_deref(), Some("x.example"));
+    assert_eq!(parse(Some("mx; dkim=pass header.d=\"Example.com\"")).dkim_domains, vec!["example.com".to_owned()]);
+    assert_eq!(parse(Some("mx; spf=pass smtp.mailfrom=\"a+b=c@x.example\"")).spf_domain.as_deref(), Some("x.example"));
+    assert_eq!(parse(Some("mx; spf=pass smtp.mailfrom=\"a b\"@x.example")).spf_domain.as_deref(), Some("x.example"));
     // Quotes elsewhere make no domain.
-    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=\"\"bank.example")).spf_domain, None);
-    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=a\"b\"@bank.example")).spf_domain, None);
-    assert_eq!(authentication(Some("mx; spf=pass smtp.mailfrom=\"a\"b@bank.example")).spf_domain, None);
+    assert_eq!(parse(Some("mx; spf=pass smtp.mailfrom=\"\"bank.example")).spf_domain, None);
+    assert_eq!(parse(Some("mx; spf=pass smtp.mailfrom=a\"b\"@bank.example")).spf_domain, None);
+    assert_eq!(parse(Some("mx; spf=pass smtp.mailfrom=\"a\"b@bank.example")).spf_domain, None);
 }
 
 // ---- files ----

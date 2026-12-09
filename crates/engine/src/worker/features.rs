@@ -143,9 +143,10 @@ impl MailWorker for Worker {
             let missing: Vec<u32> = uids.iter().copied().filter(|u| !cached.contains_key(u)).collect();
             let mut fetched: HashMap<u32, Summary> = HashMap::new();
             if !missing.is_empty() {
+                let verifier = self.verifier();
                 for m in self.in_folder(&f.path, |s| s.fetch_headers(&missing))? {
                     let flags = Flags::from_imap(m.flags.iter().map(String::as_str));
-                    fetched.insert(m.uid, mailalm_mime::summary_from_header(m.uid, &m.header, flags, m.size, m.internal_date));
+                    fetched.insert(m.uid, mailalm_mime::summary_from_header(m.uid, &m.header, flags, m.size, m.internal_date, &verifier));
                 }
             }
             for u in uids {

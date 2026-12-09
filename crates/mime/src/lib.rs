@@ -23,9 +23,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mail_builder::mime::MimePart;
 use mail_parser::{AddressList, Message, MessagePart, MessageParser, PartKind};
-use mailalm_model::{Flags, Person, SenderDmarc, Summary};
+use mailalm_model::{Account, Flags, Person, Provider, SenderDmarc, Summary};
+use mailalm_safety::SenderCheck;
 
 mod unsubscribe;
+
+pub use mailalm_safety::Verifier;
 
 use unsubscribe::unsubscribe_of;
 pub use unsubscribe::{Mailto, Unsubscribe, parse_unsubscribe};
@@ -84,7 +87,8 @@ pub struct Parsed {
     pub from_html: bool,
     pub attachments: Vec<AttachmentInfo>,
     /// The value of the first (topmost) `Authentication-Results` header: the sender checks the
-    /// receiving provider made (read by `mailalm_safety::authentication`).
+    /// receiving provider made (read by `mailalm_safety::authentication`, believed only when the
+    /// account's provider wrote it: [`verifier_of`]).
     pub authentication_results: Option<String>,
     /// How to leave the mailing list the message came from (`List-Unsubscribe`, RFC 2369 and
     /// 8058), when it says.
@@ -192,8 +196,9 @@ pub fn attachment(raw: &[u8], index: usize) -> Result<AttachmentData, String> {
 }
 
 /// The summary the message list needs, from the header block the sync fetched. `internal_date`
-/// (the server's arrival date) stands in for a missing or unreadable Date header.
-pub fn summary_from_header(uid: u32, header: &[u8], flags: Flags, size: u32, internal_date: Option<i64>) -> Summary {
+/// (the server's arrival date) stands in for a missing or unreadable Date header; `verifier` says
+/// whose sender checks are believed for the account's mail ([`verifier_of`]).
+pub fn summary_from_header(uid: u32, header: &[u8], flags: Flags, size: u32, internal_date: Option<i64>, verifier: &Verifier) -> Summary {
     let parser = MessageParser::default();
     // The header was looked at: a result even when it can't be read.
     let mut s = Summary { uid, flags, size, date: internal_date.unwrap_or(0), dmarc: SenderDmarc::Unknown, ..Summary::default() };
@@ -211,7 +216,7 @@ pub fn summary_from_header(uid: u32, header: &[u8], flags: Flags, size: u32, int
         s.has_attachments = m.content_type().is_some_and(|c| {
             c.ctype().eq_ignore_ascii_case("multipart") && c.subtype().is_some_and(|sub| sub.eq_ignore_ascii_case("mixed"))
         });
-        s.dmarc = sender_dmarc(first_authentication_results(&m).as_deref(), &s.from.address);
+        s.dmarc = sender_dmarc(first_authentication_results(&m).as_deref(), &s.from.address, verifier);
     }
     s
 }
@@ -222,23 +227,44 @@ fn first_authentication_results(m: &Message<'_>) -> Option<String> {
     m.headers().all("Authentication-Results").next().map(|h| String::from_utf8_lossy(h.raw_value()).chars().take(MAX_AUTH_HEADER).collect())
 }
 
-/// What a message's DMARC result says of its sender, as the reading pane reads it
-/// (`mailalm_safety`): its first `Authentication-Results` and its From address.
-pub fn sender_dmarc(authentication_results: Option<&str>, from_address: &str) -> SenderDmarc {
-    let auth = mailalm_safety::authentication(authentication_results);
-    match mailalm_safety::sender_dmarc(&auth, from_address) {
-        mailalm_safety::SenderCheck::Passed => SenderDmarc::Passed,
-        mailalm_safety::SenderCheck::Failed => SenderDmarc::Failed,
-        mailalm_safety::SenderCheck::Unknown => SenderDmarc::Unknown,
+/// Whose sender checks MailALM believes for an account's mail (R-1): Gmail's for a Gmail
+/// account, Microsoft's for an Outlook one, a server of its IMAP server's organization for an
+/// IMAP one; nobody's for mail kept on this PC (no account), nor for an IMAP account without a
+/// server.
+pub fn verifier_of(account: Option<&Account>) -> Verifier {
+    let Some(account) = account else { return Verifier::Nobody };
+    match account.provider {
+        Provider::Gmail => Verifier::Gmail,
+        Provider::Outlook => Verifier::Microsoft,
+        Provider::Imap(_) => account.imap.as_ref().map_or(Verifier::Nobody, |server| Verifier::Imap(server.host.clone())),
     }
+}
+
+/// What a message's sender checks say of its sender, as the message list keeps it: a pass or a
+/// failure, or nothing known (another domain's result, a neutral one, or results not believed).
+fn listed(check: SenderCheck) -> SenderDmarc {
+    match check {
+        SenderCheck::Passed => SenderDmarc::Passed,
+        SenderCheck::Failed => SenderDmarc::Failed,
+        SenderCheck::Unknown | SenderCheck::NotVerified => SenderDmarc::Unknown,
+    }
+}
+
+/// What a message's DMARC result says of its sender, as the reading pane reads it
+/// (`mailalm_safety`): its first `Authentication-Results`, believed only when `verifier` wrote it,
+/// and its From address.
+fn sender_dmarc(authentication_results: Option<&str>, from_address: &str, verifier: &Verifier) -> SenderDmarc {
+    let auth = mailalm_safety::authentication(authentication_results, verifier);
+    listed(mailalm_safety::sender_dmarc(&auth, from_address))
 }
 
 /// The most of a message's source read for its header in [`sender_dmarc_of_source`].
 const MAX_SOURCE_HEADER: usize = 256 << 10;
 
 /// What a message's DMARC result says of its sender, from its source (only its header, at most
-/// 256 KB, is read): for the summaries of a cache written before MailALM read it.
-pub fn sender_dmarc_of_source(raw: &[u8]) -> SenderDmarc {
+/// 256 KB, is read): for the summaries of a cache written before MailALM read it, or by older
+/// rules. `verifier`: as for [`summary_from_header`].
+pub fn sender_dmarc_of_source(raw: &[u8], verifier: &Verifier) -> SenderDmarc {
     let head = raw.get(..raw.len().min(MAX_SOURCE_HEADER)).unwrap_or_default();
     let end = head
         .windows(4)
@@ -246,12 +272,13 @@ pub fn sender_dmarc_of_source(raw: &[u8]) -> SenderDmarc {
         .map(|i| i + 4)
         .or_else(|| head.windows(2).position(|w| w == b"\n\n").map(|i| i + 2))
         .unwrap_or(head.len());
-    summary_from_header(0, head.get(..end).unwrap_or_default(), Flags::default(), 0, None).dmarc
+    summary_from_header(0, head.get(..end).unwrap_or_default(), Flags::default(), 0, None, verifier).dmarc
 }
 
-/// Completes a summary once the whole message is in the cache: its preview and whether it really
-/// has attachments.
-pub fn complete_summary(s: &mut Summary, parsed: &Parsed) {
+/// Completes a summary once the whole message is in the cache: its preview, whether it really
+/// has attachments, and what its sender checks say of its sender (`verifier`: as for
+/// [`summary_from_header`]).
+pub fn complete_summary(s: &mut Summary, parsed: &Parsed, verifier: &Verifier) {
     s.preview = preview(&parsed.text);
     // The pictures the text shows are not attachments to the user (as in Outlook or eM Client).
     s.has_attachments = parsed.attachments.iter().any(|a| !a.inline);
@@ -263,7 +290,7 @@ pub fn complete_summary(s: &mut Summary, parsed: &Parsed) {
         s.references = mailalm_model::mail::capped_references(parsed.references.clone());
     }
     // What DMARC says of the sender: Graph's listings don't give it, the whole message does.
-    s.dmarc = sender_dmarc(parsed.authentication_results.as_deref(), &parsed.from.address);
+    s.dmarc = sender_dmarc(parsed.authentication_results.as_deref(), &parsed.from.address, verifier);
 }
 
 /// The first identifier of `In-Reply-To`, cleaned, without angle brackets.

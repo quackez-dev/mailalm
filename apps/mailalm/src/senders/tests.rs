@@ -226,8 +226,9 @@ fn passed_domains_are_remembered_and_forgotten() {
 
 // ---- the DMARC gate ----
 
+/// A header read for a Gmail account.
 fn auth(header: &str) -> Authentication {
-    mailalm_safety::authentication(Some(header))
+    mailalm_safety::authentication(Some(header), &mailalm_safety::Verifier::Gmail)
 }
 
 #[test]
@@ -238,8 +239,13 @@ fn only_a_dmarc_pass_for_the_from_domain_counts() {
     let fail = auth("mx.google.com; dmarc=fail (p=REJECT) header.from=example.com");
     assert_eq!(dmarc_of(&fail, "zoe@example.com").1, Dmarc::Failed);
     assert_eq!(dmarc_of(&auth("mx; dmarc=none header.from=example.com"), "zoe@example.com").1, Dmarc::Unknown);
-    assert_eq!(dmarc_of(&mailalm_safety::authentication(None), "zoe@example.com").1, Dmarc::Unknown);
-    assert_eq!(dmarc_of(&auth("mx; dmarc=pass"), "zoe@example.com").1, Dmarc::Passed, "no domain said: the From's");
+    assert_eq!(dmarc_of(&mailalm_safety::authentication(None, &mailalm_safety::Verifier::Gmail), "zoe@example.com").1, Dmarc::Unknown);
+    assert_eq!(dmarc_of(&auth("mx.google.com; dmarc=pass"), "zoe@example.com").1, Dmarc::Passed, "no domain said: the From's");
+    // A header Gmail didn't write, or one of mail kept on this PC: nothing is believed (R-1).
+    assert_eq!(dmarc_of(&auth("mx.forged.example; dmarc=pass header.from=example.com"), "zoe@example.com").1, Dmarc::Unknown);
+    assert_eq!(dmarc_of(&auth("mx.forged.example; dmarc=fail header.from=example.com"), "zoe@example.com").1, Dmarc::Unknown);
+    let local = mailalm_safety::authentication(Some("mx.google.com; dmarc=pass header.from=example.com"), &mailalm_safety::Verifier::Nobody);
+    assert_eq!(dmarc_of(&local, "zoe@example.com").1, Dmarc::Unknown);
 }
 
 #[test]
@@ -273,14 +279,14 @@ fn the_internet_is_asked_only_for_a_message_that_passed() {
     s.want("zoe@example.com", None, Dmarc::Failed, false);
     assert!(s.jobs.is_empty());
     // A message read fails: what the list says of it no longer counts.
-    s.message_read(&key(1), Some("mx; dmarc=fail header.from=example.com"), "zoe@example.com");
+    s.message_read(&key(1), &auth("mx.google.com; dmarc=fail header.from=example.com"), "zoe@example.com");
     s.want("zoe@example.com", Some(&key(1)), Dmarc::Passed, false);
     assert!(s.jobs.is_empty());
     // In Junk: nothing, even passed.
     s.want("zoe@example.com", None, Dmarc::Passed, true);
     assert!(s.jobs.is_empty(), "nothing in Junk");
     // A message read passes: the domain is remembered (on disk too); its Gravatar is asked first.
-    s.message_read(&key(2), Some("mx; dmarc=pass header.from=example.com"), "zoe@example.com");
+    s.message_read(&key(2), &auth("mx.google.com; dmarc=pass header.from=example.com"), "zoe@example.com");
     assert!(dir.join("senders").join("dmarc.json").is_file());
     s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 1);
@@ -302,7 +308,7 @@ fn the_internet_is_asked_only_for_a_message_that_passed() {
     // Off: nothing more is recorded or asked.
     s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
     assert!(s.jobs.is_empty());
-    s.message_read(&key(3), Some("mx; dmarc=pass header.from=third.example"), "a@third.example");
+    s.message_read(&key(3), &auth("mx.google.com; dmarc=pass header.from=third.example"), "a@third.example");
     s.want("a@third.example", None, Dmarc::Passed, false);
     assert!(s.jobs.is_empty() && !s.seen.contains_key(&key(3)));
     let _ = std::fs::remove_dir_all(&dir);
@@ -366,7 +372,7 @@ fn forgetting_all_pictures_deletes_them_only() {
     cache::write(&cache::site_path(&dir, "example.com"), &dir, &none).expect("written");
     std::fs::create_dir_all(dir.join("3")).expect("an account's cache");
     cache::write(&cache::photo_path(&dir, 3, "c1"), &dir.join("3"), &picture).expect("written");
-    s.message_read(&key(1), Some("mx; dmarc=pass header.from=example.com"), "zoe@example.com");
+    s.message_read(&key(1), &auth("mx.google.com; dmarc=pass header.from=example.com"), "zoe@example.com");
     let k = s.kept();
     assert_eq!(k.pictures, 3, "the entry saying there is none is not a picture");
     assert!(k.bytes >= 3 * u64::from(SIDE * SIDE * 4));
