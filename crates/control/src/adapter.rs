@@ -6,7 +6,8 @@
 //! [`PendingCall`]: MailALM shows [`PendingCall::describe`] (or its own view of
 //! [`PendingCall::call`]) and calls [`PendingCall::approve`], [`PendingCall::approve_lines`] or
 //! [`PendingCall::decline`]. The sensitive methods of [`Backend`] take a [`Confirmed`], which
-//! only an approval makes. Every call goes to the [`Journal`].
+//! only an approval makes. Every call goes to the [`Journal`]. What the backend already knows
+//! would fail ([`Backend::check_before_asking`]) is refused before the user is asked.
 //!
 //! Hidden accounts are enforced twice: a call that names one is refused, and whatever a backend
 //! returns about a hidden account (a search over every account, the calendar…) is dropped.
@@ -352,6 +353,13 @@ pub trait Backend {
     /// that does not exist.
     fn is_visible(&self, account: u32) -> bool;
 
+    /// Whether a sensitive action or a triage can be done, before the user is asked (a reply to a
+    /// message not in the cache yet, say): an error goes to the agent at once, and no dialog
+    /// opens. Nothing is done here.
+    fn check_before_asking(&mut self, _call: &Call) -> Result<(), ToolError> {
+        Ok(())
+    }
+
     fn list_accounts(&mut self) -> Result<AccountsAnswer, ToolError>;
     fn list_folders(&mut self, args: &AccountArgs) -> Result<FoldersAnswer, ToolError>;
     fn search(&mut self, args: &Search) -> Result<SearchAnswer, ToolError>;
@@ -617,6 +625,13 @@ pub fn handle(backend: &mut dyn Backend, journal: &mut Journal, mut incoming: In
         return None;
     }
     if tool.needs_confirmation() {
+        // What would fail once approved is refused before the user is asked.
+        if let Err(e) = backend.check_before_asking(&call) {
+            let result = Err(e);
+            journal.record(entry(tool, call.accounts(), &result, Confirmation::NotNeeded, call.describe()));
+            incoming.answer(result);
+            return None;
+        }
         return Some(PendingCall { incoming, call });
     }
     if !incoming.begin_run() {

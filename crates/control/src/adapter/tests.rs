@@ -39,6 +39,13 @@ impl Backend for Fake {
     fn is_visible(&self, account: u32) -> bool {
         matches!(account, 1 | 2)
     }
+    fn check_before_asking(&mut self, call: &Call) -> Result<(), ToolError> {
+        // A reply to message 77, which the cache does not have.
+        match call {
+            Call::SendMessage(SendMessage(d)) if d.in_reply_to.as_ref().is_some_and(|m| m.uid == 77) => Err(ToolError::not_found("no message 1/INBOX/77 in MailALM")),
+            _ => Ok(()),
+        }
+    }
     fn list_accounts(&mut self) -> Result<AccountsAnswer, ToolError> {
         self.note("list_accounts");
         let info = |account: u32| AccountInfo { account, name: format!("A{account}"), address: format!("a{account}@example.org"), provider: "IMAP".into() };
@@ -290,6 +297,21 @@ fn a_sensitive_action_waits_for_the_users_confirmation() {
     assert_eq!(answer_of(&waiter).into_result().unwrap()["summary"], "sent");
     let e = j.entries().last().unwrap();
     assert_eq!((e.outcome, e.confirmation), (Outcome::Ok, Confirmation::Given));
+}
+
+#[test]
+fn what_would_fail_once_approved_is_refused_before_asking() {
+    let (mut b, mut j) = (Fake::default(), Journal::default());
+    let args = json!({"account": 1, "to": ["a@b.ca"], "subject": "Re", "body": "x", "in_reply_to": {"account": 1, "folder": "INBOX", "uid": 77}});
+    let (incoming, waiter) = request(Tool::SendMessage, args);
+    assert!(handle(&mut b, &mut j, incoming).is_none(), "no dialog for a reply to a message MailALM does not have");
+    assert_eq!(answer_of(&waiter).into_result().unwrap_err().code, ErrorCode::NotFound);
+    assert!(b.calls.is_empty());
+    let e = j.entries().last().unwrap();
+    assert_eq!((e.tool, e.outcome, e.confirmation), (Tool::SendMessage, Outcome::Error(ErrorCode::NotFound), Confirmation::NotNeeded));
+    // Another reply is asked as before.
+    let (incoming, _waiter) = request(Tool::SendMessage, sample(Tool::SendMessage));
+    assert!(handle(&mut b, &mut j, incoming).is_some());
 }
 
 #[test]

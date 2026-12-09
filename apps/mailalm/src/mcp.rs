@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use mailalm_control::types::{self as ct, External};
-use mailalm_control::{Backend, Confirmed, Confirmation, Deferred, JournalEntry, Later, Outcome, ToolError};
+use mailalm_control::{Backend, Call, Confirmed, Confirmation, Deferred, JournalEntry, Later, Outcome, ToolError};
 use mailalm_engine::{Command, Engine, PimCommand, RuleCommand, RulesDone, SenderCommand};
 use mailalm_mime::Outgoing;
 use mailalm_model::pim::{BusyStatus, Event as CalendarEvent, EventStatus, Response, Task, ZoneRules, busy_blocks, occurrences};
@@ -35,6 +35,8 @@ const MAX_MATCHES: usize = 2_000;
 const MAX_THREAD: usize = 50;
 /// The most events one calendar read returns.
 const MAX_EVENTS: usize = 2_000;
+/// Why a sender is blocked on Gmail accounts only.
+const BLOCK_GMAIL_ONLY: &str = "blocking a sender is done by Gmail filters only: Outlook.com's API can't change its blocked senders, and IMAP has none";
 
 /// Where the backend reads mail: the cache, or a fake one in the tests.
 pub trait MailSource {
@@ -434,6 +436,25 @@ impl Backend for AppBackend<'_> {
         self.accounts.iter().any(|a| a.id.0 == account) && !self.hidden.contains(&AccountId(account))
     }
 
+    fn check_before_asking(&mut self, call: &Call) -> Result<(), ToolError> {
+        match call {
+            // A reply needs the message answered, from the cache: one not there yet is fetched,
+            // and the agent asked to try again, rather than a dialog approved for nothing.
+            Call::SendMessage(ct::SendMessage(d)) => {
+                if let Some(m) = &d.in_reply_to {
+                    let raw = self.raw(m)?;
+                    mailalm_mime::parse(&raw).ok_or_else(|| ToolError::failed("the message answered could not be read"))?;
+                }
+                Ok(())
+            }
+            Call::BlockSender(b) => match self.account(b.account)?.provider {
+                Provider::Gmail => Ok(()),
+                _ => Err(ToolError::not_supported(BLOCK_GMAIL_ONLY)),
+            },
+            _ => Ok(()),
+        }
+    }
+
     fn list_accounts(&mut self) -> Result<ct::AccountsAnswer, ToolError> {
         let accounts = self
             .accounts
@@ -763,7 +784,7 @@ impl Backend for AppBackend<'_> {
     fn block_sender(&mut self, args: &ct::BlockSender, _confirmed: &Confirmed) -> Result<ct::Done, ToolError> {
         let a = self.account(args.account)?;
         if a.provider != Provider::Gmail {
-            return Err(ToolError::not_supported("blocking a sender is done by Gmail filters only: Outlook.com's API can't change its blocked senders, and IMAP has none"));
+            return Err(ToolError::not_supported(BLOCK_GMAIL_ONLY));
         }
         let id = a.id;
         self.send(id, Command::Senders(SenderCommand::Block(args.address.clone())))?;
@@ -1170,6 +1191,23 @@ mod tests {
         let send = call(&w, Tool::SendMessage, serde_json::json!({"account": 1, "to": ["a@b.example"], "subject": "x", "body": "y"})).expect_err("confirmation");
         assert_eq!(send.code, ErrorCode::NeedsConfirmation);
         assert_eq!(w.sent.0.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_reply_to_a_message_not_in_the_cache_is_refused_before_asking() {
+        let w = world();
+        let mut b = backend(&w);
+        let reply = |uid: u32| {
+            mailalm_control::Call::parse(Tool::SendMessage, serde_json::json!({"account": 1, "to": ["a@b.example"], "in_reply_to": {"account": 1, "folder": "INBOX", "uid": uid}})).expect("call")
+        };
+        assert!(b.check_before_asking(&reply(1)).is_ok(), "in the cache");
+        let fetching = b.check_before_asking(&reply(2)).expect_err("not cached yet");
+        assert_eq!(fetching.code, ErrorCode::Failed);
+        assert!(w.sent.0.borrow().iter().any(|(a, c)| a.0 == 1 && c.starts_with("Open")), "fetched for the next try");
+        assert_eq!(b.check_before_asking(&reply(77)).expect_err("gone").code, ErrorCode::NotFound);
+        let block = |account: u32| mailalm_control::Call::parse(Tool::BlockSender, serde_json::json!({"account": account, "address": "spam@x.example"})).expect("call");
+        assert!(b.check_before_asking(&block(2)).is_ok(), "Gmail");
+        assert_eq!(b.check_before_asking(&block(1)).expect_err("IMAP").code, ErrorCode::NotSupported);
     }
 
     #[test]
