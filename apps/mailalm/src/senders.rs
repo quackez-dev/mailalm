@@ -10,9 +10,9 @@
 //!    the user's accounts: nothing goes to the sender or anyone else;
 //! 2. the sender's Gravatar picture: Gravatar is told the SHA-256 of the address (it learns who
 //!    writes to the user), 404 when there is none;
-//! 3. the logo the sender's domain publishes with BIMI (`senders/bimi.rs`), only when its DMARC
-//!    policy is enforced (`quarantine` or `reject`), as BIMI requires; an SVG read and drawn by
-//!    MailALM's own capped reader (`crate::svg`), over white;
+//! 3. the logo the sender's organization publishes with BIMI (`senders/bimi.rs`), only when its
+//!    DMARC policy is enforced (`quarantine` or `reject`, for its subdomains too), as BIMI
+//!    requires; an SVG read and drawn by MailALM's own capped reader (`crate::svg`), over white;
 //! 4. an icon of the sender's own website (its organizational domain, then its `www.` name):
 //!    `/apple-touch-icon.png`, `/favicon.ico`, then the icons its home page declares
 //!    (`<link rel="icon">`, read from the page's first 512 KB, never shown nor run), only on the
@@ -24,6 +24,11 @@
 //!
 //! This is eM Client's order (the user's choice of 2026-12-08), which doesn't read "Other
 //! contacts": a company's logo goes before them.
+//!
+//! The logo and the icon are asked of the sender's organizational domain only (from the Public
+//! Suffix List), never of the From address's own name: a name made for each recipient would
+//! tell its sender when the message was shown, and from where. A From domain that is a public
+//! suffix itself gets nothing from the internet.
 //!
 //! Sources 2 to 4 ask the internet: only for a message whose own DMARC check passed for the
 //! From address's domain or its organizational domain, or that, without a DMARC result, has an
@@ -39,8 +44,9 @@
 //! Settings, Security: nothing is looked up, nothing is shown, nothing is written.
 //!
 //! Every picture is cut to a disc of [`SIDE`] pixels, kept on disk with its date
-//! (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed.
-//! "Forget all pictures" deletes them. The lookups run on threads of their own, [`MAX_RUNNING`]
+//! (`senders/cache.rs`): looked for again after 7 days, after a day when the lookup failed;
+//! deleted once a session when not looked up again for 30 days. "Forget all pictures" deletes
+//! them. The lookups run on threads of their own, [`MAX_RUNNING`]
 //! at a time; the window is woken when one ends.
 
 mod bimi;
@@ -125,7 +131,7 @@ enum Key {
     /// A contact (the user's own, an other contact, a person of the directory): its account and
     /// id.
     Contact(AccountId, String),
-    /// A domain's BIMI logo.
+    /// An organization's BIMI logo (its organizational domain).
     Domain(String),
     /// An address's Gravatar picture (the address, lower case).
     Gravatar(String),
@@ -226,7 +232,7 @@ pub(crate) struct Senders {
     choice: SenderPictures,
     /// The cache folder.
     dir: PathBuf,
-    /// The domains whose mail passed DMARC.
+    /// The organizational domains whose mail passed DMARC.
     passes: cache::Passes,
     /// The DMARC result of each message read in this session.
     seen: HashMap<MessageKey, Dmarc>,
@@ -248,6 +254,8 @@ pub(crate) struct Senders {
     next_texture: u64,
     /// The pictures kept on disk, and when they were counted.
     kept: Option<(Kept, Instant)>,
+    /// The entries no longer looked up were deleted in this session ([`cache::purge`]).
+    purged: bool,
 }
 
 impl Senders {
@@ -271,6 +279,7 @@ impl Senders {
             rx,
             next_texture: 0,
             kept: None,
+            purged: false,
         }
     }
 
@@ -300,16 +309,17 @@ impl Senders {
             self.seen.clear();
         }
         self.seen.insert(key.clone(), dmarc);
-        if dmarc == Dmarc::Passed
-            && let Some(domain) = domain
+        if matches!(dmarc, Dmarc::Passed)
+            && let Some(org) = domain.and_then(|d| bimi::org_domain(&d))
         {
-            self.record_pass(&domain, crate::time::now());
+            self.record_pass(&org, crate::time::now());
         }
     }
 
-    /// Mail from `domain` passed DMARC: remembered, on disk when that is news.
-    fn record_pass(&mut self, domain: &str, now: i64) {
-        if self.passes.record(domain, now)
+    /// Mail from `org` (an organizational domain) passed DMARC: remembered, on disk when that is
+    /// news.
+    fn record_pass(&mut self, org: &str, now: i64) {
+        if self.passes.record(org, now)
             && let Err(e) = self.passes.save(&passes_path(&self.dir))
         {
             log::warn!("the domains that passed DMARC could not be saved: {e}");
@@ -351,9 +361,9 @@ impl Senders {
         let read = key.is_some_and(|k| self.seen.contains_key(k));
         if internet
             && !read
-            && let Some(domain) = bimi::domain_of(&address)
+            && let Some(org) = bimi::org_of(&address)
         {
-            self.record_pass(&domain, now);
+            self.record_pass(&org, now);
         }
         for (source, tag) in self.sources(&address, internet, now) {
             let has_none = self.slots.get(&source).is_some_and(|s| s.done && s.texture.is_none());
@@ -423,9 +433,9 @@ impl Senders {
     }
 
     /// Whether the internet's pictures may be shown for a person of the people search: mail from
-    /// that address's domain passed DMARC (as the message list and the reading pane saw it).
+    /// that address's organization passed DMARC (as the message list and the reading pane saw it).
     fn person_internet(&self, address: &str, now: i64) -> bool {
-        bimi::domain_of(address).is_some_and(|d| self.passes.passed(&d, now))
+        bimi::org_of(address).is_some_and(|org| self.passes.passed(&org, now))
     }
 
     /// Where a sender's picture may come from, in order, each with its tag, as eM Client looks
@@ -433,7 +443,9 @@ impl Senders {
     /// organization's directory; then, when `internet`, the Gravatar picture, the domain's BIMI
     /// logo (a domain that passed DMARC) and the website's icon (not a public mail service's),
     /// those that are on; last, the photos of Gmail's "Other contacts" (people the user wrote to,
-    /// which eM Client doesn't read): a company's logo goes before them.
+    /// which eM Client doesn't read): a company's logo goes before them. The logo and the icon are
+    /// the organizational domain's (from the Public Suffix List), never the From address's own
+    /// name; a From domain that is a public suffix gets nothing from the internet.
     fn sources(&self, address: &str, internet: bool, now: i64) -> Vec<(Key, String)> {
         let contacts = self.contacts.get(address).map(Vec::as_slice).unwrap_or_default();
         let contact = |k: &&Known| match k.origin {
@@ -446,14 +458,13 @@ impl Senders {
             .filter(&contact)
             .map(|k| (Key::Contact(k.account, k.id.clone()), k.tag.clone()))
             .collect();
-        if internet && let Some(domain) = bimi::domain_of(address) {
+        if internet && let Some(org) = bimi::org_of(address) {
             if self.choice.gravatar {
                 out.push((Key::Gravatar(address.to_owned()), address.to_owned()));
             }
-            if self.choice.bimi && self.passes.passed(&domain, now) {
-                out.push((Key::Domain(domain.clone()), String::new()));
+            if self.choice.bimi && self.passes.passed(&org, now) {
+                out.push((Key::Domain(org.clone()), String::new()));
             }
-            let org = bimi::org_domain(&domain);
             if self.choice.website && !public_mail(&org) {
                 out.push((Key::Site(org), SITE_LOOKUP.to_owned()));
             }
@@ -502,6 +513,19 @@ impl Senders {
         if self.generation != Some(pim.generation) {
             self.generation = Some(pim.generation);
             self.contacts = contacts_by_address(pim, accounts);
+        }
+        if !self.purged {
+            self.purged = true;
+            let dir = self.dir.clone();
+            let purging = std::thread::Builder::new().name("mailalm-sender-purge".to_owned()).spawn(move || {
+                let deleted = cache::purge(&dir, crate::time::now());
+                if deleted > 0 {
+                    log::info!("{deleted} sender pictures no longer shown were deleted");
+                }
+            });
+            if let Err(e) = purging {
+                log::warn!("the sender pictures no longer shown could not be deleted: {e}");
+            }
         }
         while let Ok((epoch, key, got)) = self.rx.try_recv() {
             self.running = self.running.saturating_sub(1);
@@ -753,11 +777,12 @@ fn picture_or_none(pixels: Option<Vec<u8>>) -> (Kind, Vec<u8>) {
     }
 }
 
-/// A domain's logo: its records read, its SVG fetched, read and drawn. A DNS or network failure
-/// is tried again sooner; a logo MailALM won't take counts as none.
-fn look_up_logo(domain: &str) -> (Kind, Vec<u8>) {
+/// An organization's logo (`org`: its organizational domain): its records read, its SVG
+/// fetched, read and drawn. A DNS or network failure is tried again sooner; a logo MailALM won't
+/// take counts as none.
+fn look_up_logo(org: &str) -> (Kind, Vec<u8>) {
     let mut txt = |name: &str| mailalm_net::dns::txt_records(name).map_err(|e| e.to_string());
-    match bimi::find_logo(domain, &mut txt) {
+    match bimi::find_logo(org, &mut txt) {
         Err(_) => (Kind::Failed, Vec::new()),
         Ok(None) => (Kind::None, Vec::new()),
         Ok(Some(url)) => match mailalm_net::fetch_bimi_logo(&url) {

@@ -36,25 +36,32 @@ fn a_bimi_record_without_an_https_logo_gives_none() {
 fn a_dmarc_policy_is_enforced_only_at_quarantine_or_reject_for_all_mail() {
     let d = bimi::parse_dmarc("v=DMARC1; p=reject; rua=mailto:d@example.com").expect("a record");
     assert_eq!(d, Policy { p: "reject".to_owned(), sp: None, pct: 100 });
-    assert!(bimi::enforced(&d, false) && bimi::enforced(&d, true));
+    assert!(bimi::enforced(&d));
+    assert!(bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=Quarantine; sp=reject").expect("a record")));
     let q = bimi::parse_dmarc("v=DMARC1; p=Quarantine; sp=none").expect("a record");
-    assert!(bimi::enforced(&q, false));
-    assert!(!bimi::enforced(&q, true), "sp=none for subdomains");
-    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=none").expect("a record"), false));
-    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=reject; pct=50").expect("a record"), false));
+    assert!(!bimi::enforced(&q), "sp=none: the logo would stand for subdomains' mail too");
+    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=none; sp=reject").expect("a record")));
+    assert!(!bimi::enforced(&bimi::parse_dmarc("v=DMARC1; p=reject; pct=50").expect("a record")));
     assert_eq!(bimi::parse_dmarc("v=DMARC1; rua=mailto:d@example.com"), None, "no p=");
     assert_eq!(bimi::parse_dmarc("v=DMARC1; p=reject; pct=lots"), None);
 }
 
 #[test]
-fn the_organizational_domain_is_its_last_labels() {
-    assert_eq!(bimi::org_domain("example.com"), "example.com");
-    assert_eq!(bimi::org_domain("mail.example.com"), "example.com");
-    assert_eq!(bimi::org_domain("a.b.c.example.com"), "example.com");
-    assert_eq!(bimi::org_domain("news.bbc.co.uk"), "bbc.co.uk");
-    assert_eq!(bimi::org_domain("bbc.co.uk"), "bbc.co.uk");
-    assert_eq!(bimi::org_domain("courriel.desjardins.qc.ca"), "desjardins.qc.ca");
-    assert_eq!(bimi::org_domain("x.videotron.ca"), "videotron.ca");
+fn the_organizational_domain_comes_from_the_public_suffix_list() {
+    let org = |d: &str| bimi::org_domain(d);
+    assert_eq!(org("example.com").as_deref(), Some("example.com"));
+    assert_eq!(org("mail.example.com").as_deref(), Some("example.com"));
+    assert_eq!(org("a.b.c.example.com").as_deref(), Some("example.com"));
+    assert_eq!(org("news.example.co.uk").as_deref(), Some("example.co.uk"));
+    assert_eq!(org("courriel.example.qc.ca").as_deref(), Some("example.qc.ca"));
+    // A shared host's customer is its own organization, not the host.
+    assert_eq!(org("support.shop.github.io").as_deref(), Some("shop.github.io"));
+    // A public suffix itself: none (no picture from the internet).
+    for suffix in ["com", "co.uk", "qc.ca", "github.io"] {
+        assert_eq!(org(suffix), None, "{suffix}");
+    }
+    assert_eq!(bimi::org_of("Zoe <zoe@R1234.News.Example.COM>").as_deref(), Some("example.com"));
+    assert_eq!(bimi::org_of("zoe@github.io"), None);
 }
 
 #[test]
@@ -105,25 +112,17 @@ fn a_logo_is_found_only_under_an_enforced_dmarc_policy() {
     assert_eq!(look("example.com", &[("_dmarc.example.com", &["v=DMARC1; p=quarantine"]), ("default._bimi.example.com", two)]).0, Ok(None));
 }
 
+/// Only the organizational domain is asked about: its policy must hold for its subdomains too.
 #[test]
-fn a_subdomain_falls_back_on_its_organizational_domain() {
+fn a_policy_must_be_enforced_for_the_subdomains_too() {
     let (found, asked) = look(
-        "news.example.com",
-        &[("_dmarc.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.example.com", &["v=spf1 -all", "v=BIMI1; l=https://example.com/l.svg"])],
-    );
-    assert_eq!(found, Ok(Some("https://example.com/l.svg".to_owned())));
-    assert_eq!(asked, ["_dmarc.news.example.com", "_dmarc.example.com", "default._bimi.news.example.com", "default._bimi.example.com"]);
-    // The organizational domain's sp=none leaves its subdomains without a logo.
-    let (found, _) = look(
-        "news.example.com",
+        "example.com",
         &[("_dmarc.example.com", &["v=DMARC1; p=reject; sp=none"]), ("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])],
     );
     assert_eq!(found, Ok(None));
-    // The subdomain's own BIMI record wins, even declining.
-    let (found, _) = look(
-        "news.example.com",
-        &[("_dmarc.news.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.news.example.com", &["v=BIMI1; l="]), ("default._bimi.example.com", &["v=BIMI1; l=https://example.com/l.svg"])],
-    );
+    assert_eq!(asked, ["_dmarc.example.com"]);
+    // A record that declines: none.
+    let (found, _) = look("example.com", &[("_dmarc.example.com", &["v=DMARC1; p=reject"]), ("default._bimi.example.com", &["v=spf1 -all", "v=BIMI1; l="])]);
     assert_eq!(found, Ok(None));
 }
 
@@ -221,6 +220,32 @@ fn passed_domains_are_remembered_and_forgotten() {
     std::fs::write(&path, br#"{"not a domain!":1800000000,"x.example":1800000000}"#).expect("written");
     let read = Passes::load(&path, now);
     assert!(read.passed("x.example", now) && !read.passed("not a domain!", now));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn entries_no_longer_looked_up_are_deleted() {
+    let dir = scratch("purge");
+    let now = 1_800_000_000;
+    let entry = |at: i64| Entry { kind: Kind::None, at, tag: String::new(), pixels: Vec::new() };
+    let fresh = cache::logo_path(&dir, "example.com");
+    let old = cache::logo_path(&dir, "old.example");
+    let ahead = cache::site_path(&dir, "ahead.example");
+    let photo = cache::photo_path(&dir, 3, "gone");
+    std::fs::create_dir_all(dir.join("3")).expect("an account's cache");
+    cache::write(&fresh, &dir, &entry(now - cache::KEEP)).expect("written");
+    cache::write(&old, &dir, &entry(now - cache::PURGE_AFTER - 1)).expect("written");
+    cache::write(&ahead, &dir, &entry(now + cache::PURGE_AFTER)).expect("written");
+    cache::write(&photo, &dir.join("3"), &entry(now - 2 * cache::PURGE_AFTER)).expect("written");
+    let damaged = dir.join("senders").join("gravatar").join("0000000000000000.pic");
+    std::fs::create_dir_all(damaged.parent().expect("its folder")).expect("a folder");
+    std::fs::write(&damaged, b"MALM").expect("written");
+    let writing = dir.join("senders").join("logos").join("d-new.example.pic.tmp");
+    std::fs::write(&writing, b"MALM").expect("written");
+    assert_eq!(cache::purge(&dir, now), 4);
+    assert!(fresh.is_file(), "still looked up");
+    assert!(!old.exists() && !ahead.exists() && !photo.exists() && !damaged.exists());
+    assert!(writing.is_file(), "a file being written is left alone");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -340,8 +365,13 @@ fn the_sources_come_in_order_each_with_its_switch() {
     // A public mail service's sender: no website icon; a domain that never passed: no logo.
     s.set_choice(SenderPictures::default());
     assert_eq!(keys(&s, "ann@gmail.com", true), [Key::Gravatar("ann@gmail.com".to_owned())]);
-    // A subdomain: the logo of its own name, the icon of its organization's site.
-    assert_eq!(keys(&s, "a@news.example.com", true), [Key::Gravatar("a@news.example.com".to_owned()), Key::Site("example.com".to_owned())]);
+    // A subdomain (one for each recipient, say): its organization's logo and site, never its own
+    // name's; a public suffix: nothing from the internet.
+    assert_eq!(
+        keys(&s, "a@r1234.news.example.com", true),
+        [Key::Gravatar("a@r1234.news.example.com".to_owned()), Key::Domain("example.com".to_owned()), Key::Site("example.com".to_owned())]
+    );
+    assert!(keys(&s, "a@github.io", true).is_empty());
     let _ = std::fs::remove_dir_all(&folder);
 }
 

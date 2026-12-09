@@ -1,12 +1,14 @@
 //! What the sender pictures keep on disk, in the cache folder:
 //!
 //! - each picture found (or that there is none, or that the lookup failed), with its date:
-//!   `senders/logos/d-<domain>.pic` for a domain's logo, `senders/gravatar/<hash>.pic` for an
-//!   address's Gravatar picture, `senders/sites/d-<domain>.pic` for a website's icon,
-//!   `<account>/photos/<hash>.pic` for a contact's photo (removed with the account's cache). A
-//!   picture is looked for again after [`KEEP`]; a failure after [`RETRY`];
-//! - the domains whose mail passed DMARC, with the last date (`senders/dmarc.json`): only they
-//!   are ever looked up. Forgotten after [`KEEP_PASS`] without a message passing again.
+//!   `senders/logos/d-<domain>.pic` for an organization's logo, `senders/gravatar/<hash>.pic` for
+//!   an address's Gravatar picture, `senders/sites/d-<domain>.pic` for a website's icon (both by
+//!   organizational domain), `<account>/photos/<hash>.pic` for a contact's photo (removed with
+//!   the account's cache). A picture is looked for again after [`KEEP`]; a failure after
+//!   [`RETRY`]; an entry not looked up again for [`PURGE_AFTER`] is deleted ([`purge`]);
+//! - the organizational domains whose mail passed DMARC, with the last date
+//!   (`senders/dmarc.json`): only they are ever looked up. Forgotten after [`KEEP_PASS`] without
+//!   a message passing again.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,8 @@ use super::SIDE;
 pub(crate) const KEEP: i64 = 7 * 86_400;
 /// A failed lookup is tried again after a day.
 pub(crate) const RETRY: i64 = 86_400;
+/// An entry not looked up again for 30 days is deleted: its sender is no longer shown.
+pub(crate) const PURGE_AFTER: i64 = 30 * 86_400;
 /// A domain that passed DMARC is remembered 180 days.
 pub(crate) const KEEP_PASS: i64 = 180 * 86_400;
 /// The most domains remembered (the oldest go first).
@@ -161,6 +165,37 @@ pub(crate) fn picture_dirs(cache: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// When an entry was written (its date, read from its first bytes); `None` when it is not one.
+fn written_at(path: &Path) -> Option<i64> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    let at = head.as_slice().strip_prefix(MAGIC.as_slice())?;
+    Some(i64::from_le_bytes(at.try_into().ok()?))
+}
+
+/// Deletes the entries of the picture folders not looked up again for [`PURGE_AFTER`] (dated
+/// ahead of `now`, the clock was changed: as old), or that aren't entries: what isn't shown
+/// any more doesn't pile up (a sender's every name, a contact gone). How many were deleted.
+pub(crate) fn purge(cache: &Path, now: i64) -> usize {
+    let mut deleted = 0;
+    for dir in picture_dirs(cache) {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            // Only entries: a file being written (`.pic.tmp`) is left alone.
+            if path.extension().is_none_or(|x| x != "pic") || !e.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let current = written_at(&path).is_some_and(|at| at <= now + SKEW && now - at <= PURGE_AFTER);
+            if !current && std::fs::remove_file(&path).is_ok() {
+                deleted += 1;
+            }
+        }
+    }
+    deleted
 }
 
 /// The pictures kept on disk: how many, and their size in bytes (the entries that say there is

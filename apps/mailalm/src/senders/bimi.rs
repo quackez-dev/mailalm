@@ -1,24 +1,16 @@
-//! A sender domain's BIMI logo: where it is (its DNS records), and whether the domain may show
-//! one at all (its DMARC policy enforced, as BIMI requires).
+//! A sender's BIMI logo: where it is (its organization's DNS records), and whether the
+//! organization may show one at all (its DMARC policy enforced, as BIMI requires).
 //!
-//! The records asked for, through the system's resolver, in this order: `_dmarc.<domain>` (else
-//! `_dmarc.<organizational domain>`), then `default._bimi.<domain>` (else
-//! `default._bimi.<organizational domain>`). Nothing else is asked; nothing is asked at all for a
-//! domain whose mail never passed DMARC (the caller sees to it).
+//! Only the sender's organizational domain is ever asked about (from the Public Suffix List:
+//! [`org_domain`]), never the From address's own name: a name made for each recipient
+//! (`r1234.news.example.com`) would otherwise tell the sender, through its DNS server and the
+//! logo's, when the message was shown and from where. The records asked for, through the
+//! system's resolver, in this order: `_dmarc.<organizational domain>`, then
+//! `default._bimi.<organizational domain>`. Nothing else is asked; nothing is asked at all for
+//! an organization whose mail never passed DMARC (the caller sees to it).
 
 /// The longest logo address taken.
 const MAX_URL: usize = 2048;
-
-/// Public suffixes of two labels under which an organization's domain has three (`bbc.co.uk`):
-/// the common ones, not the whole Public Suffix List. A domain under one not listed here is
-/// taken as having two labels, which at worst asks a needless DNS question and finds no logo.
-const TWO_LABEL_SUFFIXES: [&str; 72] = [
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk", "nhs.uk", "police.uk", "com.au", "net.au", "org.au",
-    "edu.au", "gov.au", "asn.au", "id.au", "co.nz", "org.nz", "net.nz", "govt.nz", "ac.nz", "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "com.br",
-    "net.br", "org.br", "gov.br", "com.mx", "org.mx", "gob.mx", "com.ar", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.hk", "com.sg",
-    "com.tw", "co.in", "net.in", "org.in", "gov.in", "ac.in", "co.za", "org.za", "gov.za", "co.kr", "or.kr", "co.il", "org.il", "ac.il", "com.tr",
-    "gov.tr", "co.th", "com.my", "com.ph", "com.vn", "com.pk", "com.sa", "com.ua", "co.id", "qc.ca", "on.ca", "bc.ca", "ab.ca", "gc.ca",
-];
 
 /// The domain of an address, lower case, when it is one DNS can be asked about.
 pub(crate) fn domain_of(address: &str) -> Option<String> {
@@ -27,17 +19,18 @@ pub(crate) fn domain_of(address: &str) -> Option<String> {
     mailalm_net::dns::name_ok(&domain).then_some(domain)
 }
 
-/// The organizational domain of a domain: its last two labels, or three under a public suffix
-/// of two (`mail.bbc.co.uk` → `bbc.co.uk`).
-pub(crate) fn org_domain(domain: &str) -> String {
-    let labels: Vec<&str> = domain.split('.').collect();
-    let n = labels.len();
-    if n <= 2 {
-        return domain.to_owned();
-    }
-    let suffix = labels[n - 2..].join(".");
-    let keep = if TWO_LABEL_SUFFIXES.contains(&suffix.as_str()) { 3 } else { 2 };
-    labels[n.saturating_sub(keep)..].join(".")
+/// The organizational domain of a domain, from the Public Suffix List
+/// ([`mailalm_safety::psl::organizational_domain`]): `mail.example.co.uk` → `example.co.uk`, a
+/// shared host's customer its own (`shop.example.myshopify.com` → `example.myshopify.com`).
+/// `None` for a public suffix itself (`co.uk`, `github.io`): such a domain gets no picture from
+/// the internet.
+pub(crate) fn org_domain(domain: &str) -> Option<String> {
+    mailalm_safety::psl::organizational_domain(domain).filter(|org| mailalm_net::dns::name_ok(org))
+}
+
+/// The organizational domain of an address's domain ([`domain_of`], [`org_domain`]).
+pub(crate) fn org_of(address: &str) -> Option<String> {
+    org_domain(&domain_of(address)?)
 }
 
 /// A record's tags, `name=value; …`: names in lower case, values trimmed; `None` when its first
@@ -114,42 +107,24 @@ pub(crate) fn parse_dmarc(record: &str) -> Option<Dmarc> {
 }
 
 /// Whether a DMARC policy is enforced, as BIMI requires: `quarantine` or `reject`, for all the
-/// mail (`pct=100`). `subdomain`: the record is the organizational domain's, for a subdomain.
-pub(crate) fn enforced(d: &Dmarc, subdomain: bool) -> bool {
-    let policy = if subdomain { d.sp.as_deref().unwrap_or(&d.p) } else { d.p.as_str() };
-    matches!(policy, "quarantine" | "reject") && d.pct == 100
+/// mail (`pct=100`), for the organizational domain (`p=`) and its subdomains alike (`sp=`, when
+/// given): its logo stands for the mail of both, so a subdomain left at `none` leaves it out.
+pub(crate) fn enforced(d: &Dmarc) -> bool {
+    let strict = |policy: &str| matches!(policy, "quarantine" | "reject");
+    strict(d.p.as_str()) && d.sp.as_deref().is_none_or(strict) && d.pct == 100
 }
 
-/// A domain's logo address, when it publishes one and its DMARC policy is enforced; `Ok(None)`
-/// when it has none (or no enforced policy); an error when DNS could not answer. `txt` asks for
-/// a name's TXT records (the system's resolver; the tests' own).
-pub(crate) fn find_logo(domain: &str, txt: &mut dyn FnMut(&str) -> Result<Vec<String>, String>) -> Result<Option<String>, String> {
-    let org = org_domain(domain);
-    let sub = org != domain;
-    // DMARC: the domain's own record, else its organizational domain's.
-    let own = txt(&format!("_dmarc.{domain}"))?;
-    let policy = match the_record(&own, "DMARC1") {
-        Some(r) => parse_dmarc(r).is_some_and(|d| enforced(&d, false)),
-        None if sub => {
-            let records = txt(&format!("_dmarc.{org}"))?;
-            the_record(&records, "DMARC1").and_then(parse_dmarc).is_some_and(|d| enforced(&d, true))
-        }
-        None => false,
-    };
-    if !policy {
+/// An organization's logo address (`org`: an organizational domain, [`org_domain`]), when it
+/// publishes one and its DMARC policy is enforced; `Ok(None)` when it has none (or no enforced
+/// policy); an error when DNS could not answer. `txt` asks for a name's TXT records (the
+/// system's resolver; the tests' own).
+pub(crate) fn find_logo(org: &str, txt: &mut dyn FnMut(&str) -> Result<Vec<String>, String>) -> Result<Option<String>, String> {
+    let records = txt(&format!("_dmarc.{org}"))?;
+    if !the_record(&records, "DMARC1").and_then(parse_dmarc).is_some_and(|d| enforced(&d)) {
         return Ok(None);
     }
-    // BIMI: the domain's own record, else its organizational domain's.
-    let own = txt(&format!("default._bimi.{domain}"))?;
-    let record = match the_record(&own, "BIMI1") {
-        Some(r) => Some(r.to_owned()),
-        None if sub => {
-            let records = txt(&format!("default._bimi.{org}"))?;
-            the_record(&records, "BIMI1").map(str::to_owned)
-        }
-        None => None,
-    };
-    Ok(match record.as_deref().and_then(parse_bimi) {
+    let records = txt(&format!("default._bimi.{org}"))?;
+    Ok(match the_record(&records, "BIMI1").and_then(parse_bimi) {
         Some(Bimi::Logo(url)) => Some(url),
         Some(Bimi::Declined) | None => None,
     })
