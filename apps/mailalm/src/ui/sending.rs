@@ -215,6 +215,9 @@ impl MailApp {
             let suggest = |typed: &str| book.suggest(typed, 8);
             let picture = |address: &str| senders.person_picture(address);
             let people = People::new(&suggest, &picture);
+            // CraftTools: UI-4. Who corresponds with an account, from its cached mail.
+            let boxes = &self.boxes;
+            let known = |account: AccountId, address: &str| boxes.account(account).is_some_and(|s| s.knows(address));
             let cx = ComposeCtx {
                 accounts: &accounts,
                 writing: &self.settings.writing,
@@ -222,6 +225,7 @@ impl MailApp {
                 antidote: self.sending.antidote,
                 anti_oups: self.settings.anti_oups,
                 undo_delay: self.settings.undo_delay(),
+                known: &known,
             };
             for (n, c) in self.composes.iter_mut().enumerate() {
                 if c.closing {

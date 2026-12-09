@@ -67,6 +67,19 @@ pub(crate) fn list(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// A warning in the dialog: the alert on the warning colours.
+pub(crate) fn warning(ui: &mut Ui, text: &str) {
+    Frame::new().outer_margin(Margin { left: 22, right: 22, top: 16, bottom: 0 }).fill(t::warn_bg()).corner_radius(8).inner_margin(Margin::same(12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+            icons::paint(ui.painter(), r, Icon::Alert, t::warn());
+            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(t::warn())).wrap());
+        });
+    });
+}
+
 /// The answers, right to left (the first one added is the rightmost), on their band at the
 /// bottom, `space` points under what is above.
 pub(crate) fn footer(ui: &mut Ui, space: f32, add: impl FnOnce(&mut Ui)) {

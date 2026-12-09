@@ -101,6 +101,9 @@ pub struct ComposeCtx<'a> {
     pub anti_oups: bool,
     /// The undo delay of a message sent, in seconds (said in the "Send later" menu).
     pub undo_delay: u32,
+    /// CraftTools: UI-4. Whether an address corresponds with an account, as its cached mail
+    /// shows (`AccountState::knows`): changing the sender asks first when a recipient doesn't.
+    pub known: &'a dyn Fn(AccountId, &str) -> bool,
 }
 
 impl ComposeCtx<'_> {
@@ -135,6 +138,13 @@ pub enum DraftAnswer {
     /// An older save, given up waiting for: nothing more to do, or this draft to delete on the
     /// server (it was made after all, and the window keeps another one).
     Old(Option<String>),
+}
+
+/// CraftTools: UI-4. A change of sender waiting for the user's confirmation: the account
+/// chosen, and the recipients who never wrote to it.
+struct SwitchAsk {
+    to: AccountId,
+    strangers: Vec<String>,
 }
 
 /// When a message is to go.
@@ -176,6 +186,8 @@ pub struct Compose {
     confirm_close: Option<String>,
     /// The text mentions an attachment and there is none: asked before sending.
     confirm_no_attachment: Option<When>,
+    /// CraftTools: UI-4. Another sender chosen, asked about first.
+    confirm_switch: Option<SwitchAsk>,
     /// The band about a forgotten attachment was answered "Ignore": not said or asked again.
     attachment_ignored: bool,
     /// Whether the text mentions an attachment, for the text that has this fingerprint.
@@ -347,6 +359,7 @@ impl Compose {
             confirm_discard: false,
             confirm_close: None,
             confirm_no_attachment: None,
+            confirm_switch: None,
             attachment_ignored: false,
             mention: None,
             previews: Vec::new(),
@@ -652,6 +665,98 @@ impl Compose {
         Id::unique(("mailalm-compose-subject", self.id))
     }
 
+    /// CraftTools: UI-4. Another sender chosen in the From menu: at once when every recipient
+    /// corresponds with that account, else asked first (PLAN 4.3).
+    fn ask_switch(&mut self, cx: &ComposeCtx<'_>, id: AccountId) {
+        let strangers = self.strangers(cx.known, id);
+        if strangers.is_empty() {
+            self.switch_account(cx, id);
+        } else {
+            self.confirm_switch = Some(SwitchAsk { to: id, strangers });
+        }
+    }
+
+    /// CraftTools: UI-4. The recipients (To, Cc, Bcc) who never wrote to `account`, each once,
+    /// as shown ("Ana Lima <ana@client.example>").
+    fn strangers(&self, known: &dyn Fn(AccountId, &str) -> bool, account: AccountId) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        let mut out = Vec::new();
+        for p in [&self.to, &self.cc, &self.bcc].iter().flat_map(|f| mailalm_mime::parse_recipients_lenient(f).0) {
+            let key = p.address.trim().to_lowercase();
+            if seen.contains(&key) || known(account, p.address.as_str()) {
+                continue;
+            }
+            seen.push(key);
+            out.push(format_person(&p));
+        }
+        out
+    }
+
+    /// CraftTools: UI-4. The confirmation of another sender ("Send from another account?"): the
+    /// account it was and the one chosen, with their colours; who never wrote to the one chosen,
+    /// and the account that received the message answered. Keeping the sender is the default
+    /// (Escape, a click beside the dialog).
+    fn switch_dialog(&mut self, ctx: &egui::Context, cx: &ComposeCtx<'_>) {
+        let Some(ask) = &self.confirm_switch else { return };
+        let Some(new) = cx.account(ask.to) else {
+            self.confirm_switch = None;
+            return;
+        };
+        let old = cx.account(self.account);
+        let old_name = old.map_or_else(|| self.from.address.clone(), |a| a.name.clone());
+        let first = ask.strangers.first().cloned().unwrap_or_default();
+        let mut warning = match ask.strangers.len() {
+            0 | 1 => trf!("{person} has never written to your {account} account.", person = first, account = new.name),
+            n => trf!("{person} and {count} others have never written to your {account} account.", person = first, count = n - 1, account = new.name),
+        };
+        if let Some(received) = self.reply_account.filter(|r| *r != ask.to).and_then(|r| cx.account(r)) {
+            warning.push(' ');
+            warning.push_str(&trf!("This message answers mail received by {account}.", account = received.name));
+        }
+        let row = |ui: &mut Ui, label: &str, color: Color32, name: &str, address: &str| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add_sized(vec2(36.0, 18.0), egui::Label::new(RichText::new(label).size(13.0).color(t::muted())));
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().rect_filled(r, 3.0, color);
+                ui.label(RichText::new(name).font(fonts::semibold(13.0)).color(t::text()));
+                ui.label(RichText::new(address).size(13.0).color(t::muted()));
+            });
+        };
+        let mut answer: Option<bool> = None;
+        let modal = crate::ui::dialog::modal(Id::unique(("mailalm-switch-sender", self.id))).show(ctx, |ui| {
+            ui.set_width(crate::ui::dialog::WIDTH);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            crate::ui::dialog::heading(ui, Icon::Swap, t::warn(), tr("Send from another account?"));
+            Frame::new().inner_margin(Margin { left: 22, right: 22, top: 16, bottom: 0 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                row(ui, tr("Was"), old.map_or(t::faint(), |a| a.color), &old_name, old.map_or(self.from.address.as_str(), |a| a.address.as_str()));
+                row(ui, tr("Now"), new.color, &new.name, &new.address);
+            });
+            crate::ui::dialog::warning(ui, &warning);
+            crate::ui::dialog::footer(ui, 18.0, |ui| {
+                if crate::ui::dialog::quiet(ui, &trf!("Send from {account}", account = new.name)).clicked() {
+                    answer = Some(true);
+                }
+                if crate::ui::dialog::safe(ui, &trf!("Keep {account}", account = old_name)).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer.is_none() && modal.should_close() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                let to = ask.to;
+                self.confirm_switch = None;
+                self.switch_account(cx, to);
+            }
+            Some(false) => self.confirm_switch = None,
+            None => {}
+        }
+    }
+
     /// Another sender: its address, and its signature in place of the other's.
     fn switch_account(&mut self, cx: &ComposeCtx<'_>, id: AccountId) {
         let Some(a) = cx.account(id) else { return };
@@ -806,6 +911,8 @@ impl Compose {
                 self.attachment_list(ui, cx);
                 self.body_area(ui);
             });
+            // CraftTools: UI-4. Another sender, asked about.
+            self.switch_dialog(&ctx, cx);
             if hovering {
                 let screen = ctx.content_rect();
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique(("mailalm-compose-drop", self.id))));
@@ -1151,7 +1258,7 @@ impl Compose {
             }
         });
         if let Some(id) = switch {
-            self.switch_account(cx, id);
+            self.ask_switch(cx, id);
         }
         header_row(ui, |ui| {
             field_label(ui, tr("To"));
@@ -1913,7 +2020,8 @@ mod tests {
         let suggest = |_: &str| -> Vec<mailalm_engine::agenda::Suggestion> { Vec::new() };
         let picture = |_: &str| -> Option<egui::TextureId> { None };
         let people = autocomplete::People::new(&suggest, &picture);
-        let cx = ComposeCtx { accounts: &accounts, writing: &writing, people: &people, antidote: false, anti_oups: false, undo_delay: 10 };
+        let known = |_: AccountId, _: &str| true;
+        let cx = ComposeCtx { accounts: &accounts, writing: &writing, people: &people, antidote: false, anti_oups: false, undo_delay: 10, known: &known };
         c.switch_account(&cx, AccountId(2));
         assert_eq!(c.from.address, "alex@work.example");
         assert!(matches!(&c.body, Body::Plain(s) if s == "Hi\n\n-- \nAlex at work"), "{:?}", c.body.text());
@@ -1977,6 +2085,26 @@ mod tests {
         let c = Compose::new(6, AccountId(2), &reply, None, None, false);
         assert!(c.show_cc && !c.show_bcc);
         assert_eq!(c.reply_account, Some(AccountId(2)));
+    }
+
+    /// CraftTools: UI-4. Another sender is asked about for the recipients who never wrote to it,
+    /// each once.
+    #[test]
+    fn another_sender_is_asked_about_for_strangers_only() {
+        let person = |name: &str, address: &str| Person { name: name.into(), address: address.into() };
+        let o = Outgoing {
+            to: vec![person("Ana Lima", "ana@client.example")],
+            cc: vec![person("", "sam@example.com")],
+            bcc: vec![person("", "ANA@client.example")],
+            in_reply_to: Some("a@b".into()),
+            ..Outgoing::default()
+        };
+        let c = Compose::new(9, AccountId(1), &o, None, None, true);
+        let known = |account: AccountId, address: &str| account == AccountId(2) && address == "sam@example.com";
+        assert_eq!(c.strangers(&known, AccountId(2)), ["Ana Lima <ana@client.example>"]);
+        assert_eq!(c.strangers(&known, AccountId(3)), ["Ana Lima <ana@client.example>", "sam@example.com"]);
+        let everyone = |_: AccountId, _: &str| true;
+        assert!(c.strangers(&everyone, AccountId(3)).is_empty());
     }
 
     #[test]
