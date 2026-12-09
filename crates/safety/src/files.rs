@@ -15,10 +15,19 @@ pub const ZONE_IDENTIFIER: &str = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=about:i
 
 /// The longest name kept for a copy opened with Windows.
 const MAX_STEM: usize = 60;
-/// The longest name kept for a file written in a folder the user chose, in characters.
-const MAX_NAME: usize = 200;
-/// The longest extension kept whole when a name is cut.
-const MAX_EXTENSION: usize = 16;
+/// The longest name kept for a file written in a folder, in UTF-16 units (what NTFS counts: 255
+/// at most), with room left for " (999)" and for the folder's path.
+const MAX_NAME: usize = 150;
+/// The shortest name a cut leaves, however long the folder's path is.
+const MIN_NAME: usize = 32;
+/// The longest path most Windows programs take (Explorer's drop among them): MAX_PATH, 260 units
+/// with the ending NUL.
+const MAX_PATH: usize = 259;
+/// What a name grows by when it is taken in the folder: " (999)".
+const SUFFIX: usize = 6;
+/// The longest extension kept whole when a name is cut, in UTF-16 units (as long as
+/// [`crate::extension`] reads one).
+const MAX_EXTENSION: usize = 24;
 /// The names tried in a folder: the name itself, then "name (2)" to "name (999)".
 const MAX_TRIES: u32 = 999;
 
@@ -61,10 +70,21 @@ pub fn save_marked(path: &Path, bytes: &[u8]) -> io::Result<Mark> {
 /// A name for a file written in a folder the user chose (Save to folder, a drag to Explorer): the
 /// last part of `name`, without what Windows refuses in a name (`<>:"/\|?*`, control characters)
 /// or what hides where it really ends (direction and zero-width characters), without dots and
-/// spaces at its ends, at most [`MAX_NAME`] characters with its extension kept. A device name
+/// spaces at its ends, at most [`MAX_NAME`] UTF-16 units with its extension kept. A device name
 /// (`CON`, `NUL`, `COM1`...) gets `_` in front. `attachment` when nothing is left. The extension
 /// is the message's: the caller has warned about it, and the user chose to save the file.
+///
+/// This is the name [`crate::assess`] judges: what Windows will read, not what the message
+/// announced.
 pub fn folder_name(name: &str) -> String {
+    folder_name_within(name, MAX_NAME)
+}
+
+/// [`folder_name`] at most `max` UTF-16 units long ([`MIN_NAME`] to [`MAX_NAME`]). Whatever
+/// `max` is, the name gets the same extension as [`folder_name`]'s, or none: a cut never turns a
+/// dot inside the name into its last one.
+pub fn folder_name_within(name: &str, max: usize) -> String {
+    let max = max.clamp(MIN_NAME, MAX_NAME);
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = leaf
         .chars()
@@ -72,40 +92,68 @@ pub fn folder_name(name: &str) -> String {
         .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let mut s = cut_keeping_extension(trimmed, MAX_NAME);
+    let s = cut_keeping_extension(trimmed, max);
     if s.is_empty() {
         return "attachment".to_owned();
     }
     let first = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let device = matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (first.len() == 4 && (first.starts_with("COM") || first.starts_with("LPT")) && first.as_bytes()[3].is_ascii_digit());
-    if device {
-        s.insert(0, '_');
+    // The `_` in front counts too: cut again, the extension kept as before.
+    if device { cut_keeping_extension(&format!("_{s}"), max) } else { s }
+}
+
+/// The longest name a file written in `dir` may have: [`MAX_NAME`], or less so that its path,
+/// with " (999)" added, stays within MAX_PATH (Explorer takes no longer path from a drag); at
+/// least [`MIN_NAME`].
+pub fn name_budget(dir: &Path) -> usize {
+    let used = units(&dir.to_string_lossy()) + 1;
+    MAX_PATH.saturating_sub(used + SUFFIX).clamp(MIN_NAME, MAX_NAME)
+}
+
+/// How long a text is in UTF-16 units: what Windows counts in a name or a path.
+fn units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// The longest start of `s` at most `max` UTF-16 units long (never half a character).
+fn head(s: &str, max: usize) -> &str {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += c.len_utf16();
+        if used > max {
+            return s.get(..i).unwrap_or("");
+        }
     }
     s
 }
 
-/// `name` at most `max` characters: its stem is cut, its extension kept when it is short.
+/// `name` at most `max` UTF-16 units: its stem is cut, its extension kept when it is short. When
+/// the extension cannot be kept, the dots of what is kept become `_`: a cut never makes a dot
+/// inside the name the last one, so the name written never ends with an extension the announced
+/// name did not end with (`aaa….bat.xxxxxxxxxxxxxxxxxxxxxxxxx` never becomes `aaa….bat`).
 fn cut_keeping_extension(name: &str, max: usize) -> String {
-    if name.chars().count() <= max {
+    if units(name) <= max {
         return name.to_owned();
     }
-    let ext = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty() && e.chars().count() <= MAX_EXTENSION);
-    match ext {
-        Some(e) => {
-            let keep = max - e.chars().count() - 1;
-            let stem: String = name.chars().take(keep).collect();
-            format!("{}.{e}", stem.trim_end_matches(['.', ' ']))
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !ext.is_empty()
+        && units(ext) <= MAX_EXTENSION
+        && units(ext) + 1 < max
+    {
+        let stem = head(stem, max - units(ext) - 1).trim_end_matches(['.', ' ']);
+        if !stem.is_empty() {
+            return format!("{stem}.{ext}");
         }
-        None => name.chars().take(max).collect::<String>().trim_end_matches(['.', ' ']).to_owned(),
     }
+    head(name, max).replace('.', "_").trim_end_matches(' ').to_owned()
 }
 
-/// Writes `bytes` in `dir` under [`folder_name`]`(name)`, never over a file already there: when
-/// the name is taken, "name (2).ext", "name (3).ext"... are tried. Then the Mark-of-the-Web. The
-/// path written, and whether it is marked.
+/// Writes `bytes` in `dir` under [`folder_name_within`]`(name, `[`name_budget`]`(dir))`, never
+/// over a file already there: when the name is taken, "name (2).ext", "name (3).ext"... are
+/// tried. Then the Mark-of-the-Web. The path written, and whether it is marked.
 pub fn save_marked_into(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<(PathBuf, Mark)> {
-    let name = folder_name(name);
+    let name = folder_name_within(name, name_budget(dir));
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
         _ => (name.clone(), String::new()),

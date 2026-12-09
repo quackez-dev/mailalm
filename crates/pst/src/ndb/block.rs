@@ -1,11 +1,12 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/pst/src/ndb/block.rs. MIT OR Apache-2.0.
-// Changed: a data tree's walk refuses an empty leaf block and reads at most `limit / 4096 + 16`
-// leaves, so a tree of tiny blocks named over and over can't make it read the same block a
-// million times; `read_block` (the writer's name for `read_value`) is left out.
+// Changed: a data tree's walk refuses an empty leaf block and a leaf block named twice, and reads
+// at most `limit / 4096 + 16` leaves, so a tree of tiny blocks named over and over can't make it
+// read the same block a million times; each block is charged to the file's read budget before
+// it is read; `read_block` (the writer's name for `read_value`) is left out.
 
 //! Reading blocks (MS-PST 2.2.2.8): one by itself, a data tree of them, and a subnode tree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use super::btree::id_at;
@@ -28,10 +29,12 @@ enum Piece {
 /// A node's subnodes (`SLENTRY`s): for each, its data block and its own subnode tree.
 pub(crate) type SubNodes = BTreeMap<u32, (u64, u64)>;
 
-/// What a walk may still read: the bytes the tree declares, and the leaf blocks.
+/// What a walk may still read: the bytes the tree declares, and the leaf blocks; and the leaf
+/// blocks read already (one named twice is refused).
 struct Left {
     bytes: u64,
     leaves: u64,
+    seen: BTreeSet<u64>,
 }
 
 impl PstFile {
@@ -45,6 +48,7 @@ impl PstFile {
         if len > format.block_data() || total > MAX_BLOCK {
             return Err(invalid("a block of a size no block can have"));
         }
+        self.charge(total)?;
         let mut b = vec![0u8; total];
         self.read_at(entry.ib, &mut b)?;
         let at = total - trailer;
@@ -94,7 +98,7 @@ impl PstFile {
         let per_list = if list.level == 2 { data / self.header.format.id_size() } else { 1 };
         let most = list.count.saturating_mul(per_list).saturating_mul(data);
         each(Piece::Expect(size(u64::from(list.total))?.min(most)))?;
-        let mut left = Left { bytes: u64::from(list.total), leaves: limit / 4096 + 16 };
+        let mut left = Left { bytes: u64::from(list.total), leaves: limit / 4096 + 16, seen: BTreeSet::new() };
         for i in 0..list.count {
             if left.bytes == 0 {
                 break;
@@ -134,6 +138,10 @@ impl PstFile {
             return Err(invalid("a data tree of more blocks than its size needs"));
         }
         left.leaves -= 1;
+        // The low bit of an ID is not part of it (MS-PST 2.2.2.2).
+        if !left.seen.insert(bid & !1) {
+            return Err(invalid("a data tree names one block twice"));
+        }
         let mut b = self.data_block(bid)?;
         if b.is_empty() {
             return Err(invalid("a data tree with an empty block"));
@@ -145,15 +153,16 @@ impl PstFile {
         Ok(())
     }
 
-    /// The data tree at `bid` whole, up to the file's limit.
+    /// The data tree at `bid` whole, up to the file's limit (and its read budget).
     pub(crate) fn read_value(&self, bid: u64) -> io::Result<Vec<u8>> {
-        self.read_value_within(bid, self.max_value())
+        self.read_value_within(bid, self.value_limit())
     }
 
-    /// The data tree at `bid` whole, up to `limit` bytes (and the file's limit).
+    /// The data tree at `bid` whole, up to `limit` bytes (and the file's limit, and its read
+    /// budget).
     pub(crate) fn read_value_within(&self, bid: u64, limit: u64) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
-        self.walk_tree(bid, limit.min(self.max_value()), &mut |piece| {
+        self.walk_tree(bid, limit.min(self.value_limit()), &mut |piece| {
             match piece {
                 Piece::Expect(n) => out.try_reserve_exact(n).map_err(|_| too_big(n as u64, limit))?,
                 Piece::Block(b) if out.capacity() == 0 => out = b,
@@ -167,10 +176,10 @@ impl PstFile {
         Ok(out)
     }
 
-    /// The data tree at `bid`, block by block, up to the file's limit.
+    /// The data tree at `bid`, block by block, up to the file's limit (and its read budget).
     pub(crate) fn read_blocks(&self, bid: u64) -> io::Result<Vec<Vec<u8>>> {
         let mut out = Vec::new();
-        self.walk_tree(bid, self.max_value(), &mut |piece| {
+        self.walk_tree(bid, self.value_limit(), &mut |piece| {
             if let Piece::Block(b) = piece {
                 out.push(b);
             }

@@ -10,7 +10,10 @@
 //!
 //! What a data file holds is hostile like any received mail: one value is read up to
 //! [`MAX_MESSAGE`], the folders are walked at most [`MAX_FOLDERS`], [`MAX_DEPTH`] deep, each once,
-//! and a message that comes out larger than [`MAX_MESSAGE`] is left out.
+//! each item once (at most [`MAX_ROWS`] rows of a folder), and a message that comes out larger
+//! than [`MAX_MESSAGE`] is left out. One item reads at most [`ITEM_READ`] bytes of the file,
+//! checked before each block is read: trees that name the same blocks over and over, or an
+//! attachment named again and again, can't make a small file cost hours or gigabytes.
 //!
 //! Not read: the files of Outlook 2013 and later that keep 4 KiB pages (version 36, most `.ost`
 //! files of recent Outlook versions), which the reader refuses; a body kept only as compressed
@@ -24,25 +27,35 @@ use std::rc::Rc;
 
 use mailalm_pst::{Message, PstFile, PstStore};
 
-use crate::{Cancel, Item, MAX_DEPTH, MAX_FOLDERS, MAX_MESSAGE, Report, Run, Sink, Skip, folder_name};
+use crate::{Cancel, Item, MAX_DEPTH, MAX_FOLDERS, MAX_ITEMS, MAX_MESSAGE, Report, Run, Sink, Skip, folder_name};
 
 /// A folder node's type: a search folder (its low five bits).
 const NID_TYPE_SEARCH_FOLDER: u32 = 0x03;
+/// The bytes of the file one item (its attachments and attached messages included) may read:
+/// twice what a message may be, for its text, its HTML and its files, each read once.
+const ITEM_READ: u64 = 2 * MAX_MESSAGE as u64;
+/// The rows of a folder's contents read at most.
+const MAX_ROWS: usize = MAX_ITEMS as usize;
 
 /// Imports the mail of the Outlook data file at `path`. An error when it is not one, or its
 /// store or its folder list can't be read.
 pub fn import(path: &Path, sink: &mut dyn Sink, cancel: &Cancel) -> Result<Report, String> {
     let file = PstFile::open(path).map_err(|e| opening_error(&e))?;
-    file.set_max_value_size(MAX_MESSAGE as u64);
     import_from(file, sink, cancel)
 }
 
 /// Imports the mail of a data file already open (the tests read one from memory).
 pub fn import_from(file: PstFile, sink: &mut dyn Sink, cancel: &Cancel) -> Result<Report, String> {
-    let store = PstStore::read(Rc::new(file)).map_err(|e| format!("This Outlook data file is damaged: {e}"))?;
+    file.set_max_value_size(MAX_MESSAGE as u64);
+    file.set_read_budget(None);
+    let file = Rc::new(file);
+    let store = PstStore::read(file.clone()).map_err(|e| format!("This Outlook data file is damaged: {e}"))?;
     let top = store.ipm_subtree().map_err(|e| format!("This Outlook data file is damaged: {e}"))?;
     let mut run = Run::new(sink, cancel);
     let mut seen: HashSet<u32> = HashSet::new();
+    // The items read already: a contents table that names one again (in this folder or another)
+    // doesn't make it read again.
+    let mut items: HashSet<u32> = HashSet::new();
     // Each folder to read: its node, the path of the folder it is in, and whether it is the top.
     let mut todo: Vec<(u32, Vec<String>, bool)> = vec![(top, Vec::new(), true)];
     let mut listed = 1usize;
@@ -66,14 +79,21 @@ pub fn import_from(file: PstFile, sink: &mut dyn Sink, cancel: &Cancel) -> Resul
         run.report.folders += 1;
         match folder.read_contents_table() {
             Ok(Some(table)) => {
-                let ids: Vec<u32> = table.rows_matrix().map(|r| r.id()).collect();
+                let mut ids: Vec<u32> = Vec::new();
+                for row in table.rows_matrix() {
+                    if ids.len() >= MAX_ROWS || !items.insert(row.id()) {
+                        run.report.left_out += 1;
+                        continue;
+                    }
+                    ids.push(row.id());
+                }
                 drop(table);
                 run.progress.total = run.progress.total.saturating_add(ids.len() as u64);
                 for id in ids {
                     if run.stopped() {
                         break;
                     }
-                    one(&mut run, &store, id, &path)?;
+                    one(&mut run, &store, &file, cancel, id, &path)?;
                     run.progress.done += 1;
                 }
             }
@@ -117,8 +137,15 @@ fn is_mail(class: &str) -> bool {
     c.is_empty() || c == "ipm" || c.starts_with("ipm.note") || c.starts_with("ipm.post") || c.starts_with("ipm.schedule.meeting") || c.starts_with("report.")
 }
 
-/// One item of a folder.
-fn one(run: &mut Run<'_, '_>, store: &Rc<PstStore>, nid: u32, folder: &[String]) -> Result<(), String> {
+/// One item of a folder, read within [`ITEM_READ`] bytes of the file.
+fn one(run: &mut Run<'_, '_>, store: &Rc<PstStore>, file: &Rc<PstFile>, cancel: &Cancel, nid: u32, folder: &[String]) -> Result<(), String> {
+    file.set_read_budget(Some(ITEM_READ));
+    let result = one_within(run, store, file, cancel, nid, folder);
+    file.set_read_budget(None);
+    result
+}
+
+fn one_within(run: &mut Run<'_, '_>, store: &Rc<PstStore>, file: &Rc<PstFile>, cancel: &Cancel, nid: u32, folder: &[String]) -> Result<(), String> {
     let Ok(message) = Message::read(store.clone(), nid) else {
         run.skip(Skip::Unreadable);
         return Ok(());
@@ -127,9 +154,15 @@ fn one(run: &mut Run<'_, '_>, store: &Rc<PstStore>, nid: u32, folder: &[String])
         run.skip(Skip::NotMail);
         return Ok(());
     }
-    let mut budget = rebuild::Budget::new();
+    let mut budget = rebuild::Budget::new(file.clone(), cancel.clone());
     let mut left_out = 0u64;
-    match rebuild::rebuild(&message, 0, &mut budget, &mut left_out) {
+    let rebuilt = rebuild::rebuild(&message, 0, &mut budget, &mut left_out);
+    // Cancelled while its attachments were read: the message, maybe without some, is not
+    // handed over.
+    if run.stopped() {
+        return Ok(());
+    }
+    match rebuilt {
         Ok(raw) => {
             run.report.left_out += left_out;
             let flags = rebuild::flags(message.properties());

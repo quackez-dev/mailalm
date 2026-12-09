@@ -7,6 +7,9 @@
 //! - a message as PDF: its header and its text on A4 pages ([`pdf::render`], with egui's own font
 //!   embedded; no system file is read).
 //!
+//! The `.eml` and `.mbox` files get the Mark-of-the-Web, as saved attachments do
+//! (`mailalm_safety::files::mark`): what they hold came from the internet.
+//!
 //! **Import**, from files that are not trusted, with the caps mail reception has ([`MAX_MESSAGE`],
 //! [`MAX_ITEMS`], [`MAX_DEPTH`]):
 //! - `.eml` files, or a folder tree of them ([`eml::import_files`], [`eml::import_tree`]);

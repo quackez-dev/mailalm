@@ -16,6 +16,8 @@ mailalm-mime = { workspace = true }
 mailalm-store = { workspace = true }
 mailalm-pst = { workspace = true }
 mailalm-print = { workspace = true }
+# The Mark-of-the-Web on the .eml and .mbox files exported, as on saved attachments.
+mailalm-safety = { workspace = true }
 mail-builder = { workspace = true }
 # The font the PDF embeds: egui's own Ubuntu Light, already in the app; no system font is read.
 epaint_default_fonts = { workspace = true }

@@ -1,7 +1,8 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/pst/src/ndb/file.rs. MIT OR Apache-2.0.
 // Changed: read-only: the file is opened with `File::open` (read access only, never written); the
-// limit on one value starts at `DEFAULT_MAX_VALUE` instead of none; the browser (wasm) switches and
-// the test that needed the writer are left out.
+// limit on one value starts at `DEFAULT_MAX_VALUE` instead of none; a budget of bytes read, which
+// the importer sets for each item, is checked before each block is read (new); the browser (wasm)
+// switches and the test that needed the writer are left out.
 
 //! A data file opened to read: positioned reads and a small cache of B-tree pages.
 
@@ -59,6 +60,8 @@ pub struct PstFile {
     io: RefCell<Box<dyn ReadSeek>>,
     pub(crate) header: Header,
     max_value: Cell<u64>,
+    /// The bytes of blocks that may still be read; `None`: no budget.
+    read_left: Cell<Option<u64>>,
     pages: RefCell<Pages>,
 }
 
@@ -69,7 +72,7 @@ impl PstFile {
         let mut head = Vec::with_capacity(HEADER_READ);
         (&mut reader).take(HEADER_READ as u64).read_to_end(&mut head)?;
         let header = Header::parse(&head)?;
-        Ok(PstFile { io: RefCell::new(reader), header, max_value: Cell::new(DEFAULT_MAX_VALUE), pages: RefCell::default() })
+        Ok(PstFile { io: RefCell::new(reader), header, max_value: Cell::new(DEFAULT_MAX_VALUE), read_left: Cell::new(None), pages: RefCell::default() })
     }
 
     /// The data file at `path`, opened to read only: nothing is ever written to it.
@@ -90,6 +93,36 @@ impl PstFile {
 
     pub(crate) fn max_value(&self) -> u64 {
         self.max_value.get()
+    }
+
+    /// Caps the bytes of blocks read from now on (`None`: no cap). A hostile file's trees can name
+    /// the same blocks over and over; with a budget, what one item reads stays within it however
+    /// often they are named. Each block is checked against it before it is read, and a value
+    /// declared bigger than what is left is an error before any of it is read.
+    pub fn set_read_budget(&self, bytes: Option<u64>) {
+        self.read_left.set(bytes);
+    }
+
+    /// What [`PstFile::set_read_budget`] still allows (`None`: no cap).
+    pub fn read_left(&self) -> Option<u64> {
+        self.read_left.get()
+    }
+
+    /// Takes `n` bytes about to be read off the budget: an error, and nothing taken, when fewer
+    /// are left.
+    pub(crate) fn charge(&self, n: usize) -> io::Result<()> {
+        let Some(left) = self.read_left.get() else { return Ok(()) };
+        let n = n as u64;
+        if n > left {
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, format!("{n} bytes more to read, over what is left of the budget ({left})")));
+        }
+        self.read_left.set(Some(left - n));
+        Ok(())
+    }
+
+    /// The most one value may be now: the limit set, and what the budget still allows.
+    pub(crate) fn value_limit(&self) -> u64 {
+        self.max_value().min(self.read_left.get().unwrap_or(u64::MAX))
     }
 
     pub(crate) fn crypt(&self) -> Crypt {

@@ -3,7 +3,7 @@
 //!
 //! - [`assess`] reads one attachment's bytes, its announced name and its declared type, and gives a
 //!   [`Report`]: the **real type** found from the content ([`RealType`], never from the name), the
-//!   [`Warning`]s, and the [`Policy`]: whether MailALM may preview it itself (pictures, PDF, text),
+//!   [`Warning`]s, and the [`Policy`]: whether MailALM may preview it itself (pictures, text),
 //!   and whether it may be opened with the program Windows uses for its type (an allowlist: PDF,
 //!   pictures, plain text, Office documents without macros, and nothing with a warning). Saving is
 //!   always possible.
@@ -35,7 +35,9 @@ pub struct Input<'a> {
     /// The name as the message announces it, before any cleaning (hidden characters are looked
     /// for here).
     pub raw_name: &'a str,
-    /// The name as MailALM shows it and saves it (cleaned: no folder, no hidden character).
+    /// The name as MailALM shows it (cleaned: no folder, no hidden character). What is judged is
+    /// the name a file saved from it gets ([`files::folder_name`]: cut, cleaned, without dots
+    /// and spaces at its ends), so that the extension Windows will read is the one checked.
     pub name: &'a str,
     /// The type the message declares (`application/pdf`…), lowercase.
     pub declared_type: &'a str,
@@ -43,13 +45,13 @@ pub struct Input<'a> {
     pub bytes: &'a [u8],
 }
 
-/// What MailALM may show of the content itself, decoded in Rust (no external program).
+/// What MailALM may show of the content itself, decoded in Rust (no external program). Never a
+/// PDF: drawing one means decompressing streams a sender chooses (a few KB can fill the memory);
+/// it is saved, or opened with Windows after a confirmation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preview {
     /// PNG, JPEG, GIF, BMP or WebP, decoded with size limits.
     Image,
-    /// The first pages of a PDF, drawn as pictures.
-    Pdf,
     /// The text itself (a script or a web page shows its source, never runs).
     Text,
 }
@@ -170,7 +172,8 @@ impl Warning {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub real: RealType,
-    /// The last extension of the shown name, lowercase, if any.
+    /// The last extension of the name written to disk ([`files::folder_name`]), lowercase, if
+    /// any.
     pub extension: Option<String>,
     /// The most serious first.
     pub warnings: Vec<Warning>,
@@ -187,14 +190,17 @@ impl Report {
 /// Looks at one attachment.
 pub fn assess(input: &Input<'_>) -> Report {
     let real = detect(input.bytes);
-    let ext = extension(input.name);
+    // The name written to disk, not the one announced: a cut or a trailing dot must not hide or
+    // reveal an extension (`files::folder_name`).
+    let written = files::folder_name(input.name);
+    let ext = extension(&written);
     let class = ext.as_deref().map_or(ExtClass::None, ext_class);
     let mut w: Vec<Warning> = Vec::new();
 
     if has_hidden_characters(input.raw_name) {
         w.push(Warning::HiddenCharacters);
     }
-    if let Some((inner, outer)) = names::double_extension(input.name) {
+    if let Some((inner, outer)) = names::double_extension(&written) {
         w.push(Warning::DoubleExtension { inner, outer });
     }
     if matches!(real, RealType::Program(_)) || class == ExtClass::Program {
@@ -249,7 +255,7 @@ pub fn assess(input: &Input<'_>) -> Report {
         w.push(Warning::DiskImage);
     }
     if let Some(e) = &ext
-        && let Some(expected) = names::family_of_class(class)
+        && let Some(expected) = names::family_of_extension(e, class)
         && let Some(found) = real.family()
         && !names::families_agree(expected, found)
     {
@@ -281,7 +287,6 @@ const OPEN_ODF: [&str; 3] = ["odt", "ods", "odp"];
 fn policy(real: &RealType, ext: Option<&str>, class: ExtClass, warnings: &[Warning]) -> Policy {
     let preview = match real {
         RealType::Image(f) if f.previewable() => Some(Preview::Image),
-        RealType::Pdf { .. } => Some(Preview::Pdf),
         RealType::Text(_) => Some(Preview::Text),
         _ => None,
     };

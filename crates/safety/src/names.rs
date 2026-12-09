@@ -36,15 +36,37 @@ pub fn extension(name: &str) -> Option<String> {
     (!ext.is_empty() && ext.chars().count() <= 24).then_some(ext)
 }
 
+/// Types that start or install a program without being one (an XML manifest, a CAB, a ZIP):
+/// Windows updates and App Installer, Office add-ins, Java Web Start, troubleshooting packs,
+/// Windows Sandbox, Python archives. Programs, but their content is not compared with one.
+const PROGRAM_PACKAGES: &[&str] = &["msu", "appinstaller", "vsto", "jnlp", "diagcab", "diagcfg", "diagpkg", "wsb", "pyz", "pyzw"];
+
+/// Types read by a part of Windows or Office that runs what they hold or points to, each in a
+/// format of its own (Outlook's blocked list): OneNote, Publisher, Access, shell scraps, themes,
+/// certificates, help projects, compiled Python, Outlook data and profiles, printers. Scripts,
+/// but their content is not compared with text.
+const ACTIVE_FORMATS: &[&str] = &[
+    "one", "onepkg", "pub", "mdb", "mde", "accdb", "accde", "accda", "accdr", "accdt", "ade", "adp", "mda", "mdt", "mam", "maf", "mag", "mar", "mas", "mat",
+    "mav", "maw", "mdz", "themepack", "deskthemepack", "shs", "shb", "xnk", "mcf", "prf", "pyo", "der", "cer", "crt", "cnt", "grp", "hpj", "its", "plg",
+    "prg", "pst", "webpnp", "wiz", "printerexport",
+];
+
 /// The class of an extension (lowercase, without the dot).
 pub fn ext_class(ext: &str) -> ExtClass {
+    if PROGRAM_PACKAGES.contains(&ext) {
+        return ExtClass::Program;
+    }
+    if ACTIVE_FORMATS.contains(&ext) {
+        return ExtClass::Script;
+    }
     match ext {
         "exe" | "com" | "scr" | "pif" | "dll" | "cpl" | "sys" | "drv" | "ocx" | "msi" | "msp" | "mst" | "jar" | "appx" | "appxbundle" | "msix"
         | "msixbundle" | "gadget" | "xll" | "xbap" | "apk" | "elf" | "run" => ExtClass::Program,
         "js" | "jse" | "vbs" | "vbe" | "vb" | "wsf" | "wsh" | "wsc" | "ws" | "ps1" | "ps1xml" | "ps2" | "ps2xml" | "psc1" | "psc2" | "psm1" | "psd1"
         | "bat" | "cmd" | "hta" | "sct" | "chm" | "hlp" | "reg" | "inf" | "scf" | "msc" | "application" | "appref-ms" | "settingcontent-ms"
         | "library-ms" | "search-ms" | "searchconnector-ms" | "py" | "pyw" | "pyc" | "pl" | "rb" | "sh" | "ksh" | "csh" | "bash" | "zsh"
-        | "command" | "applescript" | "scpt" | "iqy" | "slk" | "mof" | "ins" | "isp" => ExtClass::Script,
+        | "command" | "applescript" | "scpt" | "iqy" | "slk" | "mof" | "ins" | "isp" | "msh" | "msh1" | "msh2" | "mshxml" | "msh1xml" | "msh2xml" | "rdp"
+        | "theme" | "dqy" | "rqy" => ExtClass::Script,
         "lnk" | "url" | "website" | "desktop" | "webloc" => ExtClass::Shortcut,
         "iso" | "img" | "vhd" | "vhdx" | "dmg" | "udf" | "vmdk" => ExtClass::DiskImage,
         "zip" | "rar" | "7z" | "gz" | "tgz" | "tar" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "cab" | "arj" | "lzh" | "lha" | "ace" | "z"
@@ -98,8 +120,14 @@ pub(crate) fn visible(s: &str) -> String {
     s.chars().filter(|c| !is_hidden(*c) && !c.is_control()).collect()
 }
 
+/// The broad kind a name's extension promises: its class's, except for the types whose content is
+/// a format of their own ([`PROGRAM_PACKAGES`], [`ACTIVE_FORMATS`]).
+pub(crate) fn family_of_extension(ext: &str, class: ExtClass) -> Option<Family> {
+    if PROGRAM_PACKAGES.contains(&ext) || ACTIVE_FORMATS.contains(&ext) { None } else { family_of_class(class) }
+}
+
 /// The broad kind an extension class promises.
-pub(crate) fn family_of_class(class: ExtClass) -> Option<Family> {
+fn family_of_class(class: ExtClass) -> Option<Family> {
     match class {
         ExtClass::Program => Some(Family::Program),
         ExtClass::Script | ExtClass::Web | ExtClass::Text => Some(Family::Text),

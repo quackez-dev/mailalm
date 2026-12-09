@@ -1,10 +1,12 @@
 //! A small Outlook data file made here, byte by byte as MS-PST lays one out (Unicode format, no
-//! block encoding), read whole, then cut short, damaged and made to name its own folders.
+//! block encoding), read whole, then cut short, damaged and made to name its own folders, its
+//! blocks, its items and its attachments again.
 #![allow(clippy::unwrap_used)]
 
 use std::io::Cursor;
+use std::rc::Rc;
 
-use mailalm_pst::{PstFile, crc};
+use mailalm_pst::{Message, PstFile, PstStore, crc};
 
 use super::*;
 
@@ -47,6 +49,8 @@ enum V<'a> {
     Text(&'a str),
     Bin(&'a [u8]),
     Time(i64),
+    /// Bytes kept in the object's subnode of this ID (a data tree of their own).
+    Sub(u32),
 }
 
 /// A set of properties (a Property Context).
@@ -70,6 +74,7 @@ fn pc(props: &[(u16, V<'_>)]) -> Vec<u8> {
                 values.push(t.to_le_bytes().to_vec());
                 (0x0040, None)
             }
+            V::Sub(nid) => (0x0102, Some(*nid)),
         };
         records.extend(kind.to_le_bytes());
         let slot = inline.unwrap_or_else(|| hid(2 + u32::try_from(values.len()).unwrap()));
@@ -167,6 +172,13 @@ impl Maker {
         bid
     }
 
+    /// A block that lists other blocks (its ID has the internal bit).
+    fn internal(&mut self, data: Vec<u8>) -> u64 {
+        let bid = 4 * (self.blocks.len() as u64 + 1) + 2;
+        self.blocks.push((bid, data));
+        bid
+    }
+
     fn node(&mut self, nid: u32, data: Vec<u8>, sub: u64) {
         let bid = self.block(data);
         self.nodes.push((nid, bid, sub));
@@ -249,18 +261,23 @@ fn beside(folder: u32, kind: u32) -> u32 {
     (folder & !0x1F) | kind
 }
 
-/// A data file: the top folder, an Inbox under it with a message made from its properties (a
-/// recipient, a file attached), one with its original header, and a contact. With `cyclic`, the
-/// Inbox also names the top folder and itself as its subfolders.
-fn sample(cyclic: bool) -> Vec<u8> {
-    let mut m = Maker::default();
+/// The store, its top folder, and an Inbox under it whose contents are `messages`.
+fn folders(m: &mut Maker, messages: &[u32]) {
     let mut entry_id = vec![0u8; 20];
     entry_id.extend(ROOT.to_le_bytes());
     m.node(0x21, pc(&[(0x35E0, V::Bin(&entry_id)), (0x3001, V::Text("Personal Folders"))]), 0);
     m.node(ROOT, pc(&[(0x3001, V::Text("Top of Personal Folders"))]), 0);
     m.node(beside(ROOT, 0x0D), ids_table(&[INBOX]), 0);
     m.node(INBOX, pc(&[(0x3001, V::Text("Inbox"))]), 0);
-    m.node(beside(INBOX, 0x0E), ids_table(&[0x20_0004, 0x20_0024, 0x20_0044]), 0);
+    m.node(beside(INBOX, 0x0E), ids_table(messages), 0);
+}
+
+/// A data file: the top folder, an Inbox under it with a message made from its properties (a
+/// recipient, a file attached), one with its original header, and a contact. With `cyclic`, the
+/// Inbox also names the top folder and itself as its subfolders.
+fn sample(cyclic: bool) -> Vec<u8> {
+    let mut m = Maker::default();
+    folders(&mut m, &[0x20_0004, 0x20_0024, 0x20_0044]);
     if cyclic {
         m.node(beside(INBOX, 0x0D), ids_table(&[ROOT, INBOX]), 0);
     }
@@ -423,4 +440,83 @@ fn mail_classes() {
     for other in ["IPM.Contact", "IPM.Appointment", "IPM.Task", "IPM.StickyNote", "IPM.DistList"] {
         assert!(!is_mail(other), "{other}");
     }
+}
+
+/// The subnode that keeps an attachment's bytes in [`tree_sample`].
+const BYTES_NODE: u32 = 0x3F;
+
+/// A data file whose Inbox lists one message `message_rows` times; the message lists its one
+/// attachment `attachment_rows` times. The attachment's bytes are a data tree of two leaves: two
+/// blocks, or one block named twice when `twice`.
+fn tree_sample(twice: bool, attachment_rows: usize, message_rows: usize) -> Vec<u8> {
+    let mut m = Maker::default();
+    folders(&mut m, &vec![0x20_0004; message_rows]);
+    let first = m.block(b"0123456789".to_vec());
+    let second = if twice { first } else { m.block(b"abcdefghij".to_vec()) };
+    // An XBLOCK: data, level 1, two blocks, 20 bytes in all.
+    let mut list = vec![0x01, 1];
+    list.extend(2u16.to_le_bytes());
+    list.extend(20u32.to_le_bytes());
+    list.extend(first.to_le_bytes());
+    list.extend(second.to_le_bytes());
+    let tree = m.internal(list);
+    let own = m.block(subnodes(&[(BYTES_NODE, tree, 0)]));
+    let file = m.block(pc(&[(0x3705, V::Int(1)), (0x3701, V::Sub(BYTES_NODE)), (0x3707, V::Text("tree.bin"))]));
+    let attachments = m.block(ids_table(&vec![0x8005; attachment_rows]));
+    let subs = m.block(subnodes(&[(0x0671, attachments, 0), (0x8005, file, own)]));
+    m.node(0x20_0004, pc(&[(0x001A, V::Text("IPM.Note")), (0x0037, V::Text("Tree")), (0x0042, V::Text("Ann")), (0x0065, V::Text("ann@example.org")), (0x1000, V::Text("See the file."))]), subs);
+    m.bytes()
+}
+
+#[test]
+fn a_data_tree_reads_its_blocks_in_order() {
+    let (report, items) = import_bytes(&tree_sample(false, 1, 1)).unwrap();
+    assert_eq!((items.len(), report.left_out), (1, 0), "{report:?}");
+    assert_eq!(mailalm_mime::attachment(&items[0].raw, 0).unwrap().bytes, b"0123456789abcdefghij");
+}
+
+#[test]
+fn a_data_tree_naming_one_block_twice_is_refused() {
+    let (report, items) = import_bytes(&tree_sample(true, 1, 1)).unwrap();
+    assert_eq!(items.len(), 1, "the message comes in, without the file");
+    assert_eq!(report.left_out, 1);
+    assert!(mailalm_mime::parse(&items[0].raw).unwrap().attachments.is_empty());
+}
+
+#[test]
+fn items_and_attachments_named_again_are_read_once() {
+    let (report, items) = import_bytes(&tree_sample(false, 5, 3)).unwrap();
+    assert_eq!(items.len(), 1, "{report:?}");
+    assert_eq!(mailalm_mime::parse(&items[0].raw).unwrap().attachments.len(), 1);
+    assert_eq!(report.left_out, 4 + 2);
+}
+
+#[test]
+fn a_read_budget_stops_reads_before_they_happen() {
+    let file = Rc::new(PstFile::read_from(Box::new(Cursor::new(sample(false)))).unwrap());
+    file.set_read_budget(Some(16));
+    assert!(PstStore::read(file.clone()).is_err(), "no block is that small");
+    assert_eq!(file.read_left(), Some(16), "nothing was taken for what was refused");
+    file.set_read_budget(Some(1 << 20));
+    assert!(PstStore::read(file.clone()).is_ok());
+    let left = file.read_left().unwrap();
+    assert!(left < 1 << 20, "what was read was taken");
+    file.set_read_budget(None);
+    assert!(PstStore::read(file).is_ok());
+}
+
+#[test]
+fn a_cancel_stops_between_attachments() {
+    let file = Rc::new(PstFile::read_from(Box::new(Cursor::new(tree_sample(false, 1, 1)))).unwrap());
+    let store = PstStore::read(file.clone()).unwrap();
+    let message = Message::read(store, 0x20_0004).unwrap();
+    let cancel = Cancel::new();
+    let mut left_out = 0u64;
+    let mut budget = rebuild::Budget::new(file.clone(), cancel.clone());
+    let raw = rebuild::rebuild(&message, 0, &mut budget, &mut left_out).unwrap();
+    assert_eq!(mailalm_mime::parse(&raw).unwrap().attachments.len(), 1);
+    cancel.cancel();
+    let mut budget = rebuild::Budget::new(file, cancel);
+    let raw = rebuild::rebuild(&message, 0, &mut budget, &mut left_out).unwrap();
+    assert!(mailalm_mime::parse(&raw).unwrap().attachments.is_empty(), "not read once cancelled");
 }
