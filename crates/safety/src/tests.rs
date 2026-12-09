@@ -344,6 +344,7 @@ fn scripts_by_name_or_by_content() {
 #[test]
 fn what_may_be_opened_with_windows() {
     assert_eq!(report("statement.PDF", PDF).policy.open, Ok("pdf"));
+    assert_eq!(report("statement.PDF", PDF).policy.preview, None, "a PDF is never drawn by MailALM");
     assert_eq!(report("letter.docx", &zip(&["[Content_Types].xml", "word/document.xml"])).policy.open, Ok("docx"));
     assert_eq!(report("budget.xlsx", &zip(&["[Content_Types].xml", "xl/workbook.xml"])).policy.open, Ok("xlsx"));
     assert_eq!(report("old.doc", &ole(&[("WordDocument", 2)], [0; 16])).policy.open, Ok("doc"));

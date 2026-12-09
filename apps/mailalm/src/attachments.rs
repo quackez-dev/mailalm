@@ -4,8 +4,8 @@
 //!
 //! - Nothing happens on its own: the attachment is decoded when the user clicks Review, and only
 //!   that one. The preview is drawn only when they click Preview.
-//! - **Preview** is MailALM's own (pictures, PDF pages, text: `preview.rs`); no program is
-//!   started.
+//! - **Preview** is MailALM's own (pictures and text: `preview.rs`); no program is started. A
+//!   PDF is not previewed: it is saved, or opened with Windows.
 //! - **Save as…** writes the file where the user chooses, with the Mark-of-the-Web.
 //! - **Open with Windows** is offered only for what `mailalm_safety` allows (PDF, pictures, .txt,
 //!   Office documents without macros, with no warning), after a second confirmation. A marked
@@ -23,14 +23,14 @@ use mailalm_engine::Reviewed;
 use mailalm_mime::AttachmentInfo;
 use mailalm_model::Person;
 use mailalm_safety::files::{Mark, TempFolder, folder_name, save_marked};
-use mailalm_safety::{Authentication, Check, Preview, RealType, Report, Severity, Verdict, Warning};
+use mailalm_safety::{Authentication, Check, RealType, Report, Severity, Verdict, Warning};
 
 use crate::agenda::look;
 use crate::fonts;
 use crate::i18n::{tr, trf};
 use crate::icons::{self, Icon};
 use crate::mailbox::MessageKey;
-use crate::preview::{self, PDF_PAGES, Rendered};
+use crate::preview::{self, Rendered};
 use crate::theme as t;
 
 /// An attachment under review.
@@ -64,7 +64,6 @@ enum PreviewState {
     Off,
     Working(Receiver<Rendered>),
     Image(TextureHandle),
-    Pages(Vec<TextureHandle>, usize),
     Text(String),
     Failed(String),
 }
@@ -411,20 +410,21 @@ fn ready(ui: &mut Ui, r: &mut Ready, info: &AttachmentInfo, auth: &Authenticatio
     // What can be done.
     let policy = r.report.policy.clone();
     let dangerous = r.report.dangerous();
-    let preview_label = match policy.preview {
-        Some(Preview::Pdf) => trf!("Preview (first {count} pages)", count = PDF_PAGES),
-        _ => tr("Preview in MailALM").to_owned(),
+    let no_preview = if matches!(r.report.real, RealType::Pdf { .. }) {
+        tr("MailALM does not preview PDFs: save it, or open it with Windows.")
+    } else {
+        tr("MailALM previews pictures and text only.")
     };
     let previewing = !matches!(r.preview, PreviewState::Off | PreviewState::Failed(_));
     let cards = [
         Card {
             icon: Icon::Eye,
-            label: preview_label,
-            note: if policy.preview.is_some() { tr("Decoded by MailALM itself. No other program runs.").to_owned() } else { tr("MailALM previews pictures, PDFs and text only.").to_owned() },
+            label: tr("Preview in MailALM").to_owned(),
+            note: if policy.preview.is_some() { tr("Decoded by MailALM itself. No other program runs.").to_owned() } else { no_preview.to_owned() },
             note_color: t::muted(),
             enabled: policy.preview.is_some() && !previewing,
             primary: true,
-            why_not: policy.preview.is_none().then(|| tr("MailALM previews pictures, PDFs and text only.").to_owned()),
+            why_not: policy.preview.is_none().then(|| no_preview.to_owned()),
         },
         Card {
             icon: Icon::Download,
@@ -518,10 +518,6 @@ fn poll_preview(ctx: &egui::Context, r: &mut Ready, name: &str) {
     let PreviewState::Working(rx) = &r.preview else { return };
     r.preview = match rx.try_recv() {
         Ok(Rendered::Image(img)) => PreviewState::Image(ctx.load_texture(format!("mailalm-preview-{name}"), img, TextureOptions::LINEAR)),
-        Ok(Rendered::Pages(pages, total)) => PreviewState::Pages(
-            pages.into_iter().enumerate().map(|(n, p)| ctx.load_texture(format!("mailalm-preview-{name}-{n}"), p, TextureOptions::LINEAR)).collect(),
-            total,
-        ),
         Ok(Rendered::Text(text)) => PreviewState::Text(text),
         Ok(Rendered::Failed(e)) => PreviewState::Failed(e),
         Err(TryRecvError::Empty) => return,
@@ -542,15 +538,6 @@ fn show_preview(ui: &mut Ui, p: &PreviewState) {
         }
         PreviewState::Image(tex) => {
             ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), fit(tex.size_vec2()))));
-        }
-        PreviewState::Pages(pages, total) => {
-            for tex in pages {
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(tex.id(), fit(tex.size_vec2()))));
-                ui.add_space(6.0);
-            }
-            if *total > pages.len() {
-                ui.label(RichText::new(trf!("{shown} of {total} pages shown. Save the PDF to read the rest.", shown = pages.len(), total = total)).color(t::faint()));
-            }
         }
         PreviewState::Text(text) => {
             ui.add(egui::Label::new(RichText::new(text.as_str()).monospace().size(12.5)).wrap().selectable(true));

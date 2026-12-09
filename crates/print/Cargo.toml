@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 # Reads the font it embeds (glyphs, widths, metrics), and compresses the page and font streams:
-# the versions MailCraft v0.41.0's print crate uses (already in the lock through hayro and egui).
+# the versions MailCraft v0.41.0's print crate uses (audited there; miniz_oxide also through flate2).
 skrifa = { workspace = true }
 miniz_oxide = { workspace = true }
 
