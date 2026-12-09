@@ -35,7 +35,7 @@ pub mod wire;
 
 pub use adapter::{Backend, Call, Confirmed, Deferred, Later, PendingCall, Reply, dispatch, handle};
 pub use catalog::{Kind, Tool};
-pub use client::{Client, ClientError};
+pub use client::{Cancel, Client, ClientError};
 pub use journal::{Confirmation, Journal, JournalEntry, Outcome};
 pub use key::{ControlError, Key, profile_dir};
 pub use server::{ControlServer, Incoming};

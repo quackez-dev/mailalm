@@ -2,7 +2,7 @@
 // Changed: MailALM's server, client and request format; one request per connection; the control file and the handshake; the confirmation timeouts.
 
 use super::*;
-use crate::client::{Client, ClientError};
+use crate::client::{Cancel, Client, ClientError};
 use serde_json::json;
 use std::io::BufRead;
 use std::sync::Mutex;
@@ -318,6 +318,44 @@ fn a_confirmation_left_unanswered_is_never_run() {
     let i = held.lock().unwrap().pop().unwrap();
     assert!(!i.begin_run());
     assert!(i.is_cancelled());
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_that_gives_up_withdraws_its_dialog() {
+    let (server, dir) = boot("cancel", Limits::DEFAULT);
+    let held: Arc<Mutex<Vec<Incoming>>> = Arc::new(Mutex::new(Vec::new()));
+    let h = held.clone();
+    // The app takes the request (shows the dialog) and the user has not decided yet.
+    let app = App::run(server, move |i| {
+        assert!(i.start());
+        h.lock().unwrap().push(i);
+    });
+    let cancel = Cancel::default();
+    let (c, d) = (cancel.clone(), dir.clone());
+    let call = std::thread::spawn(move || Client::new(d).call_cancellable(Tool::SendMessage, &json!({"account": 1, "to": ["a@b.example"]}), &c));
+    let t0 = Instant::now();
+    while held.lock().unwrap().is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the dialog never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The agent gives up: the call ends at once.
+    cancel.cancel();
+    assert!(matches!(call.join().unwrap(), Err(ClientError::Cancelled)));
+    // MailALM sees the connection close: the request is withdrawn (the dialog goes), and a yes
+    // given afterwards does nothing.
+    let i = held.lock().unwrap().pop().unwrap();
+    let t0 = Instant::now();
+    while !i.is_cancelled() {
+        assert!(t0.elapsed() < Duration::from_secs(5), "MailALM still waits for the user");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!i.begin_run());
+    // A call cancelled before it starts sends nothing.
+    let mut client = Client::new(dir.clone());
+    assert!(matches!(client.call_cancellable(Tool::ListAccounts, &json!({}), &cancel), Err(ClientError::Cancelled)));
+    assert_eq!(app.seen(), 1);
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

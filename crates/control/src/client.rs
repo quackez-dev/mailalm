@@ -9,8 +9,9 @@
 
 use std::fmt;
 use std::io::{BufReader, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -44,6 +45,9 @@ pub enum ClientError {
     OutcomeUnknown(String),
     /// MailALM's answer could not be read.
     BadAnswer(String),
+    /// The call was given up through its [`Cancel`] (the agent cancelled it): MailALM withdrew it
+    /// unless it was already doing it.
+    Cancelled,
 }
 
 impl fmt::Display for ClientError {
@@ -54,11 +58,58 @@ impl fmt::Display for ClientError {
             ClientError::Tool(e) => write!(f, "{e}"),
             ClientError::OutcomeUnknown(why) => write!(f, "outcome unknown: {why}; it may have been done, check in MailALM before trying again"),
             ClientError::BadAnswer(why) => write!(f, "MailALM's answer could not be read: {why}"),
+            ClientError::Cancelled => write!(f, "cancelled: MailALM withdrew the call, unless it had already started doing it"),
         }
     }
 }
 
 impl std::error::Error for ClientError {}
+
+/// Gives up a call from another thread: its connection is closed, and MailALM withdraws the
+/// request (closes its confirmation dialog) unless it is already doing it. Clones share one
+/// state; a handle cancelled before the call starts stops it before it connects.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<Mutex<CancelState>>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: bool,
+    /// The connection of the call under way.
+    stream: Option<TcpStream>,
+}
+
+impl Cancel {
+    fn state(&self) -> MutexGuard<'_, CancelState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Give up the call: close its connection (it stops waiting at once).
+    pub fn cancel(&self) {
+        let mut state = self.state();
+        state.cancelled = true;
+        if let Some(stream) = state.stream.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state().cancelled
+    }
+
+    /// The call's connection, for [`Cancel::cancel`] to close; false if it was cancelled already.
+    fn attach(&self, stream: &TcpStream) -> bool {
+        let mut state = self.state();
+        if state.cancelled {
+            return false;
+        }
+        state.stream = stream.try_clone().ok();
+        true
+    }
+
+    fn detach(&self) {
+        self.state().stream = None;
+    }
+}
 
 /// Reaches the running MailALM.
 #[derive(Debug)]
@@ -80,6 +131,23 @@ impl Client {
 
     /// Call `tool` with `args` and return its answer. Never sent twice.
     pub fn call(&mut self, tool: Tool, args: &Value) -> Result<Value, ClientError> {
+        self.call_cancellable(tool, args, &Cancel::default())
+    }
+
+    /// [`Client::call`], which another thread can give up through `cancel`.
+    pub fn call_cancellable(&mut self, tool: Tool, args: &Value, cancel: &Cancel) -> Result<Value, ClientError> {
+        let result = self.exchange(tool, args, cancel);
+        cancel.detach();
+        match result {
+            Err(_) if cancel.is_cancelled() => Err(ClientError::Cancelled),
+            result => result,
+        }
+    }
+
+    fn exchange(&mut self, tool: Tool, args: &Value, cancel: &Cancel) -> Result<Value, ClientError> {
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
         let files = |e: ControlError| if e.is_missing_file() { ClientError::NotRunning(e.to_string()) } else { ClientError::BadFiles(e.to_string()) };
         let (port, key) = key::read_channel(&self.dir).map_err(files)?;
         let at = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
@@ -88,6 +156,9 @@ impl Client {
         match stream.peer_addr() {
             Ok(peer) if peer_allowed(peer) => {}
             _ => return Err(ClientError::NotRunning(format!("127.0.0.1:{port} did not answer from 127.0.0.1"))),
+        }
+        if !cancel.attach(&stream) {
+            return Err(ClientError::Cancelled);
         }
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(HELLO_WAIT));

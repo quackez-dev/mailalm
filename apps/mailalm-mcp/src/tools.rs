@@ -5,17 +5,18 @@
 //! checks the arguments and forwards the call to MailALM.
 
 use mailalm_control::types::EXTERNAL_NOTICE;
-use mailalm_control::{Call, Client, ClientError, Kind, Tool};
+use mailalm_control::{Call, Cancel, Client, ClientError, Kind, Tool};
 use serde_json::{Value, json};
 
-/// Where tool calls go: the running MailALM ([`Client`]), or a stand-in in tests.
+/// Where tool calls go: the running MailALM ([`Client`]), or a stand-in in tests. `cancel` is
+/// how the agent's `notifications/cancelled` gives the call up.
 pub(crate) trait Forward {
-    fn forward(&mut self, tool: Tool, args: &Value) -> Result<Value, ClientError>;
+    fn forward(&mut self, tool: Tool, args: &Value, cancel: &Cancel) -> Result<Value, ClientError>;
 }
 
 impl Forward for Client {
-    fn forward(&mut self, tool: Tool, args: &Value) -> Result<Value, ClientError> {
-        self.call(tool, args)
+    fn forward(&mut self, tool: Tool, args: &Value, cancel: &Cancel) -> Result<Value, ClientError> {
+        self.call_cancellable(tool, args, cancel)
     }
 }
 
@@ -23,7 +24,7 @@ impl Forward for Client {
 pub(crate) struct Unavailable(pub String);
 
 impl Forward for Unavailable {
-    fn forward(&mut self, _: Tool, _: &Value) -> Result<Value, ClientError> {
+    fn forward(&mut self, _: Tool, _: &Value, _: &Cancel) -> Result<Value, ClientError> {
         Err(ClientError::NotRunning(self.0.clone()))
     }
 }
@@ -75,13 +76,13 @@ fn definition(tool: Tool) -> Value {
 }
 
 /// Check the arguments, forward the call, and turn MailALM's answer into a tool result.
-pub(crate) fn call(forward: &mut dyn Forward, tool: Tool, args: Value) -> ToolResult {
+pub(crate) fn call(forward: &mut dyn Forward, tool: Tool, args: Value, cancel: &Cancel) -> ToolResult {
     let args = if args.is_null() { json!({}) } else { args };
     // The same checks MailALM makes, so a mistake is told at once and never reaches it.
     if let Err(e) = Call::parse(tool, args.clone()) {
         return ToolResult::error(format!("invalid arguments for {}: {}", tool.name(), e.message));
     }
-    match forward.forward(tool, &args) {
+    match forward.forward(tool, &args, cancel) {
         Ok(answer) => {
             let body = serde_json::to_string_pretty(&answer).unwrap_or_else(|_| answer.to_string());
             if tool.returns_external_content() {

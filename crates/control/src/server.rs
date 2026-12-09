@@ -1,5 +1,5 @@
 // Adapted from WordCraft (https://github.com/storytold/wordcraft), commit ca7f262a597c75da4a157b730c68aa2db8d12734, apps/wordcraft/src/control_server.rs (accept thread, Admission, Timed, serve) and crates/ui-egui/src/control.rs (ControlRequest with its waiter). MIT OR Apache-2.0.
-// Changed: no egui (a wake callback instead of request_repaint); the port is picked by the system and written to a file with the key; a challenge-response instead of the key on the wire; one request per connection, so no `auth` method and no idle connections; every connection counts against one limit; peers other than 127.0.0.1 are refused; a request is checked against the tool catalog before it reaches the app; a request the app has taken (a confirmation dialog) waits longer than one still queued, and the app cannot start running it once the connection has given up; the accept loop polls a stop flag, and stopping removes the control file.
+// Changed: no egui (a wake callback instead of request_repaint); the port is picked by the system and written to a file with the key; a challenge-response instead of the key on the wire; one request per connection, so no `auth` method and no idle connections; every connection counts against one limit; peers other than 127.0.0.1 are refused; a request is checked against the tool catalog before it reaches the app; a request the app has taken (a confirmation dialog) waits longer than one still queued, and the app cannot start running it once the connection has given up; a client that closes its connection while it waits withdraws its request; the accept loop polls a stop flag, and stopping removes the control file.
 
 //! The server side, embedded in MailALM: [`ControlServer::start`] listens on `127.0.0.1` while
 //! the MCP is turned on.
@@ -17,7 +17,9 @@
 //! * The request goes to the app as an [`Incoming`] through a channel, and the app's wake
 //!   callback runs (`egui::Context::request_repaint`). The connection waits for the answer:
 //!   [`QUEUE_WAIT`] for the app to take it, then [`RUN_WAIT`] in all for it to be done (a
-//!   confirmation dialog included). A request the app never took is never run.
+//!   confirmation dialog included). A request the app never took is never run. A client that
+//!   closes the connection meanwhile (the agent gave up) withdraws its request: unless it is
+//!   already running, it never runs, and its dialog closes.
 
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -47,6 +49,8 @@ pub const RUN_WAIT: Duration = Duration::from_secs(300);
 const POLL: Duration = Duration::from_millis(100);
 /// Time to write an answer.
 const WRITE_WAIT: Duration = Duration::from_secs(10);
+/// How often a connection waiting for the app looks whether its client is still there.
+const WATCH: Duration = Duration::from_millis(200);
 /// Most bytes of an over-long request read and dropped, so the client can read the error.
 const SKIP_LIMIT: usize = 64 << 20;
 
@@ -154,8 +158,8 @@ impl Waiter {
         self.state.compare_exchange(from, CANCELLED, Ordering::SeqCst, Ordering::SeqCst).is_ok()
     }
 
-    /// What the connection does when its time is up, before the app has started running it.
-    #[cfg(test)]
+    /// What the connection does when its client left, or its time is up, before the app has
+    /// started running it: it never will.
     pub(crate) fn give_up(&self) -> bool {
         self.cancel_if(QUEUED) || self.cancel_if(STARTED)
     }
@@ -173,28 +177,67 @@ impl Waiter {
         }
     }
 
-    pub(crate) fn wait(self, limits: &Limits) -> Answer {
-        match self.rx.recv_timeout(limits.queue) {
-            Ok(a) => return a,
-            Err(RecvTimeoutError::Disconnected) => return self.dropped(),
-            Err(RecvTimeoutError::Timeout) => {}
+    /// The app's answer, or `None` when the client left first (`gone`, asked every [`WATCH`]):
+    /// a request not yet running is then withdrawn, its dialog closed, and it never runs.
+    pub(crate) fn wait(self, limits: &Limits, mut gone: impl FnMut() -> bool) -> Option<Answer> {
+        let start = Instant::now();
+        match self.recv_until(start + limits.queue, &mut gone) {
+            Waited::Answer(a) => return Some(a),
+            Waited::Gone => return self.left(),
+            Waited::Timeout => {}
         }
         if self.cancel_if(QUEUED) {
-            return self.not_run("MailALM did not take the request in time (it may be busy); it was not run and never will be");
+            return Some(self.not_run("MailALM did not take the request in time (it may be busy); it was not run and never will be"));
         }
-        match self.rx.recv_timeout(limits.run.saturating_sub(limits.queue)) {
-            Ok(a) => return a,
-            Err(RecvTimeoutError::Disconnected) => return self.dropped(),
-            Err(RecvTimeoutError::Timeout) => {}
+        match self.recv_until(start + limits.run, &mut gone) {
+            Waited::Answer(a) => return Some(a),
+            Waited::Gone => return self.left(),
+            Waited::Timeout => {}
         }
         if self.cancel_if(STARTED) {
-            return self.not_run("the user did not confirm in time; nothing was done and nothing will be");
+            return Some(self.not_run("the user did not confirm in time; nothing was done and nothing will be"));
         }
         // Running: one last short wait for the result.
-        self.rx.recv_timeout(WRITE_WAIT).unwrap_or_else(|_| {
-            Answer::error(self.id, ToolError::new(ErrorCode::OutcomeUnknown, "MailALM did not answer in time: it may have been done; check before trying again"))
-        })
+        match self.recv_until(Instant::now() + WRITE_WAIT, &mut gone) {
+            Waited::Answer(a) => Some(a),
+            Waited::Gone => None,
+            Waited::Timeout => {
+                Some(Answer::error(self.id, ToolError::new(ErrorCode::OutcomeUnknown, "MailALM did not answer in time: it may have been done; check before trying again")))
+            }
+        }
     }
+
+    /// Wait for the answer until `until`, looking every [`WATCH`] whether the client left.
+    fn recv_until(&self, until: Instant, gone: &mut impl FnMut() -> bool) -> Waited {
+        loop {
+            let Some(left) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                return Waited::Timeout;
+            };
+            match self.rx.recv_timeout(left.min(WATCH)) {
+                Ok(a) => return Waited::Answer(a),
+                Err(RecvTimeoutError::Disconnected) => return Waited::Answer(self.dropped()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if gone() {
+                return Waited::Gone;
+            }
+        }
+    }
+
+    /// The client left: nothing to answer, and what has not started running never will.
+    fn left(&self) -> Option<Answer> {
+        if self.give_up() {
+            log::info!("MCP control: the agent stopped waiting; request {} was withdrawn", self.id);
+        }
+        None
+    }
+}
+
+/// How a wait for the app ended.
+enum Waited {
+    Answer(Answer),
+    Timeout,
+    Gone,
 }
 
 /// Wakes the app when a request arrives (`egui::Context::request_repaint`).
@@ -420,9 +463,35 @@ fn serve(stream: TcpStream, shared: &Shared, _slot: Slot) {
             return;
         }
         Ok(Line::NotUtf8) => Answer::error(0, ToolError::new(ErrorCode::BadRequest, "the request is not UTF-8")),
-        Ok(Line::Text(line)) => answer_line(&line, shared, &client, &server),
+        Ok(Line::Text(line)) => {
+            let watched = &reader.get_ref().stream;
+            match answer_line(&line, shared, &client, &server, || closed(watched)) {
+                Some(answer) => answer,
+                // The client left: no one to answer.
+                None => return,
+            }
+        }
     };
     send(&mut out, &answer);
+}
+
+/// Whether the client closed the connection (or it broke) while its request waits: a look at
+/// what came in, without waiting and without taking it. The client sends nothing after its
+/// request, so anything there is its end.
+fn closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let looked = stream.peek(&mut [0u8; 1]);
+    if stream.set_nonblocking(false).is_err() {
+        // Cannot wait for the answer on it any more: as good as gone.
+        return true;
+    }
+    match looked {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::TimedOut),
+    }
 }
 
 fn send(out: &mut TcpStream, answer: &Answer) {
@@ -436,33 +505,34 @@ fn send(out: &mut TcpStream, answer: &Answer) {
     let _ = out.write_all(line.as_bytes()).and_then(|()| out.flush());
 }
 
-/// The answer to one request line, on the connection whose nonces are `client` and `server`.
-fn answer_line(line: &str, shared: &Shared, client: &Nonce, server: &Nonce) -> Answer {
+/// The answer to one request line, on the connection whose nonces are `client` and `server`;
+/// `None` when the client left before it (`gone`).
+fn answer_line(line: &str, shared: &Shared, client: &Nonce, server: &Nonce, gone: impl FnMut() -> bool) -> Option<Answer> {
     // Not JSON: refused before anything else.
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return Answer::error(0, ToolError::new(ErrorCode::BadRequest, "not a JSON request"));
+        return Some(Answer::error(0, ToolError::new(ErrorCode::BadRequest, "not a JSON request")));
     };
     let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
     let given = value.get("proof").and_then(Value::as_str).unwrap_or("");
     if !shared.key.verify(Side::Client, client, server, given) {
         shared.refused.fetch_add(1, Ordering::SeqCst);
         log::warn!("MCP control: a request without the proof of the key was refused");
-        return Answer::error(id, ToolError::new(ErrorCode::Unauthorized, "unauthorized"));
+        return Some(Answer::error(id, ToolError::new(ErrorCode::Unauthorized, "unauthorized")));
     }
     let request: RequestIn = match serde_json::from_value(value) {
         Ok(r) => r,
-        Err(e) => return Answer::error(id, ToolError::new(ErrorCode::BadRequest, format!("not a request: {e}"))),
+        Err(e) => return Some(Answer::error(id, ToolError::new(ErrorCode::BadRequest, format!("not a request: {e}")))),
     };
     let Some(tool) = Tool::from_name(&request.tool) else {
         let name: String = request.tool.chars().take(64).collect();
-        return Answer::error(request.id, ToolError::new(ErrorCode::UnknownTool, format!("no tool named {name:?}")));
+        return Some(Answer::error(request.id, ToolError::new(ErrorCode::UnknownTool, format!("no tool named {name:?}"))));
     };
     let (incoming, waiter) = Incoming::queued(request.id, tool, request.args);
     if shared.calls.send(incoming).is_err() {
-        return Answer::error(request.id, ToolError::failed("MailALM is closing its MCP access"));
+        return Some(Answer::error(request.id, ToolError::failed("MailALM is closing its MCP access")));
     }
     (shared.wake)();
-    waiter.wait(&shared.limits)
+    waiter.wait(&shared.limits, gone)
 }
 
 #[cfg(test)]
