@@ -8,7 +8,10 @@
 //! done, read from MailALM's own data when its dialog first shows (`crate::mcp_confirm`: the
 //! messages as a table, the invitation, the rule before and after, the message and the one it
 //! answers), and a triage proposal (M2) as a list with a box per line: in a card of the MCP page
-//! while it is shown, else in a dialog.
+//! while it is shown, else in a dialog. One request shows at a time, the others counted on a
+//! chip, and its Approve is held a second after it shows (MCP-4): a request never takes the place
+//! of the one shown, and a click meant for the one before cannot approve it unread. Refuse always
+//! works.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -68,6 +71,8 @@ pub(in crate::ui) struct McpState {
     last_serial: u64,
     /// The triage whose lines `ticked` and `lines` are (its number).
     triage_of: Option<u64>,
+    /// Approve's delay after each request shows.
+    gate: confirm::Gate,
     /// The lines ticked of the triage shown (the first pending call).
     ticked: Vec<bool>,
     /// The lines of the triage shown, read from the cache once: the message, its actions, the
@@ -114,8 +119,9 @@ fn tool_icon(tool: Tool) -> Icon {
     }
 }
 
-/// A request's title: its icon and what it asks. A client's name is its own claim: said on hover.
-fn request_header(ui: &mut Ui, icon: Icon, title: &str, named: bool) {
+/// A request's title: its icon and what it asks, and the chip of the requests waiting behind it.
+/// A client's name is its own claim: said on hover.
+fn request_header(ui: &mut Ui, icon: Icon, title: &str, named: bool, waiting: Option<&str>) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
         crate::icons::paint(ui.painter(), r, icon, t::warn());
@@ -124,6 +130,16 @@ fn request_header(ui: &mut Ui, icon: Icon, title: &str, named: bool) {
             let _ = response.on_hover_text(tr("The name the MCP client gives itself: MailALM can't check it."));
         }
     });
+    if let Some(text) = waiting {
+        controls::chip(ui, None, text, t::warn(), t::warn_bg());
+    }
+}
+
+/// How the buttons of the request shown are: Approve held (the first second), and the hint on
+/// their left (why Approve is held, or what comes next).
+struct Footer {
+    locked: bool,
+    hint: String,
 }
 
 /// Text in a box that scrolls (a message's text).
@@ -135,13 +151,17 @@ fn text_box(ui: &mut Ui, text: &str, salt: &str) {
     });
 }
 
-/// Refuse and Approve, on the right; what was clicked.
-fn approve_buttons(ui: &mut Ui, approve: &str) -> Option<Decision> {
+/// The hint, then Refuse and Approve on the right (Approve greyed while it is held); what was
+/// clicked.
+fn approve_buttons(ui: &mut Ui, approve: &str, footer: &Footer) -> Option<Decision> {
     let mut decision = None;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
+        if !footer.hint.is_empty() {
+            ui.label(RichText::new(&footer.hint).size(12.0).color(t::faint()));
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if controls::primary(ui, approve).clicked() {
+            if ui.add_enabled_ui(!footer.locked, |ui| controls::primary(ui, approve)).inner.clicked() {
                 decision = Some(Decision::Approve(None));
             }
             if controls::secondary(ui, tr("Refuse")).clicked() {
@@ -507,12 +527,27 @@ impl MailApp {
             (w.serial, w.call.call().tool(), !w.call.client().trim().is_empty())
         };
         let view = self.front_view()?;
-        request_header(ui, tool_icon(tool), &view.title, named);
+        // Approve works a second after this request first shows; the frame after that is asked for.
+        let wait = self.mcp.gate.wait(serial, ui.input(|i| i.time));
+        if wait > 0.0 {
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(wait));
+        }
+        let next = self.mcp.pending.get(1).map(|w| tool_title(w.call.call().tool()));
+        let footer = Footer {
+            locked: wait > 0.0,
+            hint: match next {
+                _ if wait > 0.0 => tr("Approve is available in a moment").to_owned(),
+                Some(next) => trf!("Then: {request}", request = next),
+                None => String::new(),
+            },
+        };
+        let waiting = confirm::more_waiting(self.mcp.pending.len().saturating_sub(1));
+        request_header(ui, tool_icon(tool), &view.title, named, waiting.as_deref());
         if !view.lead.is_empty() {
             muted(ui, &view.lead);
         }
         let decision = match &view.body {
-            Body::Triage => self.triage_body(ui, serial),
+            Body::Triage => self.triage_body(ui, serial, &footer),
             body => {
                 match body {
                     Body::Messages { rows, more, unknown } => message_table(ui, rows, *more, *unknown),
@@ -525,7 +560,7 @@ impl MailApp {
                     let shown = if text.is_empty() { tr("(no text)") } else { text.as_str() };
                     text_box(ui, shown, "mailalm-mcp-text");
                 }
-                approve_buttons(ui, &view.approve)
+                approve_buttons(ui, &view.approve, &footer)
             }
         };
         // Put back for the next frame, unless another request shows now.
@@ -537,8 +572,8 @@ impl MailApp {
         decision.map(|d| (serial, d))
     }
 
-    /// A triage's lines, a box each, and its buttons.
-    fn triage_body(&mut self, ui: &mut Ui, serial: u64) -> Option<Decision> {
+    /// A triage's lines, a box each, and its buttons (held as Approve is).
+    fn triage_body(&mut self, ui: &mut Ui, serial: u64, footer: &Footer) -> Option<Decision> {
         // The lines are read from the cache once, not at every frame.
         if self.mcp.triage_of != Some(serial) {
             let lines = match self.mcp.pending.front().map(|w| w.call.call()) {
@@ -572,14 +607,17 @@ impl MailApp {
         let n = ticked.iter().filter(|x| **x).count();
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled_ui(n > 0, |ui| controls::primary(ui, &trf!("Apply the {count} ticked", count = n))).inner.clicked() {
+            if ui.add_enabled_ui(n > 0 && !footer.locked, |ui| controls::primary(ui, &trf!("Apply the {count} ticked", count = n))).inner.clicked() {
                 decision = Some(Decision::Approve(Some(ticked.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect())));
             }
-            if controls::secondary(ui, tr("Apply all")).clicked() {
+            if ui.add_enabled_ui(!footer.locked, |ui| controls::secondary(ui, tr("Apply all"))).inner.clicked() {
                 decision = Some(Decision::Approve(None));
             }
             if controls::button(ui, tr("Refuse"), &Look::plain(t::danger())).clicked() {
                 decision = Some(Decision::Decline);
+            }
+            if !footer.hint.is_empty() {
+                ui.label(RichText::new(&footer.hint).size(12.0).color(t::faint()));
             }
         });
         decision

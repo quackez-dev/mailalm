@@ -6,6 +6,10 @@
 //! warning when it would catch every message; the message sent, with the subject and sender of
 //! the one it answers; the address blocked. The title names the MCP client by the name it gives
 //! itself, else "An agent".
+//!
+//! Also the two guards of the dialog (MCP-4): one request at a time, the others counted
+//! ([`more_waiting`]), and Approve held for [`APPROVE_DELAY`] after each request shows
+//! ([`Gate`]), so a click meant for the request before cannot approve the next one unread.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -20,6 +24,8 @@ use crate::mcp::{MailSource, rule_of, tool_title};
 
 /// The messages shown in a request's table; the others are counted.
 pub const ROWS_SHOWN: usize = 50;
+/// Seconds Approve stays off after a request shows.
+pub const APPROVE_DELAY: f64 = 1.0;
 
 /// An account as a request names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +149,37 @@ pub struct Sources<'a> {
 /// Who asks: the MCP client's name as it gives it, else "An agent".
 pub fn who(client: &str) -> String {
     if client.trim().is_empty() { tr("An agent").to_owned() } else { client.to_owned() }
+}
+
+/// The chip of the requests waiting behind the one shown; `None` when there are none.
+pub fn more_waiting(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(tr("1 more request waiting").to_owned()),
+        n => Some(trf!("{count} more requests waiting", count = n)),
+    }
+}
+
+/// Approve's delay: it works [`APPROVE_DELAY`] seconds after the request shown first showed, and
+/// the delay starts again with each new request.
+#[derive(Debug, Default)]
+pub struct Gate {
+    /// The request shown (its number) and when it first showed.
+    shown: Option<(u64, f64)>,
+}
+
+impl Gate {
+    /// Request `serial` is on screen at `now` (seconds, egui's clock): the seconds left before
+    /// Approve works, zero once it does.
+    pub fn wait(&mut self, serial: u64, now: f64) -> f64 {
+        match self.shown {
+            Some((s, since)) if s == serial => (APPROVE_DELAY - (now - since)).max(0.0),
+            _ => {
+                self.shown = Some((serial, now));
+                APPROVE_DELAY
+            }
+        }
+    }
 }
 
 fn tag(s: &Sources<'_>, account: u32) -> Tag {
@@ -528,7 +565,6 @@ mod tests {
         let list: Vec<_> = (0..120).map(|uid| json!({"account": 1, "folder": "INBOX", "uid": uid + 1})).collect();
         let v = view_of(&w, Tool::DeleteMessages, json!({ "messages": list }), "");
         assert_eq!(v.title, "An agent asks to delete 120 messages");
-        assert_eq!(who(" "), "An agent");
         let Body::Messages { rows, more, unknown } = &v.body else { panic!("{:?}", v.body) };
         assert_eq!((rows.len(), *more, *unknown), (ROWS_SHOWN, 70, ROWS_SHOWN - 2));
     }
@@ -612,5 +648,21 @@ mod tests {
         assert!(matches_every_message(&with(vec![mr::Condition::Subject(vec!["*".into()])])));
         assert!(!matches_every_message(&with(vec![mr::Condition::Subject(vec!["@".into()])])));
         assert!(!matches_every_message(&with(vec![mr::Condition::From(vec!["@".into()]), mr::Condition::HasAttachment])));
+    }
+
+    #[test]
+    fn one_request_at_a_time_and_approve_after_a_second() {
+        assert_eq!(more_waiting(0), None);
+        assert_eq!(more_waiting(1).as_deref(), Some("1 more request waiting"));
+        assert_eq!(more_waiting(2).as_deref(), Some("2 more requests waiting"));
+        let mut gate = Gate::default();
+        assert!((gate.wait(1, 10.0) - APPROVE_DELAY).abs() < 1e-9);
+        assert!(gate.wait(1, 10.4) > 0.0);
+        assert!(gate.wait(1, 11.0).abs() < 1e-9);
+        // The next request shown: its own delay, from when it shows.
+        assert!((gate.wait(2, 11.05) - APPROVE_DELAY).abs() < 1e-9);
+        assert!(gate.wait(2, 11.5) > 0.0);
+        assert!(gate.wait(2, 12.1).abs() < 1e-9);
+        assert_eq!(who(" "), "An agent");
     }
 }
