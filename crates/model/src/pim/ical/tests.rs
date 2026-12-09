@@ -91,6 +91,21 @@ fn an_outlook_invitation_is_read() {
     assert_eq!((e.start, e.time_zone.as_str()), (at(2026, 11, 25, 14, 0), "America/New_York"));
 }
 
+/// A zone the text alone defines is kept as the zone of the caller's rules that keeps its hours
+/// (its changes to the second); with none such, as written (CAL-7).
+#[test]
+fn a_zone_the_text_alone_defines_is_kept_as_one_that_keeps_its_hours() {
+    let custom = OUTLOOK.replace("Eastern Standard Time", "Customized Time Zone");
+    let e = parse(&custom, &Toronto).events.into_iter().next().unwrap();
+    assert_eq!((e.start, e.time_zone.as_str()), (at(2026, 11, 25, 14, 0), "America/New_York"));
+    let e = parse(&custom, &UtcOnly).events.into_iter().next().unwrap();
+    assert_eq!((e.start, e.time_zone.as_str()), (at(2026, 11, 25, 14, 0), "Customized Time Zone"));
+    // Summer time from March's last Sunday: no zone of the rules keeps those hours.
+    let other = custom.replace("BYDAY=2SU;BYMONTH=3", "BYDAY=-1SU;BYMONTH=3");
+    let e = parse(&other, &Toronto).events.into_iter().next().unwrap();
+    assert_eq!((e.start, e.time_zone.as_str()), (at(2026, 11, 25, 14, 0), "Customized Time Zone"));
+}
+
 #[test]
 fn a_google_invitation_is_read() {
     let inv = parse(GOOGLE, &Toronto);

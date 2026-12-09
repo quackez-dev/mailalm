@@ -14,6 +14,8 @@
 //! Written messages put a timed event in UTC, but a series in its zone (with a `VTIMEZONE` made
 //! from the caller's rules), so it repeats at its wall-clock time for every guest.
 
+use std::cell::RefCell;
+
 use super::{
     Attendee, AttendeeKind, BusyStatus, Event, EventStatus, MAX_ATTENDEES, MAX_LINE, MAX_REMINDER_MINUTES, MAX_REMINDERS, MAX_TEXT, OnlineMeeting, Recurrence, Response, Until, Visibility, Weekday, ZoneRules, clean_address, clean_line, clean_text, find_meeting_link, iana_of_windows,
     is_utc_name, utc_time,
@@ -461,6 +463,15 @@ impl FileZones {
 struct Rules<'a> {
     outer: &'a dyn ZoneRules,
     file: &'a FileZones,
+    /// The zone of the caller's rules each zone the text alone defines was found to be (none:
+    /// none is), worked out once.
+    matched: RefCell<Vec<(String, Option<String>)>>,
+}
+
+impl<'a> Rules<'a> {
+    fn new(outer: &'a dyn ZoneRules, file: &'a FileZones) -> Rules<'a> {
+        Rules { outer, file, matched: RefCell::new(Vec::new()) }
+    }
 }
 
 impl ZoneRules for Rules<'_> {
@@ -477,16 +488,67 @@ fn zone_name(v: &str) -> String {
     clean_line(v.trim().trim_matches('"'), MAX_ZONE_NAME)
 }
 
-/// The name an event keeps for the zone its times were in: the IANA name for a Windows one the
-/// caller's rules know under it, else the name as written.
-fn kept_zone(zone: &str, outer: &dyn ZoneRules, at: i64) -> String {
-    if outer.offset(zone, at).is_none()
-        && let Some(iana) = iana_of_windows(zone)
+/// The name an event keeps for the zone its times were in: the name as written when the
+/// caller's rules know it; the IANA name for a Windows one they know under it; for a zone the
+/// text alone defines (Outlook's "Customized Time Zone"), the zone of the caller's rules that
+/// keeps the same hours ([`matching_zone`]), so its series still repeats at the right hour once
+/// the text is gone (CAL-7); else the name as written.
+fn kept_zone(zone: &str, rules: &Rules<'_>, at: i64) -> String {
+    let outer = rules.outer;
+    if outer.offset(zone, at).is_some() {
+        return zone.to_string();
+    }
+    if let Some(iana) = iana_of_windows(zone)
         && outer.offset(iana, at).is_some()
     {
         return iana.to_string();
     }
-    zone.to_string()
+    if let Some((_, found)) = rules.matched.borrow().iter().find(|(z, _)| z == zone) {
+        return found.clone().unwrap_or_else(|| zone.to_string());
+    }
+    let found = matching_zone(zone, rules, at);
+    let mut matched = rules.matched.borrow_mut();
+    if matched.len() < MAX_ZONES {
+        matched.push((zone.to_string(), found.clone()));
+    }
+    found.unwrap_or_else(|| zone.to_string())
+}
+
+/// The zone of the caller's rules (the viewer's first, then the table's) whose offsets are those
+/// of `zone`, defined by the text alone, through the two years around `at`: every week, and on
+/// either side of each of its changes, to the second. `None` when the text doesn't define it or
+/// no zone keeps its hours.
+fn matching_zone(zone: &str, rules: &Rules<'_>, at: i64) -> Option<String> {
+    let file = |t: i64| rules.file.offset(zone, t);
+    let mut samples: Vec<(i64, i64)> = Vec::new();
+    let mut t = at.saturating_sub(366 * 86_400);
+    while t <= at.saturating_add(366 * 86_400) {
+        let offset = file(t)?;
+        if let Some(&(before, was)) = samples.last()
+            && was != offset
+        {
+            // The change, found to the second: its last second before and its first after.
+            let (mut lo, mut hi) = (before, t);
+            while hi.saturating_sub(lo) > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if file(mid) == Some(was) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            samples.extend([(lo, was), (hi, file(hi)?)]);
+        }
+        samples.push((t, offset));
+        t = t.saturating_add(7 * 86_400);
+    }
+    let fits = |name: &str| !is_utc_name(name) && samples.iter().all(|&(t, offset)| rules.outer.offset(name, t) == Some(offset));
+    if let Some(viewer) = rules.outer.viewer_zone()
+        && fits(viewer.as_str())
+    {
+        return Some(viewer);
+    }
+    super::zones::iana_names().find(|&name| fits(name)).map(str::to_string)
 }
 
 /// A DATE or DATE-TIME property: (UTC seconds, a date, the zone it was in). A local time is in its
@@ -502,7 +564,7 @@ fn time_of(l: &Line, value: &str, rules: &Rules<'_>) -> Option<(i64, bool, Strin
     }
     let zone = l.param("TZID").map(zone_name).unwrap_or_default();
     let at = utc_time(rules, &zone, t);
-    Some((at, false, kept_zone(&zone, rules.outer, at)))
+    Some((at, false, kept_zone(&zone, rules, at)))
 }
 
 // ----- reading -----
@@ -677,7 +739,7 @@ fn person(l: &Line) -> Option<Attendee> {
 pub fn parse(text: &str, zones: &dyn ZoneRules) -> Invitation {
     let all = lines(text);
     let file = FileZones::read(&all);
-    let rules = Rules { outer: zones, file: &file };
+    let rules = Rules::new(zones, &file);
     let mut out = Invitation::default();
     // The components open around the line.
     let mut open: Vec<String> = Vec::new();
@@ -817,7 +879,7 @@ pub fn date_lines(e: &Event, zones: &dyn ZoneRules) -> Vec<String> {
 pub fn read_dates(line: &str, zones: &dyn ZoneRules) -> Option<(String, Vec<i64>)> {
     let l = parse_line(line.trim())?;
     let file = FileZones::default();
-    let rules = Rules { outer: zones, file: &file };
+    let rules = Rules::new(zones, &file);
     let dates = l.value.split(',').take(MAX_DATES).filter_map(|v| time_of(&l, v, &rules).map(|(t, _, _)| t)).collect();
     Some((l.name.clone(), dates))
 }
