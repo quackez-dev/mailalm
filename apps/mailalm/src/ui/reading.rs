@@ -3,12 +3,14 @@
 //! its text (`crate::reading`); leaving its mailing list after a confirmation that says exactly
 //! what happens (S4).
 
-use egui::{Align, Color32, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, vec2};
+use egui::epaint::Shadow;
+use egui::{Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, vec2};
 use mailalm_engine::{Command, UnsubscribeHow};
-use mailalm_mime::{AttachmentInfo, Parsed, Unsubscribe};
+use mailalm_mime::{AttachmentInfo, Mailto, Parsed, Unsubscribe};
 use mailalm_model::{AccountId, FolderRole, Person, Provider};
 use mailalm_safety::{Authentication, SenderCheck, Trust, Verdict};
 
+use super::controls;
 use super::strip::{self, StripAction};
 use super::{MailApp, MenuPlace, avatar_color, menu_item, menu_of, pane_button, paint_avatar, people};
 use crate::agenda::Ctx;
@@ -181,6 +183,38 @@ fn framed_badge(ui: &mut Ui, icon: Icon, text: &str, fg: Color32, bg: Color32, f
             });
         })
         .response
+}
+
+/// The unsubscribe message as it goes (MSG-8): from (the account's colour and address), to, its
+/// subject, and its text in a small box, all chosen by the list; then what becomes of it.
+fn mail_preview(ui: &mut Ui, color: Color32, me: &str, mail: &Mailto) {
+    egui::Grid::new("mailalm-unsubscribe-mail").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
+        ui.label(RichText::new(tr("From")).color(t::muted()));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+            ui.painter().rect_filled(r, 3.0, color);
+            ui.label(me);
+        });
+        ui.end_row();
+        ui.label(RichText::new(tr("To")).color(t::muted()));
+        ui.add(egui::Label::new(mail.to.as_str()).wrap());
+        ui.end_row();
+        ui.label(RichText::new(tr("Subject")).color(t::muted()));
+        ui.add(egui::Label::new(mail.subject.as_str()).wrap());
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ScrollArea::vertical().id_salt("mailalm-unsubscribe-body").max_height(76.0).show(ui, |ui| {
+            let text = if mail.body.is_empty() { RichText::new(tr("(no text)")).italics().color(t::faint()) } else { RichText::new(mail.body.as_str()).color(t::text()) };
+            ui.add(egui::Label::new(text.monospace().size(12.0)).wrap());
+        });
+    });
+    // Sent by the account's worker as any message: its provider (or MailALM, for IMAP) keeps the
+    // copy in Sent.
+    ui.add(egui::Label::new(RichText::new(tr("The list chose this address and text. The message is sent once, and a copy is kept in Sent like any message you send.")).size(12.0).color(t::faint())).wrap());
 }
 
 /// A line across the whole pane, between its parts.
@@ -571,44 +605,99 @@ impl MailApp {
             return;
         }
         let Some(l) = &self.leave_list else { return };
+        // The account the message goes from, by its colour (MSG-8).
+        let color = self.color_of(l.key.account);
         let mut chosen: Option<Option<UnsubscribeHow>> = None;
         let mut web: Option<String> = None;
-        let m = egui::Modal::new(Id::unique("mailalm-unsubscribe")).show(ctx, |ui| {
-            ui.set_width(500.0);
-            ui.heading(tr("Leave this mailing list?"));
-            ui.add_space(8.0);
-            if let Some(url) = &l.how.one_click {
-                let host = Unsubscribe::host_of(url);
-                ui.label(RichText::new(tr("In one click")).strong());
-                ui.label(trf!("MailALM sends one request to {host}: a POST holding only the words \"List-Unsubscribe=One-Click\" (no cookie, nothing about you). The list then stops writing to {me}.", host = host, me = l.me));
-                if ui.button(trf!("Unsubscribe at {host}", host = host)).clicked() {
-                    chosen = Some(Some(UnsubscribeHow::OneClick));
+        let one_click = l.how.one_click.as_deref();
+        let mailto = l.how.mailto.as_ref();
+        // The web page only when nothing else is offered.
+        let page = if one_click.is_none() && mailto.is_none() { l.how.web.as_deref() } else { None };
+        let mail_only = one_click.is_none() && mailto.is_some();
+        // Both ways: each has its own button, the footer only Cancel.
+        let both = one_click.is_some() && mailto.is_some();
+        let frame = Frame::new()
+            .fill(t::panel())
+            .stroke(Stroke::new(1.0, t::line()))
+            .corner_radius(14)
+            .inner_margin(Margin::ZERO)
+            .shadow(Shadow { offset: [0, 16], blur: 48, spread: 0, color: Color32::from_black_alpha(120) });
+        let m = egui::Modal::new(Id::unique("mailalm-unsubscribe")).frame(frame).backdrop_color(Color32::from_black_alpha(158)).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // The heading.
+            Frame::new().inner_margin(Margin::symmetric(20, 16)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                    icons::paint(ui.painter(), r, if mail_only { Icon::Mail } else { Icon::Unsubscribe }, t::accent_text());
+                    let title = if mail_only { tr("Unsubscribe by sending this message?") } else { tr("Leave this mailing list?") };
+                    ui.label(RichText::new(title).font(fonts::bold(16.0)).color(t::text()));
+                });
+            });
+            full_width_line(ui);
+            Frame::new().inner_margin(Margin { left: 20, right: 20, top: 14, bottom: 0 }).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if let Some(url) = one_click {
+                    let host = Unsubscribe::host_of(url);
+                    ui.label(RichText::new(tr("In one click")).strong());
+                    ui.add(egui::Label::new(trf!("MailALM sends one request to {host}: a POST holding only the words \"List-Unsubscribe=One-Click\" (no cookie, nothing about you). The list then stops writing to {me}.", host = host, me = l.me)).wrap());
+                    if both {
+                        ui.add_space(4.0);
+                        if controls::primary(ui, &trf!("Unsubscribe at {host}", host = host)).clicked() {
+                            chosen = Some(Some(UnsubscribeHow::OneClick));
+                        }
+                        ui.add_space(14.0);
+                    }
                 }
-                ui.add_space(8.0);
-            }
-            if let Some(mail) = &l.how.mailto {
-                ui.label(RichText::new(tr("By mail")).strong());
-                let subject = if mail.subject.is_empty() { tr("(no subject)").to_owned() } else { trf!("\"{subject}\"", subject = mail.subject) };
-                ui.label(trf!("MailALM sends a message from {me} to {to}, subject {subject}, as the list asks.", me = l.me, to = mail.to, subject = subject));
-                if ui.button(tr("Send the unsubscribe message")).clicked() {
-                    chosen = Some(Some(UnsubscribeHow::Mail));
+                if let Some(mail) = mailto {
+                    if both {
+                        ui.label(RichText::new(tr("By mail")).strong());
+                    }
+                    mail_preview(ui, color, &l.me, mail);
+                    if both {
+                        ui.add_space(4.0);
+                        if controls::secondary(ui, tr("Send and unsubscribe")).clicked() {
+                            chosen = Some(Some(UnsubscribeHow::Mail));
+                        }
+                    }
                 }
-                ui.add_space(8.0);
-            }
-            if l.how.one_click.is_none()
-                && l.how.mailto.is_none()
-                && let Some(url) = &l.how.web
-            {
-                ui.label(RichText::new(tr("On its web page")).strong());
-                ui.label(trf!("This list unsubscribes on its web page, at {host}. MailALM opens it in your browser; finish there.", host = Unsubscribe::host_of(url)));
-                if ui.button(tr("Open the page")).clicked() {
-                    web = Some(url.clone());
+                if let Some(url) = page {
+                    ui.label(RichText::new(tr("On its web page")).strong());
+                    ui.add(egui::Label::new(trf!("This list unsubscribes on its web page, at {host}. MailALM opens it in your browser; finish there.", host = Unsubscribe::host_of(url))).wrap());
                 }
-                ui.add_space(8.0);
-            }
-            if ui.button(tr("Cancel")).clicked() {
-                chosen = Some(None);
-            }
+            });
+            // The answers.
+            ui.add_space(14.0);
+            full_width_line(ui);
+            Frame::new().fill(t::panel2()).corner_radius(CornerRadius { nw: 0, ne: 0, sw: 14, se: 14 }).inner_margin(Margin::symmetric(20, 14)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    match (one_click, mailto, page) {
+                        (Some(url), None, _) => {
+                            if controls::primary(ui, &trf!("Unsubscribe at {host}", host = Unsubscribe::host_of(url))).clicked() {
+                                chosen = Some(Some(UnsubscribeHow::OneClick));
+                            }
+                        }
+                        (None, Some(_), _) => {
+                            if controls::primary(ui, tr("Send and unsubscribe")).clicked() {
+                                chosen = Some(Some(UnsubscribeHow::Mail));
+                            }
+                        }
+                        (None, None, Some(url)) => {
+                            if controls::primary(ui, tr("Open the page")).clicked() {
+                                web = Some(url.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                    if controls::secondary(ui, tr("Cancel")).clicked() {
+                        chosen = Some(None);
+                    }
+                });
+            });
         });
         if m.should_close() && chosen.is_none() && web.is_none() {
             chosen = Some(None);
