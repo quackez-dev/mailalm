@@ -212,7 +212,10 @@ impl Tool {
                  conditions and actions in words. `warning` says when the server's rules could not be read."
             }
             Tool::CreateDraft => "Save a plain-text draft in the account's Drafts folder. Nothing is sent; the user reviews it in MailALM.",
-            Tool::MoveMessages => "Move messages to another folder of the same account (classify, archive).",
+            Tool::MoveMessages => {
+                "Move messages to another folder of the same account (classify, archive). Never to the Trash or to Junk \
+                 (Spam): use delete_messages or block_sender for those, which the user confirms in MailALM."
+            }
             Tool::MarkMessages => "Mark messages read or unread, flagged or not.",
             Tool::AddCategory => "Add a category (Outlook) or a label (Gmail) to messages.",
             Tool::CreateEvent => "Create a tentative event in a calendar, without guests: no invitation is sent.",
@@ -289,7 +292,10 @@ impl Tool {
                     required,
                 )
             }
-            Tool::MoveMessages => object(json!({"messages": messages(), "folder": string("Destination folder path (list_folders)")}), &["messages", "folder"]),
+            Tool::MoveMessages => object(
+                json!({"messages": messages(), "folder": string("Destination folder path (list_folders); not the Trash or Junk")}),
+                &["messages", "folder"],
+            ),
             Tool::MarkMessages => object(
                 json!({
                     "messages": messages(),
@@ -532,5 +538,12 @@ mod tests {
         }
         assert_eq!(Tool::SendMessage.input_schema()["required"], json!(["account", "to"]));
         assert_eq!(Tool::CreateDraft.input_schema()["required"], json!(["account"]));
+    }
+
+    #[test]
+    fn moving_points_to_the_confirmed_tools_for_the_trash_and_junk() {
+        let d = Tool::MoveMessages.description();
+        assert!(d.contains("delete_messages") && d.contains("block_sender"), "{d}");
+        assert_eq!(Tool::MoveMessages.kind(), Kind::SafeWrite);
     }
 }

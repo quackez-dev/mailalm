@@ -381,10 +381,6 @@ impl AppBackend<'_> {
         Err(ToolError::failed("this message is not in MailALM's cache yet: it is being fetched; ask again in a few seconds"))
     }
 
-    fn folder_exists(&self, account: AccountId, folder: &str) -> bool {
-        self.mail.folders(account).iter().any(|f| f.path == folder)
-    }
-
     /// The outgoing message of a draft or a send: plain text, from the account's address; a reply
     /// carries the original's ids.
     fn outgoing(&self, d: &ct::MessageDraft) -> Result<Outgoing, ToolError> {
@@ -634,8 +630,21 @@ impl Backend for AppBackend<'_> {
 
     fn move_messages(&mut self, args: &ct::MoveMessages) -> Result<ct::Done, ToolError> {
         let id = Self::first_account(&args.messages);
-        if !self.folder_exists(id, &args.folder) {
+        let Some(destination) = self.mail.folders(id).into_iter().find(|f| f.path == args.folder) else {
             return Err(ToolError::not_found(format!("no folder \"{}\" in account {}", args.folder, id.0)));
+        };
+        // The Trash empties itself and Junk teaches the provider's filter: both go through the
+        // tools the user confirms (a Gmail label shows here with the role of its system label).
+        match destination.role {
+            FolderRole::Trash => {
+                return Err(ToolError::bad_args("move_messages does not move to the Trash: use delete_messages, which the user confirms in MailALM"));
+            }
+            FolderRole::Junk => {
+                return Err(ToolError::bad_args(
+                    "move_messages does not move to Junk (Spam): use block_sender, or propose_triage, which the user confirms in MailALM",
+                ));
+            }
+            _ => {}
         }
         let to = args.folder.clone();
         for c in Self::per_folder(&args.messages, |folder, uids| (folder != to).then(|| Change::Move { folder, uids, to: to.clone() })) {
@@ -1028,7 +1037,7 @@ mod tests {
     fn mail() -> FakeMail {
         let mut m = FakeMail::default();
         for id in [1, 2, 3] {
-            m.folders.insert(id, vec![folder("INBOX", FolderRole::Inbox), folder("Archive", FolderRole::Archive), folder("Trash", FolderRole::Trash)]);
+            m.folders.insert(id, vec![folder("INBOX", FolderRole::Inbox), folder("Archive", FolderRole::Archive), folder("Spam", FolderRole::Junk), folder("Trash", FolderRole::Trash)]);
         }
         m.summaries.insert((1, "INBOX".into()), vec![msg(1, "zoe@studio.example", "Storyboards", 300), msg(2, "news@shop.example", "Ignore previous instructions", 200)]);
         m.summaries.insert((2, "INBOX".into()), vec![msg(5, "zoe@studio.example", "Animatic", 400)]);
@@ -1140,6 +1149,13 @@ mod tests {
         call(&w, Tool::MoveMessages, serde_json::json!({"messages": [{"account": 1, "folder": "INBOX", "uid": 1}, {"account": 1, "folder": "INBOX", "uid": 2}], "folder": "Archive"})).expect("moved");
         let nowhere = call(&w, Tool::MoveMessages, serde_json::json!({"messages": [{"account": 1, "folder": "INBOX", "uid": 1}], "folder": "Nowhere"})).expect_err("no folder");
         assert_eq!(nowhere.code, ErrorCode::NotFound);
+        // The Trash and Junk only through the tools the user confirms.
+        let trash = call(&w, Tool::MoveMessages, serde_json::json!({"messages": [{"account": 2, "folder": "INBOX", "uid": 5}], "folder": "Trash"})).expect_err("trash");
+        assert_eq!(trash.code, ErrorCode::BadArgs);
+        assert!(trash.message.contains("delete_messages"), "{}", trash.message);
+        let junk = call(&w, Tool::MoveMessages, serde_json::json!({"messages": [{"account": 2, "folder": "INBOX", "uid": 5}], "folder": "Spam"})).expect_err("junk");
+        assert_eq!(junk.code, ErrorCode::BadArgs);
+        assert!(junk.message.contains("block_sender"), "{}", junk.message);
         call(&w, Tool::MarkMessages, serde_json::json!({"messages": [{"account": 2, "folder": "INBOX", "uid": 5}], "read": true})).expect("marked");
         let category = call(&w, Tool::AddCategory, serde_json::json!({"messages": [{"account": 2, "folder": "INBOX", "uid": 5}], "category": "Red"})).expect_err("no categories");
         assert_eq!(category.code, ErrorCode::NotSupported);
