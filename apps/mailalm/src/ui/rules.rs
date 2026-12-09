@@ -408,11 +408,11 @@ impl MailApp {
             e.error = Some(tr("The account is not running: the rule was not saved.").to_owned());
             return;
         };
-        if e.form.needs_forward_confirmation() && e.form.place == Where::Server {
+        if e.form.needs_forward_confirmation(e.account) && e.form.place == Where::Server {
             self.rules.confirm_forward = true;
             return;
         }
-        match e.form.build(provider) {
+        match e.form.build(e.account, provider) {
             Ok(rule) => {
                 let account = e.account;
                 let name = rule.title();
@@ -422,9 +422,14 @@ impl MailApp {
                     self.say(trf!("Saving the rule \"{name}\"… the list shows it once the account has it.", name = name));
                 } else if let Some(e) = &mut self.rules.editing {
                     e.error = Some(tr("The account is not running: the rule was not saved.").to_owned());
+                    // A save that failed asks for the forwarding's confirmation again.
+                    e.form.forget_forward_confirmation();
                 }
             }
-            Err(err) => e.error = Some(err),
+            Err(err) => {
+                e.error = Some(err);
+                e.form.forget_forward_confirmation();
+            }
         }
     }
 
@@ -460,7 +465,7 @@ impl MailApp {
                 self.rules.confirm_forward = false;
                 if yes {
                     if let Some(e) = &mut self.rules.editing {
-                        e.form.forward_confirmed = true;
+                        e.form.confirm_forward(e.account);
                     }
                     self.save_rule();
                 }
