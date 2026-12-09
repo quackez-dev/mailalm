@@ -871,6 +871,10 @@ impl Outlook {
                 Err(e) if self.online() || matches!(e, NetError::Invalid(_)) => {
                     self.error(format!("Outlook refused a change in {path}: {}", describe(&e)));
                     pending.remove(0);
+                    // The cache shows the change made (a message taken out of the folder), and
+                    // the delta will never give it back: the folder is listed whole at its next
+                    // sync, as Outlook keeps it.
+                    local::relist(&self.store, &path);
                 }
                 Err(_) => break,
             }

@@ -1090,6 +1090,9 @@ impl Gmail {
                 Err(e) if self.online() || matches!(e, NetError::Invalid(_)) => {
                     self.error(format!("Gmail refused a change in {path}: {}", describe(&e)));
                     pending.remove(0);
+                    // The cache shows the change made: the folder is listed again at its next
+                    // sync, even if nothing else changed in the mailbox.
+                    local::relist(&self.store, &path);
                 }
                 Err(_) => break,
             }
