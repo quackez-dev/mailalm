@@ -319,7 +319,7 @@ impl GoogleClient {
     pub fn free_busy(&mut self, from: i64, to: i64, zones: &dyn ZoneRules) -> Result<Vec<BusyBlock>> {
         let mut events = Vec::new();
         for c in self.calendars()?.into_iter().filter(|c| c.can_edit) {
-            events.extend(self.events(&c.id, from, to)?);
+            events.extend(self.events(&c.id, from, to, zones)?);
             if events.len() >= MAX_EVENTS {
                 break;
             }
