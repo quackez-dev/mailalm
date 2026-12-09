@@ -51,17 +51,19 @@ pub(super) fn page_token_ok(t: &str) -> bool {
     (1..=MAX_PAGE_TOKEN).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Whether `a` is an address a filter of MailALM's can name: printable ASCII, one `@` with a
-/// domain after it (nothing before it blocks the whole domain), at most 320 characters, and
-/// nothing Gmail's search syntax reads as more than a word (quotes, brackets, a leading `-`, a
-/// `:`, a `,`).
+/// Whether `a` is an address a filter of MailALM's can name: one `@`, before it letters, digits
+/// and `. _ + -` only (nothing before it blocks the whole domain; no leading `-`, Gmail's
+/// negation), after it a domain of letters, digits, `.` and `-`, at most 320 characters.
+/// CraftTools: only those characters, so that nothing in it is read by Gmail's search as a
+/// wildcard or an operator (`*@gmail.com` would have blocked all of gmail.com) (API-2).
 pub(super) fn address_ok(a: &str) -> bool {
     let Some((local, domain)) = a.split_once('@') else { return false };
     a.len() <= 320
-        && !domain.is_empty()
-        && !domain.contains('@')
         && !local.starts_with('-')
-        && a.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'(' | b')' | b'{' | b'}' | b'[' | b']' | b'<' | b'>' | b',' | b';' | b':' | b'\\'))
+        && local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        && !domain.is_empty()
+        && !domain.starts_with(['-', '.'])
+        && domain.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
 /// Server text as MailALM shows it: control and invisible characters dropped, spaces made one,
