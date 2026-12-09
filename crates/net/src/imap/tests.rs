@@ -403,6 +403,31 @@ M1 OK done\r\n";
     assert_eq!(sent(c), "M1 LIST \"\" \"*\" RETURN (SPECIAL-USE)\r\n");
 }
 
+/// Two server names that decode to the same path: each folder keeps a path of its own, the second
+/// with a number after it, the server's name kept for commands. A name that decodes to INBOX is
+/// another folder: the server's INBOX keeps its name and its role.
+#[test]
+fn folders_with_the_same_decoded_name_keep_paths_of_their_own() {
+    let server = b"* OK hi\r\n\
+* LIST (\\HasNoChildren) \"/\" \"R&-D\"\r\n\
+* LIST (\\HasNoChildren) \"/\" \"R&D\"\r\n\
+* LIST (\\HasNoChildren) \"/\" \"&AEk-NBOX\"\r\n\
+* LIST (\\HasNoChildren) \"/\" INBOX\r\n\
+M1 OK done\r\n";
+    let mut c = Client::from_stream(Script::new(server)).unwrap();
+    let folders = c.folders().unwrap();
+    let got: Vec<(&str, &str, FolderRole)> = folders.iter().map(|f| (f.path.as_str(), f.wire.as_str(), f.role)).collect();
+    assert_eq!(
+        got,
+        [
+            ("R&D", "R&-D", FolderRole::Other),
+            ("R&D (2)", "R&D", FolderRole::Other),
+            ("INBOX (2)", "&AEk-NBOX", FolderRole::Other),
+            ("INBOX", "INBOX", FolderRole::Inbox),
+        ]
+    );
+}
+
 /// A server that answers in its own language: a completion in words outside ASCII is the
 /// command done all the same, and what its codes say is read.
 #[test]

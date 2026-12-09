@@ -383,7 +383,7 @@ fn contacts_are_read() {
     assert_eq!((p.phones.as_slice(), p.organization.as_str(), p.job_title.as_str()), (&["+1 555 0100".to_string(), "+1 555 0101".to_string()][..], "Sound Lab", "Mixer"));
     assert_eq!(people[1].display(), "x@y.example");
     let seen = seen.join().unwrap();
-    assert!(seen[0].starts_with(&format!("GET /v1.0/me/contacts?$top=100&$select={CONTACT_FIELDS} ")), "{}", seen[0]);
+    assert!(seen[0].starts_with(&format!("GET /v1.0/me/contacts?$top=1000&$select={CONTACT_FIELDS} ")), "{}", seen[0]);
 }
 
 /// Graph's recurrence patterns as rules and back (MailCraft's cases, on MailALM's rules).

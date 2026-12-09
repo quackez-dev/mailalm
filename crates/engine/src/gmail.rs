@@ -74,8 +74,8 @@ const SYSTEM: [(&str, &str, FolderRole); 11] = [
 ];
 
 pub fn run(account: Account, start: Start) {
-    let Start { base, commands, events, wake, zones } = start;
-    let store = match Store::open(&base, account.id) {
+    let Start { base, gate, commands, events, wake, zones } = start;
+    let store = match Store::open_with(&base, account.id, gate) {
         Ok(s) => s,
         Err(e) => {
             let _ = events.send(Event::Error { account: account.id, text: format!("The cache of {} could not be opened: {e}", account.name) });
@@ -100,6 +100,8 @@ pub fn run(account: Account, start: Start) {
         stop: false,
         flushing: false,
         queued: Vec::new(),
+        serving: false,
+        stale: Vec::new(),
         details: HashMap::new(),
         pim: Memo::default(),
         since: None,
@@ -115,6 +117,16 @@ pub fn run(account: Account, start: Start) {
     let mut last_pim = Instant::now();
     let mut last_later = Instant::now();
     while !w.stop {
+        // The folders a message sent or a draft saved during the sync changed.
+        while let Some(path) = w.stale.pop() {
+            crate::mail_worker::MailWorker::refresh(&mut w, &path, &commands);
+            if w.stop {
+                break;
+            }
+        }
+        if w.stop {
+            break;
+        }
         let cmd = match w.queued.pop() {
             Some(c) => Ok(c),
             None => {
@@ -150,6 +162,9 @@ pub fn run(account: Account, start: Start) {
             later::tick(&mut w, &commands);
         }
     }
+    // What was asked and will not be done is answered: a message to send comes back.
+    let queued = std::mem::take(&mut w.queued);
+    crate::mail_worker::answer_unserved(&w, queued, &commands);
 }
 
 struct Gmail {
@@ -173,6 +188,11 @@ struct Gmail {
     stop: bool,
     flushing: bool,
     queued: Vec<Command>,
+    /// A sync is serving the user (`serve_waiting`, `serve_reads`): a folder to sync again waits
+    /// in `stale` for the end of the sync.
+    serving: bool,
+    /// Folders to sync once the sync under way is over ([`crate::mail_worker::sync_after`]).
+    stale: Vec<String>,
     /// The details of the messages read lately, by Gmail id: a message in several folders (the
     /// Inbox, its category, All Mail) is read once.
     details: HashMap<String, Summary>,
@@ -221,6 +241,36 @@ fn describe(e: &NetError) -> String {
 /// user's label. Sent, Drafts and Starred stay (a message is still sent, a draft, starred).
 fn removable(wire: &str) -> bool {
     wire == "INBOX" || wire.starts_with("CATEGORY_") || (!wire.is_empty() && !SYSTEM.iter().any(|(id, _, _)| *id == wire))
+}
+
+fn is_category(wire: &str) -> bool {
+    wire.starts_with("CATEGORY_")
+}
+
+/// The labels a move from the folder of label `from` to that of `to` takes off (Trash, Sent and
+/// Drafts aside): the one it leaves, if MailALM may take it off; out of the Inbox too to Spam
+/// ("Report spam"), and Spam's own from it. A category (Primary, Social…) is a view of the Inbox:
+/// a message moved from it to another folder leaves the Inbox (its category stays, as Gmail's
+/// own "Move to" does), and moved to another category changes category in the Inbox.
+fn labels_taken_off<'a>(from: &'a str, from_role: FolderRole, to: &str, to_role: FolderRole) -> Vec<&'a str> {
+    let mut remove: Vec<&str> = Vec::new();
+    if to_role == FolderRole::Junk {
+        remove.push("INBOX");
+    } else if from_role == FolderRole::Junk {
+        remove.push("SPAM");
+    }
+    let leaves = if is_category(from) && !is_category(to) {
+        // Moved to the Inbox itself: nothing to take off (the move adds INBOX, there already).
+        (to != "INBOX").then_some("INBOX")
+    } else {
+        removable(from).then_some(from)
+    };
+    if let Some(label) = leaves
+        && !remove.contains(&label)
+    {
+        remove.push(label);
+    }
+    remove
 }
 
 /// A path not yet taken: `path`, else `path (2)`, `path (3)`…
@@ -311,9 +361,14 @@ impl Gmail {
     /// During a long sync: what the user is waiting for is done now (see the IMAP worker).
     fn serve_waiting(&mut self, commands: &Receiver<Command>) -> bool {
         let mut served = false;
+        self.serving = true;
         while let Ok(c) = commands.try_recv() {
             served = true;
             match c {
+                // Sent, or the draft saved or deleted, now: never minutes behind a first sync.
+                Command::Send(message) => self.send_message(*message, commands),
+                Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
+                Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 // A calendar or task change goes into the cache now, to the server after.
                 Command::Pim(p) => {
                     if let Some(later) = pim_sync::take_local(self, p) {
@@ -329,11 +384,12 @@ impl Gmail {
                 Command::Apply(change) => self.apply_local(change),
                 Command::Stop => {
                     self.stop = true;
-                    return served;
+                    break;
                 }
                 other => self.queued.insert(0, other),
             }
         }
+        self.serving = false;
         served
     }
 
@@ -342,8 +398,13 @@ impl Gmail {
     /// or task change waits for the sync's end, so that it never meets the sync halfway. `true`
     /// when MailALM is closing.
     fn serve_reads(&mut self, commands: &Receiver<Command>) -> bool {
+        self.serving = true;
         while let Ok(c) = commands.try_recv() {
             match c {
+                // Mail, not the calendar: sent, or the draft saved or deleted, now.
+                Command::Send(message) => self.send_message(*message, commands),
+                Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
+                Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 Command::Open { folder, uid } => self.open(&folder, uid),
                 // A sender's photo: a read too.
                 Command::Pim(p @ crate::PimCommand::ContactPhoto { .. }) => pim_sync::handle(self, p),
@@ -355,11 +416,12 @@ impl Gmail {
                 Command::Apply(change) => self.apply_local(change),
                 Command::Stop => {
                     self.stop = true;
-                    return true;
+                    break;
                 }
                 other => self.queued.insert(0, other),
             }
         }
+        self.serving = false;
         self.stop
     }
 
@@ -441,9 +503,11 @@ impl Gmail {
         };
         match oauth::refresh(provider, &kept) {
             Ok(t) => {
+                // Not once the worker is stopped: its account may be removed, its sign-in
+                // forgotten.
                 if let Some(new) = t.refresh.as_deref()
                     && new != kept
-                    && let Err(e) = secrets::set_refresh_token(self.id, new)
+                    && let Some(Err(e)) = self.store.while_open(|| secrets::set_refresh_token(self.id, new))
                 {
                     self.error(e);
                 }
@@ -788,7 +852,7 @@ impl Gmail {
         let (dmarc_read, dmarc_version) = (state.dmarc_read, state.dmarc_version);
         // The history id is kept only once the folder is whole: else the next sync goes on.
         let delta = if complete { mark } else { None };
-        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta, dmarc_read, dmarc_version });
+        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta, dmarc_read, dmarc_version, resume: None });
         self.update_counts(&path, &summaries);
         if complete {
             self.prefetch(folder, &summaries, &ids, commands);
@@ -999,6 +1063,7 @@ impl Gmail {
     fn apply_local(&mut self, change: Change) {
         let path = change.folder().to_owned();
         let mut summaries = self.store.summaries(&path);
+        rules::note_returned(&self.store, self.folder_with_role(FolderRole::Inbox).as_ref(), &change, &summaries);
         local::apply_to(&mut summaries, &change);
         let gone = local::removed_by(&change);
         if !gone.is_empty() {
@@ -1008,9 +1073,7 @@ impl Gmail {
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path, summaries });
 
-        let mut pending = self.store.pending();
-        pending.push(change);
-        if let Err(e) = self.store.save_pending(&pending) {
+        if let Err(e) = self.store.push_pending(change) {
             self.error(format!("The change could not be kept for the server: {e}"));
         }
     }
@@ -1027,9 +1090,17 @@ impl Gmail {
     /// Sends the waiting changes, in order. A change Gmail refuses is dropped (and said); a
     /// network failure keeps it and the rest for next time.
     fn flush_pending_now(&mut self) {
-        let mut pending = self.store.pending();
-        while let Some(change) = pending.first().cloned() {
-            let path = change.folder().to_owned();
+        let mut pending = self.store.pending_entries();
+        while let Some(entry) = pending.first().cloned() {
+            let path = entry.change.folder().to_owned();
+            // Made before the folder's messages were numbered again: its numbers name others now.
+            if !local::same_numbering(&self.store, &entry) {
+                self.emit(Event::Notice { account: self.id, text: local::renumbered(&path) });
+                pending.remove(0);
+                let _ = self.store.save_pending(&pending);
+                continue;
+            }
+            let change = entry.change;
             let all = self.store.ids(&path);
             let uids: &[u32] = match &change {
                 Change::SetSeen { uids, .. } | Change::SetFlagged { uids, .. } | Change::Move { uids, .. } | Change::Delete { uids, .. } | Change::MarkJunk { uids, .. } => {
@@ -1050,6 +1121,9 @@ impl Gmail {
                 Err(e) if self.online() || matches!(e, NetError::Invalid(_)) => {
                     self.error(format!("Gmail refused a change in {path}: {}", describe(&e)));
                     pending.remove(0);
+                    // The cache shows the change made: the folder is listed again at its next
+                    // sync, even if nothing else changed in the mailbox.
+                    local::relist(&self.store, &path);
                 }
                 Err(_) => break,
             }
@@ -1091,16 +1165,7 @@ impl Gmail {
             self.call(|c| c.untrash(ids))?;
             return if add.is_empty() { Ok(()) } else { self.call(|c| c.modify(ids, &add, &[])) };
         }
-        let mut remove: Vec<&str> = Vec::new();
-        if to.role == FolderRole::Junk {
-            // As "Report spam": out of the Inbox too.
-            remove.push("INBOX");
-        } else if from.role == FolderRole::Junk {
-            remove.push("SPAM");
-        }
-        if removable(&from.wire) && !remove.contains(&from.wire.as_str()) {
-            remove.push(from.wire.as_str());
-        }
+        let remove = labels_taken_off(&from.wire, from.role, &to.wire, to.role);
         if add.is_empty() && remove.is_empty() {
             return Ok(());
         }
@@ -1193,8 +1258,7 @@ impl Gmail {
         self.emit(Event::Sent { account: self.id, subject: message.subject.clone() });
         // Gmail keeps the copy in Sent itself.
         if let Some(sent) = self.folder_with_role(FolderRole::Sent) {
-            let history = self.history();
-            self.sync_folder(&sent, history, false, commands);
+            crate::mail_worker::MailWorker::refresh(self, &sent.path, commands);
         }
         self.activity(None);
     }
@@ -1220,6 +1284,23 @@ mod tests {
         assert!(!removable("DRAFT"));
         assert!(!removable("STARRED"));
         assert!(!removable(""));
+    }
+
+    /// Moved or snoozed from a category, a message leaves the Inbox; between categories, it only
+    /// changes category.
+    #[test]
+    fn a_move_from_a_category_leaves_the_inbox() {
+        use FolderRole::{Archive, Inbox, Junk, Other};
+        let off = |from: &str, from_role, to: &str, to_role| labels_taken_off(from, from_role, to, to_role).join(",");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "Label_7", Other), "INBOX");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "", Archive), "INBOX");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "CATEGORY_UPDATES", Other), "CATEGORY_SOCIAL");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "INBOX", Inbox), "");
+        assert_eq!(off("CATEGORY_SOCIAL", Other, "SPAM", Junk), "INBOX");
+        assert_eq!(off("INBOX", Inbox, "Label_7", Other), "INBOX");
+        assert_eq!(off("Label_7", Other, "INBOX", Inbox), "Label_7");
+        assert_eq!(off("SPAM", Junk, "INBOX", Inbox), "SPAM");
+        assert_eq!(off("STARRED", Other, "Label_7", Other), "");
     }
 
     /// A quick check lists a folder again only when the history since its mark touched it.

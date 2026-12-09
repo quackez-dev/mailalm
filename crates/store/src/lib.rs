@@ -23,11 +23,14 @@
 //! the new one, never half of one. The cache is not encrypted (decision Q8): BitLocker and the
 //! Windows session protect it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
-use mailalm_model::later::Later;
+use mailalm_model::later::{Later, Mark};
 use mailalm_model::rules::Rule;
 use mailalm_model::{AccountId, Change, Folder, Summary};
 use serde::{Deserialize, Serialize};
@@ -55,6 +58,81 @@ pub struct FolderState {
     /// last reset for: older, its `Unknown` results are looked at again.
     #[serde(default)]
     pub dmarc_version: u32,
+    /// Outlook (Graph): a first pass of the folder cut short (`delta` is then `None`), to go on
+    /// from where it stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
+}
+
+/// Where a first pass of an Outlook folder stopped: its next page, and the messages it listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    /// The nextLink the pass was to ask for next.
+    pub link: String,
+    /// The numbers of the messages listed so far, as ranges (first, last): at the pass's end,
+    /// those it never listed are gone from the folder.
+    pub listed: Vec<(u32, u32)>,
+}
+
+impl Resume {
+    /// The most numbers a pass's ranges may hold (far more than a pass lists).
+    pub const MAX_LISTED: u64 = 2_000_000;
+
+    /// Numbers as ranges, in order.
+    pub fn ranges(numbers: &HashSet<u32>) -> Vec<(u32, u32)> {
+        let mut sorted: Vec<u32> = numbers.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for n in sorted {
+            match out.last_mut() {
+                Some((_, last)) if last.checked_add(1) == Some(n) => *last = n,
+                _ => out.push((n, n)),
+            }
+        }
+        out
+    }
+
+    /// The numbers listed so far; `None` when the ranges hold more than [`Resume::MAX_LISTED`]
+    /// (a damaged file: the pass starts over).
+    pub fn numbers(&self) -> Option<HashSet<u32>> {
+        let mut total: u64 = 0;
+        for (first, last) in &self.listed {
+            total += u64::from(last.checked_sub(*first)?) + 1;
+            if total > Self::MAX_LISTED {
+                return None;
+            }
+        }
+        Some(self.listed.iter().flat_map(|(first, last)| *first..=*last).collect())
+    }
+}
+
+/// A change waiting for the server, with the numbering of its folder when it was made: its
+/// UIDVALIDITY (IMAP), or the generation of an Outlook folder's numbers (a resync numbers its
+/// messages again from 1). A change made under another numbering names other messages: it is
+/// dropped, never sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    pub change: Change,
+    /// `None`: the folder had no state yet (or the change was kept before MailALM noted it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u32>,
+}
+
+/// An entry of `pending.json`: as written now, or a bare change as written before.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredPending {
+    Now(Pending),
+    Before(Change),
+}
+
+impl From<StoredPending> for Pending {
+    fn from(p: StoredPending) -> Self {
+        match p {
+            StoredPending::Now(p) => p,
+            StoredPending::Before(change) => Pending { change, generation: None },
+        }
+    }
 }
 
 /// Where MailALM's own rules stand in the Inbox: the newest message they have seen (its number).
@@ -64,24 +142,97 @@ pub struct RulesMark {
     /// The Inbox's path when it was set (another Inbox starts over).
     pub inbox: String,
     pub uid: u32,
+    /// Messages the user moved back into the Inbox (its new number comes with the next sync):
+    /// MailALM's rules leave them alone, they didn't arrive from the server. Forgotten once seen,
+    /// the oldest first past [`RulesMark::MAX_RETURNED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Mark>,
+}
+
+impl RulesMark {
+    pub const MAX_RETURNED: usize = 200;
+
+    /// Notes a message the user moved into the Inbox.
+    pub fn note_returned(&mut self, m: Mark) {
+        self.returned.retain(|x| *x != m);
+        self.returned.push(m);
+        if self.returned.len() > Self::MAX_RETURNED {
+            let extra = self.returned.len() - Self::MAX_RETURNED;
+            self.returned.drain(..extra);
+        }
+    }
+}
+
+/// Whether an account's cache may still be written: shared by the engine and the worker's
+/// [`Store`] (and its clones). Once [`CacheGate::close`] returned, no write is under way and none
+/// starts: a worker still ending (its account removed, or started again after a change) never
+/// writes over what comes after it, never makes a removed account's folder again.
+#[derive(Clone, Debug, Default)]
+pub struct CacheGate(Arc<RwLock<bool>>);
+
+impl CacheGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Closes the cache for good, once the writes under way are done.
+    pub fn close(&self) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds the gate open while the caller writes; an error when it is closed.
+    fn open(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
+        let guard = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if *guard {
+            return Err(io::Error::other("the account's cache is closed: its worker was stopped"));
+        }
+        Ok(guard)
+    }
 }
 
 /// One account's cache.
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    gate: CacheGate,
 }
 
 impl Store {
     /// Opens (and creates) the cache of an account under `base`.
     pub fn open(base: &Path, account: AccountId) -> io::Result<Self> {
+        Self::open_with(base, account, CacheGate::new())
+    }
+
+    /// Opens (and creates) the cache of an account under `base` for a worker the engine may stop:
+    /// once `gate` is closed, every write fails (reads go on).
+    pub fn open_with(base: &Path, account: AccountId, gate: CacheGate) -> io::Result<Self> {
         let root = base.join(account.0.to_string());
-        fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        {
+            let _open = gate.open()?;
+            fs::create_dir_all(&root)?;
+        }
+        Ok(Self { root, gate })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Whether the cache was closed (its worker stopped): nothing is written any more.
+    pub fn is_closed(&self) -> bool {
+        self.gate.is_closed()
+    }
+
+    /// Runs `write` (something kept elsewhere for the account, such as its sign-in) only while
+    /// the cache is open, holding it open meanwhile: `None` when it is closed. A worker stopped
+    /// for its account's removal never keeps a sign-in after the engine forgot it.
+    pub fn while_open<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let _open = self.gate.open().ok()?;
+        Some(write())
     }
 
     /// Removes the whole cache of an account (when the account is removed).
@@ -97,11 +248,13 @@ impl Store {
     }
 
     pub fn save_folders(&self, folders: &[Folder]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("folders.json"), &folders)
     }
 
     /// Removes the cache of folders the server no longer lists.
     pub fn forget_folders_except(&self, keep: &[Folder]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let keep: Vec<String> = keep.iter().map(|f| dir_name(&f.path)).collect();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -122,13 +275,23 @@ impl Store {
     }
 
     pub fn save_folder_state(&self, state: &FolderState) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(&state.path);
         fs::create_dir_all(&dir)?;
         write_json(&dir.join("state.json"), state)
     }
 
-    /// Forgets everything kept for a folder (its UIDVALIDITY changed: every UID is new).
+    /// Forgets everything kept for a folder (its UIDVALIDITY changed: every UID is new). The
+    /// Inbox's numbers start over: MailALM's rules start again from where it will stand (they
+    /// never take its old messages for new ones).
     pub fn clear_folder(&self, path: &str) -> io::Result<()> {
+        let _open = self.gate.open()?;
+        if self.rules_mark().is_some_and(|m| m.inbox == path) {
+            match fs::remove_file(self.root.join("rules-mark.json")) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
         match fs::remove_dir_all(self.folder_dir(path)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
@@ -141,6 +304,7 @@ impl Store {
     }
 
     pub fn save_summaries(&self, path: &str, summaries: &[Summary]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(path);
         fs::create_dir_all(&dir)?;
         write_json(&dir.join("index.json"), &summaries)
@@ -157,6 +321,7 @@ impl Store {
 
     /// Keeps a message and its text (for the search).
     pub fn save_message(&self, path: &str, uid: u32, raw: &[u8], text: &str) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(path);
         fs::create_dir_all(&dir)?;
         write_atomic(&dir.join(format!("{uid}.eml")), raw)?;
@@ -170,6 +335,7 @@ impl Store {
 
     /// Forgets messages (moved, deleted, or gone from the server).
     pub fn remove_messages(&self, path: &str, uids: &[u32]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(path);
         for uid in uids {
             for ext in ["eml", "txt"] {
@@ -188,6 +354,7 @@ impl Store {
     }
 
     pub fn save_ids(&self, path: &str, ids: &[(u32, String)]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         let dir = self.folder_dir(path);
         fs::create_dir_all(&dir)?;
         write_json(&dir.join("ids.json"), &ids)
@@ -237,11 +404,26 @@ impl Store {
 
     /// Changes waiting for the server, oldest first.
     pub fn pending(&self) -> Vec<Change> {
-        read_json(&self.root.join("pending.json")).unwrap_or_default()
+        self.pending_entries().into_iter().map(|p| p.change).collect()
     }
 
-    pub fn save_pending(&self, changes: &[Change]) -> io::Result<()> {
+    /// Changes waiting for the server with their folders' numbering, oldest first.
+    pub fn pending_entries(&self) -> Vec<Pending> {
+        read_json::<Vec<StoredPending>>(&self.root.join("pending.json")).unwrap_or_default().into_iter().map(Pending::from).collect()
+    }
+
+    pub fn save_pending(&self, changes: &[Pending]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("pending.json"), &changes)
+    }
+
+    /// Keeps a change for the server after the others, with its folder's numbering now
+    /// ([`FolderState::uidvalidity`]).
+    pub fn push_pending(&self, change: Change) -> io::Result<()> {
+        let generation = self.folder_state(change.folder()).map(|s| s.uidvalidity);
+        let mut pending = self.pending_entries();
+        pending.push(Pending { change, generation });
+        self.save_pending(&pending)
     }
 
     /// MailALM's own rules of the account, in the order they run.
@@ -250,6 +432,7 @@ impl Store {
     }
 
     pub fn save_rules(&self, rules: &[Rule]) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("rules.json"), &rules)
     }
 
@@ -259,6 +442,7 @@ impl Store {
     }
 
     pub fn save_rules_mark(&self, mark: &RulesMark) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("rules-mark.json"), mark)
     }
 
@@ -268,6 +452,7 @@ impl Store {
     }
 
     pub fn save_later(&self, later: &Later) -> io::Result<()> {
+        let _open = self.gate.open()?;
         write_json(&self.root.join("later.json"), later)
     }
 }
@@ -293,17 +478,75 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     write_atomic(path, &bytes)
 }
 
-/// Writes a file beside the target, flushes it to the disk, then renames it over the target.
+/// Writes a file beside the target, flushes it to the disk, then renames it over the target. The
+/// file beside has a name of its own for each write (the process and a counter): two writes of
+/// the same file at once never write into each other's.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     let tmp = PathBuf::from(tmp);
+    let written = write_then_rename(&tmp, path, bytes);
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn write_then_rename(tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::File::create(tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)
+    fs::rename(tmp, path)
+}
+
+/// The mark left beside an account's cache while it is being removed: a removal cut short (a file
+/// in use) is finished at the next start ([`finish_removals`]).
+fn removal_mark(base: &Path, account: AccountId) -> PathBuf {
+    base.join(format!("{}.removed", account.0))
+}
+
+/// Removes the whole cache of an account (its account removed). The engine stopped its worker
+/// first. A mark is left beside it until it is all gone, so that a removal that fails half way
+/// is finished later ([`finish_removals`]).
+pub fn remove_account(base: &Path, account: AccountId) -> io::Result<()> {
+    let root = base.join(account.0.to_string());
+    if !root.exists() {
+        return Ok(());
+    }
+    let mark = removal_mark(base, account);
+    write_atomic(&mark, b"")?;
+    match fs::remove_dir_all(&root) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    match fs::remove_file(&mark) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Finishes the removals cut short (see [`remove_account`]); before any worker starts. The
+/// accounts whose cache could still not be removed, with why.
+pub fn finish_removals(base: &Path) -> Vec<(AccountId, io::Error)> {
+    let Ok(entries) = fs::read_dir(base) else { return Vec::new() };
+    let mut failed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".removed").and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let account = AccountId(id);
+        let root = base.join(id.to_string());
+        let done = match fs::remove_dir_all(&root) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => fs::remove_file(entry.path()),
+        };
+        if let Err(e) = done {
+            failed.push((account, e));
+        }
+    }
+    failed
 }
 
 #[cfg(test)]
@@ -357,7 +600,7 @@ mod tests {
         s.remove_messages("Work/2026", &[7, 8]).expect("remove");
         assert!(!s.has_message("Work/2026", 7));
 
-        let state = FolderState { path: "Work/2026".into(), uidvalidity: 5, uidnext: 9, delta: Some("https://graph.example/delta".into()), dmarc_read: true, dmarc_version: 2 };
+        let state = FolderState { path: "Work/2026".into(), uidvalidity: 5, uidnext: 9, delta: Some("https://graph.example/delta".into()), dmarc_read: true, dmarc_version: 2, resume: None };
         s.save_ids("Work/2026", &[(1, "AAMk-1".into())]).expect("ids");
         assert_eq!(s.ids("Work/2026"), vec![(1, "AAMk-1".to_string())]);
         s.save_folder_state(&state).expect("state");
@@ -387,7 +630,7 @@ mod tests {
         let rule = Rule::new("News", Where::Local, vec![Condition::From(vec!["news@".into()])], vec![Action::MarkRead]);
         s.save_rules(std::slice::from_ref(&rule)).expect("rules");
         assert_eq!(s.rules(), vec![rule]);
-        let mark = RulesMark { inbox: "INBOX".into(), uid: 42 };
+        let mark = RulesMark { inbox: "INBOX".into(), uid: 42, returned: vec![Mark { message_id: "m@x".into(), ..Mark::default() }] };
         s.save_rules_mark(&mark).expect("mark");
         assert_eq!(s.rules_mark(), Some(mark));
         let mut later = Later::default();
@@ -434,8 +677,35 @@ mod tests {
             Change::SetSeen { folder: "INBOX".into(), uids: vec![1, 2], seen: true },
             Change::Move { folder: "INBOX".into(), uids: vec![2], to: "Archive".into() },
         ];
-        s.save_pending(&changes).expect("save");
+        for c in &changes {
+            s.push_pending(c.clone()).expect("push");
+        }
         assert_eq!(s.pending(), changes);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Each change keeps its folder's numbering; a file written before (bare changes) reads as
+    /// changes of no known numbering.
+    #[test]
+    fn pending_changes_keep_their_folders_numbering() {
+        let base = temp("pending-generation");
+        let s = Store::open(&base, AccountId(2)).expect("open");
+        s.save_folder_state(&FolderState { path: "INBOX".into(), uidvalidity: 77, uidnext: 5, ..FolderState::default() }).expect("state");
+        let seen = Change::SetSeen { folder: "INBOX".into(), uids: vec![3], seen: true };
+        let moved = Change::Move { folder: "Other".into(), uids: vec![1], to: "INBOX".into() };
+        s.push_pending(seen.clone()).expect("push");
+        s.push_pending(moved.clone()).expect("push");
+        assert_eq!(s.pending_entries(), vec![Pending { change: seen.clone(), generation: Some(77) }, Pending { change: moved.clone(), generation: None }]);
+        let before = serde_json::to_vec(&[seen.clone(), moved]).expect("json");
+        fs::write(s.root().join("pending.json"), before).expect("write");
+        assert_eq!(s.pending_entries().first(), Some(&Pending { change: seen, generation: None }));
+        assert_eq!(s.pending().len(), 2);
+        // The Inbox started over: so do the rules' mark, not another folder's.
+        s.save_rules_mark(&RulesMark { inbox: "INBOX".into(), uid: 42, returned: Vec::new() }).expect("mark");
+        s.clear_folder("Other").expect("clear");
+        assert!(s.rules_mark().is_some());
+        s.clear_folder("INBOX").expect("clear");
+        assert_eq!(s.rules_mark(), None);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -446,6 +716,67 @@ mod tests {
             assert!(d.starts_with("f-") && d.len() == 18 && d[2..].chars().all(|c| c.is_ascii_hexdigit()));
         }
         assert_ne!(dir_name("INBOX"), dir_name("Inbox"));
+    }
+
+    /// A closed cache refuses every write and makes no folder again; reads go on.
+    #[test]
+    fn a_closed_cache_writes_nothing() {
+        let base = temp("closed");
+        let gate = CacheGate::new();
+        let s = Store::open_with(&base, AccountId(6), gate.clone()).expect("open");
+        s.save_folders(&[folder("INBOX")]).expect("folders");
+        assert_eq!(s.while_open(|| 7), Some(7));
+        gate.close();
+        assert!(s.is_closed() && s.clone().is_closed());
+        assert!(s.save_summaries("INBOX", &[Summary::default()]).is_err());
+        assert!(s.save_message("Work", 1, b"raw", "text").is_err());
+        assert!(!s.root().join(dir_name("Work")).exists(), "no folder made");
+        assert!(s.save_pim_pending(&[]).is_err());
+        assert_eq!(s.while_open(|| 7), None);
+        assert_eq!(s.folders().len(), 1, "still read");
+        fs::remove_dir_all(s.root()).expect("removed");
+        assert!(Store::open_with(&base, AccountId(6), gate).is_err());
+        assert!(!base.join("6").exists(), "a closed cache is never made again");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A removed account's cache goes whole; a removal cut short is finished later. Every write
+    /// leaves only its file.
+    #[test]
+    fn a_removed_accounts_cache_goes() {
+        let base = temp("removed");
+        let s = Store::open(&base, AccountId(8)).expect("open");
+        s.save_folders(&[folder("INBOX")]).expect("folders");
+        s.save_folders(&[folder("INBOX"), folder("Sent")]).expect("again");
+        let names: Vec<String> = fs::read_dir(s.root()).expect("dir").flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["folders.json"], "nothing left beside it");
+        remove_account(&base, AccountId(8)).expect("remove");
+        assert!(!base.join("8").exists() && !removal_mark(&base, AccountId(8)).exists());
+        remove_account(&base, AccountId(8)).expect("already gone");
+        // A removal cut short: the mark is there, the cache too.
+        let s = Store::open(&base, AccountId(9)).expect("open");
+        s.save_folders(&[folder("INBOX")]).expect("folders");
+        fs::write(removal_mark(&base, AccountId(9)), b"").expect("mark");
+        let kept = Store::open(&base, AccountId(10)).expect("open");
+        assert!(finish_removals(&base).is_empty());
+        assert!(!base.join("9").exists() && !removal_mark(&base, AccountId(9)).exists());
+        assert!(kept.folders().is_empty());
+        assert!(base.join("10").exists(), "another account's cache stays");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A first pass cut short keeps the messages it listed as ranges; damaged ranges start it over.
+    #[test]
+    fn a_pass_cut_short_keeps_what_it_listed() {
+        let listed: HashSet<u32> = [1, 2, 3, 7, 9, 10, u32::MAX].into_iter().collect();
+        let r = Resume { link: "https://graph.example/next".into(), listed: Resume::ranges(&listed) };
+        assert_eq!(r.listed, vec![(1, 3), (7, 7), (9, 10), (u32::MAX, u32::MAX)]);
+        assert_eq!(r.numbers(), Some(listed));
+        assert_eq!(Resume { listed: vec![(5, 4)], ..r.clone() }.numbers(), None);
+        assert_eq!(Resume { listed: vec![(1, u32::MAX)], ..r.clone() }.numbers(), None);
+        let state = FolderState { path: "Inbox".into(), uidvalidity: 2, uidnext: 11, resume: Some(r), ..FolderState::default() };
+        let back: FolderState = serde_json::from_str(&serde_json::to_string(&state).expect("json")).expect("state");
+        assert_eq!(back, state);
     }
 
     #[test]

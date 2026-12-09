@@ -17,7 +17,7 @@ use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole,
 use mailalm_net::NetError;
 use mailalm_net::graph::{DeltaNext, GraphClient};
 use mailalm_net::oauth::{self, Provider, Tokens};
-use mailalm_store::{FolderState, Store};
+use mailalm_store::{FolderState, Resume, Store};
 
 use crate::ids::Ids;
 use crate::local::{self, sort_newest_first};
@@ -47,8 +47,8 @@ const MAX_PAGES: usize = 2_000;
 const MAX_REPAIR: usize = 200;
 
 pub fn run(account: Account, start: Start) {
-    let Start { base, commands, events, wake, zones } = start;
-    let store = match Store::open(&base, account.id) {
+    let Start { base, gate, commands, events, wake, zones } = start;
+    let store = match Store::open_with(&base, account.id, gate) {
         Ok(s) => s,
         Err(e) => {
             let _ = events.send(Event::Error { account: account.id, text: format!("The cache of {} could not be opened: {e}", account.name) });
@@ -72,6 +72,8 @@ pub fn run(account: Account, start: Start) {
         stop: false,
         flushing: false,
         queued: Vec::new(),
+        serving: false,
+        stale: Vec::new(),
         pim: Memo::default(),
     };
     w.show_cache();
@@ -85,6 +87,16 @@ pub fn run(account: Account, start: Start) {
     let mut last_pim = Instant::now();
     let mut last_later = Instant::now();
     while !w.stop {
+        // The folders a message sent or a draft saved during the sync changed.
+        while let Some(path) = w.stale.pop() {
+            crate::mail_worker::MailWorker::refresh(&mut w, &path, &commands);
+            if w.stop {
+                break;
+            }
+        }
+        if w.stop {
+            break;
+        }
         let cmd = match w.queued.pop() {
             Some(c) => Ok(c),
             None => {
@@ -120,6 +132,9 @@ pub fn run(account: Account, start: Start) {
             later::tick(&mut w, &commands);
         }
     }
+    // What was asked and will not be done is answered: a message to send comes back.
+    let queued = std::mem::take(&mut w.queued);
+    crate::mail_worker::answer_unserved(&w, queued, &commands);
 }
 
 struct Outlook {
@@ -141,6 +156,11 @@ struct Outlook {
     stop: bool,
     flushing: bool,
     queued: Vec<Command>,
+    /// A sync is serving the user (`serve_waiting`, `serve_reads`): a folder to sync again waits
+    /// in `stale` for the end of the sync.
+    serving: bool,
+    /// Folders to sync once the sync under way is over ([`crate::mail_worker::sync_after`]).
+    stale: Vec<String>,
     /// The calendars' and tasks' sync (`pim_sync`).
     pim: Memo,
 }
@@ -229,9 +249,14 @@ impl Outlook {
     /// During a long sync: what the user is waiting for is done now (see the IMAP worker).
     fn serve_waiting(&mut self, commands: &Receiver<Command>) -> bool {
         let mut served = false;
+        self.serving = true;
         while let Ok(c) = commands.try_recv() {
             served = true;
             match c {
+                // Sent, or the draft saved or deleted, now: never minutes behind a first sync.
+                Command::Send(message) => self.send_message(*message, commands),
+                Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
+                Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 // A calendar or task change goes into the cache now, to the server after.
                 Command::Pim(p) => {
                     if let Some(later) = pim_sync::take_local(self, p) {
@@ -247,11 +272,12 @@ impl Outlook {
                 Command::Apply(change) => self.apply_local(change),
                 Command::Stop => {
                     self.stop = true;
-                    return served;
+                    break;
                 }
                 other => self.queued.insert(0, other),
             }
         }
+        self.serving = false;
         served
     }
 
@@ -260,8 +286,13 @@ impl Outlook {
     /// or task change waits for the sync's end, so that it never meets the sync halfway. `true`
     /// when MailALM is closing.
     fn serve_reads(&mut self, commands: &Receiver<Command>) -> bool {
+        self.serving = true;
         while let Ok(c) = commands.try_recv() {
             match c {
+                // Mail, not the calendar: sent, or the draft saved or deleted, now.
+                Command::Send(message) => self.send_message(*message, commands),
+                Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
+                Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 Command::Open { folder, uid } => self.open(&folder, uid),
                 // A sender's photo: a read too.
                 Command::Pim(p @ crate::PimCommand::ContactPhoto { .. }) => pim_sync::handle(self, p),
@@ -273,11 +304,12 @@ impl Outlook {
                 Command::Apply(change) => self.apply_local(change),
                 Command::Stop => {
                     self.stop = true;
-                    return true;
+                    break;
                 }
                 other => self.queued.insert(0, other),
             }
         }
+        self.serving = false;
         self.stop
     }
 
@@ -349,9 +381,11 @@ impl Outlook {
         };
         match oauth::refresh(provider, &kept) {
             Ok(t) => {
+                // Not once the worker is stopped: its account may be removed, its sign-in
+                // forgotten.
                 if let Some(new) = t.refresh.as_deref()
                     && new != kept
-                    && let Err(e) = secrets::set_refresh_token(self.id, new)
+                    && let Some(Err(e)) = self.store.while_open(|| secrets::set_refresh_token(self.id, new))
                 {
                     self.error(e);
                 }
@@ -466,15 +500,25 @@ impl Outlook {
         // Newer DMARC rules: the unknown results are worked out again from the cache below.
         let outdated = local::dmarc_outdated(state.dmarc_version, &mut summaries);
         let mut ids = Ids::load(&self.store, &path, state.uidnext);
-        let mut link = state.delta.clone();
-        let mut full = link.is_none();
+        // The numbering's generation (kept as the state's UIDVALIDITY): a resync numbers the
+        // messages again from 1, under the next one, so that a change waiting with the old numbers
+        // is dropped, not sent to other messages.
+        let mut generation = state.uidvalidity.max(1);
+        let mut full = state.delta.is_none();
+        // A first pass cut short (stopped, an error, too many pages) goes on from its next page,
+        // with the messages it listed so far; not from the start every 30 seconds.
+        let resume = state.resume.as_ref().filter(|_| full).and_then(|r| Some((r.link.clone(), r.numbers()?)));
+        let mut resuming = resume.is_some();
+        let (mut link, mut listed): (Option<String>, HashSet<u32>) = match resume {
+            Some((next, listed)) => (Some(next), listed),
+            // A full pass lists every message: those it doesn't list are gone.
+            None => (state.delta.clone(), HashSet::new()),
+        };
         // Whether the delta brought nothing so far: no message, no other page.
         let mut quiet = !full;
         if full {
             self.activity(Some(format!("Syncing {}…", folder.name())));
         }
-        // A full pass lists every message: those it doesn't list are gone.
-        let mut listed: HashSet<u32> = HashSet::new();
         let mut restarted = false;
         let mut pages = 0;
         let done_link = loop {
@@ -487,10 +531,20 @@ impl Outlook {
             let from = link.clone();
             let page = match self.call(|c| c.delta(&wire, from.as_deref())) {
                 Ok(p) => p,
+                Err(NetError::Resync(_)) if resuming => {
+                    // The next page of the pass cut short is no longer there: the pass starts
+                    // again, the cache and its numbers kept.
+                    resuming = false;
+                    link = None;
+                    listed.clear();
+                    continue;
+                }
                 Err(NetError::Resync(_)) if !restarted => {
                     // Graph forgot where the last sync ended: start the folder over.
                     restarted = true;
                     let _ = self.store.clear_folder(&path);
+                    generation = generation.checked_add(1).unwrap_or(1);
+                    let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: generation, uidnext: 1, ..FolderState::default() });
                     summaries.clear();
                     ids = Ids::load(&self.store, &path, 1);
                     link = None;
@@ -503,10 +557,15 @@ impl Outlook {
                 Err(e) => {
                     if self.online() {
                         self.error(format!("{} could not be synced: {}", folder.name(), describe(&e)));
+                        // Graph refused the kept next page itself: the pass starts over next time.
+                        if resuming {
+                            link = None;
+                        }
                     }
                     break None;
                 }
             };
+            resuming = false;
             if quiet && (!page.changed.is_empty() || !page.removed.is_empty() || matches!(page.next, DeltaNext::More(_))) {
                 quiet = false;
                 self.activity(Some(format!("Syncing {}…", folder.name())));
@@ -542,6 +601,7 @@ impl Outlook {
                     if full && (pages <= 2 || pages % SAVE_EVERY_PAGES == 0) {
                         self.activity(Some(format!("Syncing {}… {} messages", folder.name(), summaries.len())));
                         self.save_folder(&path, &mut summaries, &ids);
+                        self.save_pass(&path, generation, ids.next, link.as_deref(), &listed);
                     }
                     if self.serve_waiting(commands) {
                         local::overlay_pending(&self.store, &path, &mut summaries);
@@ -586,10 +646,19 @@ impl Outlook {
         local::dmarc_from_cache(&self.store, &path, &mut summaries);
         self.save_folder(&path, &mut summaries, &ids);
         if let Some(d) = &done_link {
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: Some(d.clone()), dmarc_read: false, dmarc_version: DMARC_RULES });
+            let _ = self.store.save_folder_state(&FolderState {
+                path: path.clone(),
+                uidvalidity: generation,
+                uidnext: ids.next,
+                delta: Some(d.clone()),
+                dmarc_read: false,
+                dmarc_version: DMARC_RULES,
+                resume: None,
+            });
         } else if full {
-            // An unfinished first pass starts over next time; the numbers given so far are kept.
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES });
+            // An unfinished first pass goes on from its next page next time; the numbers given so
+            // far are kept.
+            self.save_pass(&path, generation, ids.next, link.as_deref(), &listed);
         }
         self.update_counts(&path, &summaries);
         if done_link.is_some() {
@@ -627,6 +696,14 @@ impl Outlook {
                 break;
             }
         }
+    }
+
+    /// Keeps where a first pass of a folder stands: `link`, its next page (`None`: none known,
+    /// it starts over), and the messages it listed so far.
+    fn save_pass(&self, path: &str, generation: u32, next: u32, link: Option<&str>, listed: &HashSet<u32>) {
+        let resume = link.map(|l| Resume { link: l.to_owned(), listed: Resume::ranges(listed) });
+        let state = FolderState { path: path.to_owned(), uidvalidity: generation, uidnext: next, dmarc_version: DMARC_RULES, resume, ..FolderState::default() };
+        let _ = self.store.save_folder_state(&state);
     }
 
     /// Saves and shows a folder's messages, with the changes still waiting for the server.
@@ -757,6 +834,7 @@ impl Outlook {
     fn apply_local(&mut self, change: Change) {
         let path = change.folder().to_owned();
         let mut summaries = self.store.summaries(&path);
+        rules::note_returned(&self.store, self.folder_with_role(FolderRole::Inbox).as_ref(), &change, &summaries);
         local::apply_to(&mut summaries, &change);
         let gone = local::removed_by(&change);
         if !gone.is_empty() {
@@ -766,9 +844,7 @@ impl Outlook {
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path, summaries });
 
-        let mut pending = self.store.pending();
-        pending.push(change);
-        if let Err(e) = self.store.save_pending(&pending) {
+        if let Err(e) = self.store.push_pending(change) {
             self.error(format!("The change could not be kept for the server: {e}"));
         }
     }
@@ -785,9 +861,17 @@ impl Outlook {
     /// Sends the waiting changes, in order. A change Graph refuses is dropped (and said); a
     /// network failure keeps it and the rest for next time.
     fn flush_pending_now(&mut self) {
-        let mut pending = self.store.pending();
-        while let Some(change) = pending.first().cloned() {
-            let path = change.folder().to_owned();
+        let mut pending = self.store.pending_entries();
+        while let Some(entry) = pending.first().cloned() {
+            let path = entry.change.folder().to_owned();
+            // Made before the folder's messages were numbered again: its numbers name others now.
+            if !local::same_numbering(&self.store, &entry) {
+                self.emit(Event::Notice { account: self.id, text: local::renumbered(&path) });
+                pending.remove(0);
+                let _ = self.store.save_pending(&pending);
+                continue;
+            }
+            let change = entry.change;
             let all = self.store.ids(&path);
             let uids: &[u32] = match &change {
                 Change::SetSeen { uids, .. } | Change::SetFlagged { uids, .. } | Change::Move { uids, .. } | Change::Delete { uids, .. } | Change::MarkJunk { uids, .. } => {
@@ -825,6 +909,10 @@ impl Outlook {
                 Err(e) if self.online() || matches!(e, NetError::Invalid(_)) => {
                     self.error(format!("Outlook refused a change in {path}: {}", describe(&e)));
                     pending.remove(0);
+                    // The cache shows the change made (a message taken out of the folder), and
+                    // the delta will never give it back: the folder is listed whole at its next
+                    // sync, as Outlook keeps it.
+                    local::relist(&self.store, &path);
                 }
                 Err(_) => break,
             }
@@ -864,7 +952,7 @@ impl Outlook {
         self.emit(Event::Sent { account: self.id, subject: message.subject.clone() });
         // Outlook keeps the copy in Sent Items itself.
         if let Some(sent) = self.folder_with_role(FolderRole::Sent) {
-            self.sync_folder(&sent, commands);
+            crate::mail_worker::MailWorker::refresh(self, &sent.path, commands);
         }
         self.activity(None);
     }

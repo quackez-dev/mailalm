@@ -2210,6 +2210,7 @@ dependencies = [
  "mailalm-net",
  "mailalm-safety",
  "mailalm-store",
+ "ring",
 ]
 
 [[package]]

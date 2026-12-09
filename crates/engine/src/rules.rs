@@ -4,11 +4,13 @@
 //!
 //! MailALM's own rules see only the Inbox's messages newer than the last they saw
 //! ([`RulesMark`]): the first run, and a new Inbox, start from where the Inbox is, so rules never
-//! sweep old mail by themselves. A message a snooze brought back is left alone.
+//! sweep old mail by themselves. A message a snooze brought back, or the user moved back into the
+//! Inbox, is left alone: they only see mail that arrived from the server.
 
-use mailalm_model::FolderRole;
+use mailalm_model::later::Mark;
 use mailalm_model::rules::{self, Condition, Host, LOCAL_PREFIX, Places, Rule, Where};
-use mailalm_store::RulesMark;
+use mailalm_model::{Change, Folder, FolderRole, Summary};
+use mailalm_store::{RulesMark, Store};
 
 use crate::mail_worker::{MailWorker, folder_with_role};
 use crate::pim_sync::random_hex;
@@ -164,14 +166,15 @@ pub(crate) fn run_new<W: MailWorker>(w: &mut W, inbox: &str) {
     let store = w.cache();
     let mut summaries = store.summaries(inbox);
     let top = summaries.iter().map(|s| s.uid).max().unwrap_or(0);
-    let since = match store.rules_mark() {
-        Some(m) if m.inbox == inbox && m.uid <= top => m.uid,
+    let mut mark = match store.rules_mark() {
+        Some(m) if m.inbox == inbox && m.uid <= top => m,
         // The first run, another Inbox, or its numbers started over: from here on.
         _ => {
-            let _ = store.save_rules_mark(&RulesMark { inbox: inbox.to_owned(), uid: top });
+            let _ = store.save_rules_mark(&RulesMark { inbox: inbox.to_owned(), uid: top, returned: Vec::new() });
             return;
         }
     };
+    let since = mark.uid;
     if top == since {
         return;
     }
@@ -180,6 +183,11 @@ pub(crate) fn run_new<W: MailWorker>(w: &mut W, inbox: &str) {
     let trash = folder_with_role(&*w, FolderRole::Trash).map(|f| f.path);
     let places = Places { inbox, trash: trash.as_deref() };
     summaries.retain(|s| s.uid > since && !later.was_woken(s));
+    // Moved back into the Inbox by the user: not new mail. Seen now, forgotten.
+    let returned = std::mem::take(&mut mark.returned);
+    let (back, new): (Vec<Summary>, Vec<Summary>) = summaries.into_iter().partition(|s| returned.iter().any(|m| m.is(s)));
+    summaries = new;
+    mark.returned = returned.into_iter().filter(|m| !back.iter().any(|s| m.is(s))).collect();
     summaries.sort_by_key(|s| s.uid);
     summaries.truncate(MAX_NEW);
     let needs_text = kept.iter().any(|r| r.conditions.iter().any(|c| matches!(c, Condition::Body(_) | Condition::Words(_))));
@@ -190,8 +198,31 @@ pub(crate) fn run_new<W: MailWorker>(w: &mut W, inbox: &str) {
             changes.extend(rules::changes_for(&kept, places, s, text.as_deref()));
         }
     }
-    let _ = store.save_rules_mark(&RulesMark { inbox: inbox.to_owned(), uid: top });
+    mark.uid = top;
+    let _ = store.save_rules_mark(&mark);
     for c in changes {
         w.change(c);
+    }
+}
+
+/// Before the user's change is made in the cache: the messages it moves into the Inbox (`inbox`,
+/// the account's) are noted for MailALM's rules, which leave them alone when they come in with
+/// their new number (see [`run_new`]). `summaries`: the change's folder, as the cache has it.
+pub(crate) fn note_returned(store: &Store, inbox: Option<&Folder>, change: &Change, summaries: &[Summary]) {
+    let Some(inbox) = inbox else { return };
+    let uids = match change {
+        Change::Move { uids, to, .. } if *to == inbox.path => uids,
+        Change::MarkJunk { uids, junk: false, folder } if *folder != inbox.path => uids,
+        _ => return,
+    };
+    // Before their first run, the rules take the whole Inbox as seen anyway.
+    let Some(mut mark) = store.rules_mark().filter(|m| m.inbox == inbox.path) else { return };
+    let mut noted = false;
+    for s in summaries.iter().filter(|s| uids.contains(&s.uid)) {
+        mark.note_returned(Mark::of(s));
+        noted = true;
+    }
+    if noted {
+        let _ = store.save_rules_mark(&mark);
     }
 }

@@ -17,6 +17,7 @@ use mailalm_net::{IdleEnd, ImapSession, Mailbox, NetError};
 use mailalm_store::{FolderState, Store};
 
 use crate::local::{self, sort_newest_first};
+use crate::mail_worker::{self, MailWorker};
 use crate::{Command, Event, Link, drafts, Start, Wake, Zones, find, later, rules, secrets, unsubscribe};
 
 mod features;
@@ -51,8 +52,8 @@ const PREFETCH_OTHER: usize = 20;
 const PREFETCH_MAX_SIZE: u32 = 2 * 1024 * 1024;
 
 pub fn run(account: Account, start: Start) {
-    let Start { base, commands, events, wake, zones } = start;
-    let store = match Store::open(&base, account.id) {
+    let Start { base, gate, commands, events, wake, zones } = start;
+    let store = match Store::open_with(&base, account.id, gate) {
         Ok(s) => s,
         Err(e) => {
             let _ = events.send(Event::Error { account: account.id, text: format!("The cache of {} could not be opened: {e}", account.name) });
@@ -76,6 +77,8 @@ pub fn run(account: Account, start: Start) {
         stop: false,
         flushing: false,
         queued: Vec::new(),
+        serving: false,
+        stale: Vec::new(),
     };
     w.show_cache();
     w.pim_show_cache();
@@ -84,6 +87,16 @@ pub fn run(account: Account, start: Start) {
     later::tick(&mut w, &commands);
     let mut clock = Clock::new(Instant::now());
     while !w.stop {
+        // The folders a message sent or a draft saved during the sync changed.
+        while let Some(path) = w.stale.pop() {
+            MailWorker::refresh(&mut w, &path, &commands);
+            if w.stop {
+                break;
+            }
+        }
+        if w.stop {
+            break;
+        }
         let got = match w.queued.pop() {
             Some(c) => Got::Command(c),
             None => w.wait(&commands, &mut clock),
@@ -99,6 +112,9 @@ pub fn run(account: Account, start: Start) {
             later::tick(&mut w, &commands);
         }
     }
+    // What was asked and will not be done is answered: a message to send comes back.
+    let queued = std::mem::take(&mut w.queued);
+    mail_worker::answer_unserved(&w, queued, &commands);
     if let Some(s) = w.session.take() {
         s.logout();
     }
@@ -220,6 +236,11 @@ struct Worker {
     /// Commands taken from the channel during a long sync, to run after it (the oldest last,
     /// taken first).
     queued: Vec<Command>,
+    /// A sync is serving the user ([`Worker::serve_waiting`]): a folder to sync again waits in
+    /// `stale` for the end of the sync.
+    serving: bool,
+    /// Folders to sync once the sync under way is over ([`mail_worker::sync_after`]).
+    stale: Vec<String>,
 }
 
 /// An error as the user reads it. Never contains a password: the network layer never puts one in.
@@ -297,12 +318,14 @@ impl Worker {
     }
 
     /// During a long sync: answers what the user is waiting for right away. Opening a message and
-    /// searching are done now; a change is made in the cache now and sent to the server after the
-    /// sync; the rest waits for the end of the sync. The sync selects its folder again by itself
-    /// (`in_folder`).
+    /// searching are done now; a message is sent and a draft saved or deleted now (never minutes
+    /// behind a first sync), the Sent or Drafts folder synced after the sync; a change is made in
+    /// the cache now and sent to the server after the sync; the rest waits for the end of the
+    /// sync. The sync selects its folder again by itself (`in_folder`).
     /// Returns whether anything was done (the sync then catches up with it).
     fn serve_waiting(&mut self, commands: &Receiver<Command>) -> bool {
         let mut served = false;
+        self.serving = true;
         while let Ok(c) = commands.try_recv() {
             served = true;
             match c {
@@ -312,13 +335,17 @@ impl Worker {
                 Command::Apply(change) => self.apply_local(change),
                 // The calendar and tasks are this computer's: done now.
                 Command::Pim(p) => self.pim(p),
+                Command::Send(message) => self.send_message(*message, commands),
+                Command::SaveDraft { compose, message, replace } => drafts::save(self, compose, &message, replace.as_deref(), commands),
+                Command::DeleteDraft(draft) => drafts::delete(self, &draft, commands),
                 Command::Stop => {
                     self.stop = true;
-                    return served;
+                    break;
                 }
                 other => self.queued.insert(0, other),
             }
         }
+        self.serving = false;
         served
     }
 
@@ -721,7 +748,7 @@ impl Worker {
         self.read_dmarc(&path, &mut summaries, commands);
         sort_newest_first(&mut summaries);
         let _ = self.store.save_summaries(&path, &summaries);
-        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: mailbox.uidvalidity, uidnext: mailbox.uidnext, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES });
+        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: mailbox.uidvalidity, uidnext: mailbox.uidnext, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES, resume: None });
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path.clone(), summaries: summaries.clone() });
 
@@ -884,6 +911,7 @@ impl Worker {
     fn apply_local(&mut self, change: Change) {
         let path = change.folder().to_owned();
         let mut summaries = self.store.summaries(&path);
+        rules::note_returned(&self.store, self.folder_with_role(FolderRole::Inbox).as_ref(), &change, &summaries);
         local::apply_to(&mut summaries, &change);
         let gone = local::removed_by(&change);
         if !gone.is_empty() {
@@ -893,9 +921,7 @@ impl Worker {
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path.clone(), summaries });
 
-        let mut pending = self.store.pending();
-        pending.push(change);
-        if let Err(e) = self.store.save_pending(&pending) {
+        if let Err(e) = self.store.push_pending(change) {
             self.error(format!("The change could not be kept for the server: {e}"));
         }
     }
@@ -912,9 +938,38 @@ impl Worker {
     }
 
     fn flush_pending_now(&mut self) {
-        let mut pending = self.store.pending();
-        while let Some(change) = pending.first().cloned() {
+        let mut pending = self.store.pending_entries();
+        // Each folder's UIDVALIDITY on the server, as selected for its first change.
+        let mut validity: HashMap<String, u32> = HashMap::new();
+        while let Some(entry) = pending.first().cloned() {
+            let change = entry.change;
             let path = change.folder().to_owned();
+            // Made when the folder's UIDs meant other messages (its UIDVALIDITY changed since):
+            // dropped, never sent to the messages that have those UIDs now.
+            if let Some(made) = entry.generation {
+                let now = match validity.get(&path) {
+                    Some(v) => *v,
+                    None => match self.select(&path) {
+                        Ok(m) => {
+                            validity.insert(path.clone(), m.uidvalidity);
+                            m.uidvalidity
+                        }
+                        Err(e) if self.session.is_some() => {
+                            self.error(format!("The server refused a change in {path}: {e}"));
+                            pending.remove(0);
+                            let _ = self.store.save_pending(&pending);
+                            continue;
+                        }
+                        Err(_) => break,
+                    },
+                };
+                if now != made {
+                    self.emit(Event::Notice { account: self.id, text: local::renumbered(&path) });
+                    pending.remove(0);
+                    let _ = self.store.save_pending(&pending);
+                    continue;
+                }
+            }
             let dest_wire = match &change {
                 Change::Move { to, .. } => Some(self.folder(to).map(|f| f.wire).unwrap_or_else(|| to.clone())),
                 // IMAP has no junk command: the messages are moved to Junk, or back to the Inbox.
@@ -991,7 +1046,7 @@ impl Worker {
                 None => Err("offline".to_owned()),
             };
             match kept {
-                Ok(()) => self.sync_folder(&sent, commands),
+                Ok(()) => MailWorker::refresh(self, &sent.path, commands),
                 Err(e) => self.error(format!("The message was sent, but no copy could be kept in {}: {e}", sent.name())),
             }
         }

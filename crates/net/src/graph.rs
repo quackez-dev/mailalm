@@ -43,8 +43,9 @@ const BUSY_ROUNDS: u32 = 4;
 const BUSY_WAIT_CAP: u64 = 20;
 /// The answers that mean "busy, try again after a while" (throttled, unavailable, timed out).
 const BUSY: [u16; 3] = [429, 503, 504];
-/// Pages followed for one listing.
-const MAX_PAGES: usize = 200;
+/// Pages followed for one listing: a listing longer than that is an error, never a list cut
+/// short without a word.
+const MAX_PAGES: usize = 1000;
 /// Folders listed at most, and how deep.
 const MAX_FOLDERS: usize = 5000;
 const MAX_DEPTH: usize = 32;
@@ -287,17 +288,27 @@ impl GraphClient {
     }
 
     /// The ids of the well-known folders, with their roles (one `$batch`); a folder the mailbox
-    /// doesn't have is left out.
+    /// doesn't have (404) is left out. Any other answer fails the whole listing (the folders known
+    /// before are kept): a list without its Inbox, Junk or Deleted Items is never given.
     fn roles(&mut self) -> Result<HashMap<String, FolderRole>> {
         let calls: Vec<Call> =
             ROLES.iter().map(|(name, _)| Call { method: "GET", url: format!("/me/mailFolders/{name}?$select=id"), body: None }).collect();
         let mut role_of = HashMap::new();
-        for ((_, role), (status, body)) in ROLES.iter().zip(self.batch(&calls)?) {
-            if status == 401 {
-                return Err(status_error(status, Some(&body)).err().unwrap_or_else(|| NetError::Auth("refused".into())));
-            }
-            if let Some(id) = body.get("id").and_then(Value::as_str).filter(|id| status == 200 && convert::id_ok(id)) {
-                role_of.insert(id.to_string(), *role);
+        for ((name, role), (status, body)) in ROLES.iter().zip(self.batch(&calls)?) {
+            match status {
+                200 => {
+                    if let Some(id) = body.get("id").and_then(Value::as_str).filter(|id| convert::id_ok(id)) {
+                        role_of.insert(id.to_string(), *role);
+                    }
+                }
+                404 => {}
+                _ => {
+                    let e = status_error(status, Some(&body)).err().unwrap_or_else(|| NetError::Protocol(format!("HTTP {status}")));
+                    return Err(match e {
+                        NetError::Auth(_) => self.hide(e),
+                        other => self.hide(NetError::Protocol(format!("the folder {name} could not be found: {other}"))),
+                    });
+                }
             }
         }
         Ok(role_of)
@@ -446,10 +457,13 @@ impl GraphClient {
         let req = Request::post(&format!("{}/me/sendMail", self.base), "text/plain", crate::base64::encode(raw).into_bytes(), MAX_JSON);
         // Throttled or unavailable: nothing was done, it can go again. Timed out at the gateway:
         // it may have gone.
+        // Failing at the gateway or inside Graph (500, 502) once the whole message went: it may
+        // have gone too.
         match self.exchange(req, "application/json", PREFER, &[429, 503], false) {
             Err(f) if f.sent => Err(NetError::Unconfirmed(self.hide(f.error).to_string())),
             Err(f) => Err(self.hide(f.error)),
             Ok(resp) if resp.status == 504 => Err(NetError::Unconfirmed("Microsoft Graph timed out (HTTP 504)".into())),
+            Ok(resp) if matches!(resp.status, 500 | 502) => Err(NetError::Unconfirmed(format!("Microsoft Graph failed (HTTP {})", resp.status))),
             Ok(resp) => check(&resp).map_err(|e| self.hide(e)),
         }
     }
@@ -558,29 +572,35 @@ impl GraphClient {
         Ok(out)
     }
 
-    /// Every item of a listing, following its nextLinks (to Graph only), at most `limit`.
+    /// Every item of a listing, following its nextLinks (to Graph only), at most `limit` (the
+    /// caller's cap, said where it is set). More pages than [`MAX_PAGES`] is an error.
     fn all(&mut self, first: &str, limit: usize) -> Result<Vec<Value>> {
         self.all_with(first, limit, PREFER)
     }
 
     /// [`GraphClient::all`], each page asked for with this `Prefer` header.
     fn all_with(&mut self, first: &str, limit: usize, prefer: &str) -> Result<Vec<Value>> {
+        self.pages(first, limit, prefer, MAX_PAGES)
+    }
+
+    /// [`GraphClient::all_with`], at most `max_pages` pages.
+    fn pages(&mut self, first: &str, limit: usize, prefer: &str, max_pages: usize) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         let mut url = first.to_string();
-        for _ in 0..MAX_PAGES {
+        for _ in 0..max_pages {
             let v = self.get_json_with(&url, prefer)?;
             let items = v.get("value").and_then(Value::as_array).ok_or_else(|| NetError::Protocol("a Graph listing without its list".into()))?;
             out.extend(items.iter().take(limit.saturating_sub(out.len())).cloned());
             if out.len() >= limit {
-                break;
+                return Ok(out);
             }
             match v.get("@odata.nextLink").and_then(Value::as_str) {
                 Some(next) if self.ours(next) => url = next.to_string(),
                 Some(_) => return Err(NetError::Protocol("a link that doesn't lead back to Microsoft Graph".into())),
-                None => break,
+                None => return Ok(out),
             }
         }
-        Ok(out)
+        Err(NetError::TooLarge(format!("a Microsoft Graph listing of more than {max_pages} pages")))
     }
 
     fn get_json(&mut self, url: &str) -> Result<Value> {

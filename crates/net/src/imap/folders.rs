@@ -52,8 +52,12 @@ impl<S: Read + Write> Client<S> {
                 flagged.insert(wire.clone());
             }
             let role = if inbox { FolderRole::Inbox } else { role.unwrap_or_else(|| FolderRole::from_name(&path, delimiter)) };
+            // CraftTools: only the server's INBOX is the Inbox; a name that decodes to "INBOX"
+            // (`&AEk-NBOX`) is another folder, and took the role from it when listed first (NET-4).
+            let role = if !inbox && role == FolderRole::Inbox { FolderRole::Other } else { role };
             out.push(Folder { path, wire, delimiter, role, total: 0, unread: 0 });
         }
+        unique_paths(&mut out);
         one_per_role(&mut out, &flagged);
         Ok(out)
     }
@@ -112,6 +116,27 @@ fn role_from_attribute(attr: &str) -> Option<FolderRole> {
         "junk" | "spam" => Some(FolderRole::Junk),
         "archive" | "all" => Some(FolderRole::Archive),
         _ => None,
+    }
+}
+
+/// CraftTools: each folder's path once (NET-4). Two server names can decode to the same path
+/// (`R&-D` and `R&D`, or a run that doesn't decode): the cache, kept by path, was shared by both
+/// folders, and reading one undid the other at every pass. The second is shown as `R&D (2)`, a
+/// third `R&D (3)`…; INBOX keeps its name. Commands still use the server's name (`wire`).
+fn unique_paths(folders: &mut [Folder]) {
+    let mut taken: HashSet<String> = HashSet::new();
+    for inbox in [true, false] {
+        for f in folders.iter_mut().filter(|f| f.wire.eq_ignore_ascii_case("INBOX") == inbox) {
+            if taken.insert(f.path.clone()) {
+                continue;
+            }
+            let mut n = 2u32;
+            while taken.contains(&format!("{} ({n})", f.path)) {
+                n = n.saturating_add(1);
+            }
+            f.path = format!("{} ({n})", f.path);
+            taken.insert(f.path.clone());
+        }
     }
 }
 

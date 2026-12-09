@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use mailalm_mime::{AttachmentData, HtmlBody, Outgoing, OutgoingAttachment, Parsed};
 use mailalm_model::pim::ical::{Invitation, Method};
@@ -39,6 +40,7 @@ use mailalm_model::later::{FollowUp, Mark, Snoozed};
 use mailalm_model::rules::{Rule, Where};
 use mailalm_model::{Account, AccountId, Change, Folder, FolderScope, Provider, Summary};
 use mailalm_safety::Report;
+use mailalm_store::CacheGate;
 
 pub mod agenda;
 mod find;
@@ -400,6 +402,37 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 struct WorkerHandle {
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
+    /// Closed once the worker is stopped and ended (or given up on): its cache takes no write
+    /// from it after that.
+    gate: CacheGate,
+}
+
+/// A worker told to stop, maybe still ending what it was doing.
+struct Stopping {
+    thread: Option<JoinHandle<()>>,
+    gate: CacheGate,
+}
+
+/// How long a stopped worker is waited for (it ends its network call, then saves) before its
+/// cache is closed to it all the same: before its account's secrets and cache are forgotten, and
+/// before the worker started again in its place uses the cache.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
+impl Stopping {
+    /// Waits for the worker to end, [`STOP_WAIT`] at most, then closes its cache: from then on it
+    /// writes nothing, whether it ended or not.
+    fn finish(self) {
+        if let Some(thread) = self.thread {
+            let until = Instant::now().checked_add(STOP_WAIT);
+            while !thread.is_finished() && until.is_some_and(|u| Instant::now() < u) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+        self.gate.close();
+    }
 }
 
 /// The workers of every account.
@@ -415,6 +448,8 @@ pub struct Engine {
 /// What a worker is started with besides its account.
 pub(crate) struct Start {
     pub(crate) base: PathBuf,
+    /// What closes the worker's cache when it is stopped ([`mailalm_store::Store::open_with`]).
+    pub(crate) gate: CacheGate,
     pub(crate) commands: Receiver<Command>,
     pub(crate) events: Sender<Event>,
     pub(crate) wake: Wake,
@@ -426,37 +461,63 @@ impl Engine {
     /// events are read and written with.
     pub fn new(base: PathBuf, wake: Wake, zones: Zones) -> Self {
         let (events_tx, events) = mpsc::channel();
+        // The removals of accounts' caches cut short last time (a file in use) are finished
+        // before any worker starts.
+        for (account, e) in mailalm_store::finish_removals(&base) {
+            log::warn!("the cache of removed account {} could still not be removed: {e}", account.0);
+        }
         Self { base, events_tx, events, wake, zones, workers: HashMap::new() }
     }
 
-    /// Starts an account's worker: IMAP, Outlook (Microsoft Graph) or Gmail (its API).
+    /// Starts an account's worker: IMAP, Outlook (Microsoft Graph) or Gmail (its API). A worker
+    /// the account had (its settings were changed) is stopped; the new one waits for it to end
+    /// before it uses the cache, so that two never write it at once.
     pub fn start(&mut self, account: Account) {
-        self.stop(account.id);
+        let before = self.halt(account.id);
         let (tx, rx) = mpsc::channel();
-        let start = Start { base: self.base.clone(), commands: rx, events: self.events_tx.clone(), wake: Arc::clone(&self.wake), zones: Arc::clone(&self.zones) };
+        let gate = CacheGate::new();
+        let start = Start {
+            base: self.base.clone(),
+            gate: gate.clone(),
+            commands: rx,
+            events: self.events_tx.clone(),
+            wake: Arc::clone(&self.wake),
+            zones: Arc::clone(&self.zones),
+        };
         let id = account.id;
         let provider = account.provider;
         let thread = std::thread::Builder::new()
             .name(format!("mailalm-account-{}", id.0))
-            .spawn(move || match provider {
-                Provider::Outlook => outlook::run(account, start),
-                Provider::Gmail => gmail::run(account, start),
-                _ => worker::run(account, start),
+            .spawn(move || {
+                if let Some(before) = before {
+                    before.finish();
+                }
+                match provider {
+                    Provider::Outlook => outlook::run(account, start),
+                    Provider::Gmail => gmail::run(account, start),
+                    _ => worker::run(account, start),
+                }
             })
             .ok();
         if thread.is_none() {
             let _ = self.events_tx.send(Event::Error { account: id, text: "The account's worker could not be started.".to_owned() });
         }
-        self.workers.insert(id, WorkerHandle { commands: tx, thread });
+        self.workers.insert(id, WorkerHandle { commands: tx, thread, gate });
     }
 
-    /// Stops an account's worker (it finishes what it is doing first).
+    /// Tells an account's worker to stop: it answers what it will not do, ends what it is doing
+    /// and saves, then ends. What [`Stopping::finish`] waits for.
+    fn halt(&mut self, id: AccountId) -> Option<Stopping> {
+        let mut w = self.workers.remove(&id)?;
+        let _ = w.commands.send(Command::Stop);
+        Some(Stopping { thread: w.thread.take(), gate: w.gate })
+    }
+
+    /// Stops an account's worker (it finishes what it is doing first). Not waited for here: a
+    /// worker in the middle of a network call ends on its own; a worker started again for the
+    /// account waits for it.
     pub fn stop(&mut self, id: AccountId) {
-        if let Some(mut w) = self.workers.remove(&id) {
-            let _ = w.commands.send(Command::Stop);
-            // Not joined: a worker in the middle of a network call ends on its own.
-            drop(w.thread.take());
-        }
+        drop(self.halt(id));
     }
 
     pub fn is_running(&self, id: AccountId) -> bool {
@@ -473,16 +534,25 @@ impl Engine {
         self.events.try_iter().collect()
     }
 
-    /// Removes an account: stops its worker, forgets its password or sign-in and, if asked, its
-    /// cache.
+    /// Removes an account: stops its worker (waited for a few seconds, its cache closed to it
+    /// after that), forgets its password or sign-in and, if asked, its cache, even if the secrets
+    /// could not be forgotten. A cache that could not be removed whole is finished at the next
+    /// start.
     pub fn remove(&mut self, id: AccountId, forget_cache: bool) -> Result<(), String> {
-        self.stop(id);
-        secrets::forget(id)?;
-        if forget_cache {
-            let store = mailalm_store::Store::open(&self.base, id).map_err(|e| format!("The account's cache could not be opened: {e}"))?;
-            store.delete_all().map_err(|e| format!("The account's cache could not be removed: {e}"))?;
+        if let Some(stopping) = self.halt(id) {
+            stopping.finish();
         }
-        Ok(())
+        let forgotten = secrets::forget(id);
+        let erased = if forget_cache {
+            mailalm_store::remove_account(&self.base, id).map_err(|e| format!("The account's cache could not be removed: {e}"))
+        } else {
+            Ok(())
+        };
+        match (forgotten, erased) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(a), Err(b)) => Err(format!("{a} {b}")),
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        }
     }
 }
 

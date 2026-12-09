@@ -195,6 +195,30 @@ fn own_rules_run_on_new_inbox_mail_only() {
     assert_eq!(f.changes.len(), 2);
 }
 
+/// A message the user moves back into the Inbox (it comes with a new number) is not new mail:
+/// MailALM's rules leave it alone, and forget it once seen.
+#[test]
+fn own_rules_leave_a_message_moved_back_alone() {
+    let mut f = Fake::new("rules-returned");
+    f.store.save_rules(&[news_rule()]).expect("rules");
+    rules::run_new(&mut f, "INBOX");
+    f.put("News", msg(5, "news@shop.example", "Sale", "n5"));
+    let inbox = folder("INBOX", FolderRole::Inbox);
+    let back = Change::Move { folder: "News".into(), uids: vec![5], to: "INBOX".into() };
+    rules::note_returned(&f.store, Some(&inbox), &back, &f.store.summaries("News"));
+    assert_eq!(f.store.rules_mark().map(|m| m.returned.len()), Some(1));
+    // A change that doesn't move into the Inbox notes nothing.
+    let read = Change::SetSeen { folder: "News".into(), uids: vec![5], seen: true };
+    rules::note_returned(&f.store, Some(&inbox), &read, &f.store.summaries("News"));
+    f.change(back);
+    f.put("INBOX", Summary { flags: Flags::default(), ..msg(6, "news@shop.example", "New sale", "n6") });
+    rules::run_new(&mut f, "INBOX");
+    // Only the one that arrived from the server.
+    let moved: Vec<&Change> = f.changes.iter().filter(|c| matches!(c, Change::Move { folder, .. } if folder == "INBOX")).collect();
+    assert_eq!(moved, [&Change::Move { folder: "INBOX".into(), uids: vec![6], to: "News".into() }]);
+    assert_eq!(f.store.rules_mark().map(|m| m.returned.len()), Some(0), "seen, forgotten");
+}
+
 #[test]
 fn rules_are_listed_saved_deleted_and_previewed() {
     let mut f = Fake::new("rules-edit");
@@ -383,4 +407,24 @@ fn loops_wait_for_the_first_timer_due() {
     assert_eq!(wait_until_due(start, &[(start + secs(1), secs(30))]), secs(30));
     assert_eq!(wait_until_due(start, &[(start, secs(3600))]), MAX_WAIT);
     assert_eq!(wait_until_due(start, &[]), MAX_WAIT);
+}
+
+/// A worker stopping answers what it will not do, the oldest first: the message to send comes
+/// back whole, the draft's window and a tracked rule change hear of it; a sync needs no answer.
+#[test]
+fn a_stopping_worker_answers_what_it_will_not_do() {
+    let w = Fake::new("stopping");
+    let (tx, rx) = mpsc::channel::<Command>();
+    let message = mailalm_mime::Outgoing { from: Person { name: String::new(), address: "alex@example.com".into() }, subject: "Plan".into(), ..Default::default() };
+    // Queued behind a sync: the newest first, as the workers queue them.
+    let queued = vec![Command::SaveDraft { compose: 4, message: Box::new(message.clone()), replace: None }, Command::SyncAll, Command::Send(Box::new(message.clone()))];
+    tx.send(Command::Rules(RuleCommand::Tracked { ticket: 9, command: Box::new(RuleCommand::List) })).expect("send");
+    tx.send(Command::View("INBOX".into())).expect("send");
+    answer_unserved(&w, queued, &rx);
+    let told = w.told();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(matches!(&told[0], Event::SendFailed { message: m, text, .. } if **m == message && text.contains("not sent")));
+    assert!(matches!(&told[1], Event::Draft { compose: 4, result: Err(_), .. }));
+    assert!(matches!(&told[2], Event::RuleDone { ticket: 9, result: Err(_), .. }));
+    assert!(not_done(AccountId(1), Command::Open { folder: "INBOX".into(), uid: 1 }).is_none());
 }

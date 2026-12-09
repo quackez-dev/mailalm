@@ -459,7 +459,14 @@ fn ids_text_and_numbers() {
     }
     assert!(convert::filter_id_ok("ANe1Bmj=.x-_") && !convert::filter_id_ok("a b") && !convert::filter_id_ok("a/b"));
     assert!(convert::page_token_ok("0812/+=") && !convert::page_token_ok("") && !convert::page_token_ok("a b") && !convert::page_token_ok(&"a".repeat(1025)));
-    assert!(convert::address_ok("o'brien@x.example") && convert::address_ok("@domain.example"));
+    for good in ["zoe.park+news@x.example", "a_b-c@mail.x-y.example", "@domain.example"] {
+        assert!(convert::address_ok(good), "{good}");
+    }
+    // Nothing Gmail's search could read as more than one address: a wildcard, an operator, a
+    // negation, a quote, a space.
+    for bad in ["*@gmail.example", "a|b@x.example", "a%b@x.example", "a!b@x.example", "o'brien@x.example", "-a@x.example", "a@", "a@-x.example", "a@x.example OR b", "a@x*.example", "a@b@x.example", "zoé@x.example"] {
+        assert!(!convert::address_ok(bad), "{bad}");
+    }
     assert_eq!(convert::entities("&amp;amp; &#128512; &#x; &#1114112; a&b &AMP; &"), "&amp; \u{1f600} &#x; &#1114112; a&b &AMP; &");
     assert_eq!(convert::entities("&lt;&gt;&quot;&apos;&nbsp;&#39;&#X41;é&amp;"), "<>\"' 'Aé&");
     assert_eq!(convert::clean("  a\u{200f}b\u{0}c\u{1b}[31m  ", 100), "ab c [31m");
