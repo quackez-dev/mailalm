@@ -297,6 +297,36 @@ fn macros_archives_shortcuts_and_disk_images() {
 }
 
 #[test]
+fn outlooks_blocked_types_are_dangerous() {
+    let blocked = [
+        "one", "onepkg", "rdp", "diagcab", "diagcfg", "diagpkg", "appinstaller", "msu", "msh", "msh1", "msh2", "mshxml", "msh1xml", "msh2xml", "jnlp", "wsb", "vsto",
+        "pub", "mdb", "mde", "accdb", "accde", "accda", "accdr", "accdt", "ade", "adp", "mda", "mdt", "mam", "maf", "mag", "mar", "mas", "mat", "mav", "maw",
+        "mdz", "theme", "themepack", "deskthemepack", "shs", "shb", "xnk", "mcf", "prf", "pyz", "pyzw", "pyc", "pyo", "py", "pyw", "der", "cer", "crt", "cnt",
+        "grp", "hpj", "isp", "its", "jse", "ksh", "csh", "plg", "prg", "pst", "sldm", "xbap", "dqy", "rqy", "slk", "iqy", "webpnp", "wiz", "website", "url",
+        "lnk", "scf", "search-ms", "searchconnector-ms", "library-ms", "printerexport",
+    ];
+    for ext in blocked {
+        let name = format!("file.{ext}");
+        let r = report(&name, b"");
+        assert!(r.dangerous(), ".{ext}: {:?}", r.warnings);
+        assert_eq!(r.extension.as_deref(), Some(ext));
+    }
+    // A format of its own is not called a lie when its content is not text or a program.
+    let r = report("notebook.one", &[0xE4, 0x52, 0x5C, 0x7B, 0x8C, 0xD8, 0xA7, 0x4D]);
+    assert!(!r.warnings.iter().any(|w| matches!(w, Warning::ExtensionMismatch { .. })), "{:?}", r.warnings);
+    let r = report("update.msu", b"MSCF\0\0\0\0");
+    assert!(r.warnings.contains(&Warning::Program), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| matches!(w, Warning::ExtensionMismatch { .. })), "{:?}", r.warnings);
+    // In an archive, they are named.
+    let r = report("files.zip", &zip(&["notes.one", "readme.txt"]));
+    assert!(r.warnings.contains(&Warning::ArchiveHoldsPrograms(vec!["notes.one".into()])), "{:?}", r.warnings);
+    // The levels the user kept: disk images and encrypted archives stay cautions.
+    assert_eq!(Warning::DiskImage.severity(), Severity::Caution);
+    assert_eq!(Warning::Encrypted.severity(), Severity::Caution);
+    assert_eq!(Warning::MacrosUnchecked.severity(), Severity::Caution);
+}
+
+#[test]
 fn scripts_by_name_or_by_content() {
     let r = report("update.js", b"var x = 1;");
     assert!(r.warnings.iter().any(|w| matches!(w, Warning::Script(_))));

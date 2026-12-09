@@ -255,7 +255,7 @@ pub fn assess(input: &Input<'_>) -> Report {
         w.push(Warning::DiskImage);
     }
     if let Some(e) = &ext
-        && let Some(expected) = names::family_of_class(class)
+        && let Some(expected) = names::family_of_extension(e, class)
         && let Some(found) = real.family()
         && !names::families_agree(expected, found)
     {
