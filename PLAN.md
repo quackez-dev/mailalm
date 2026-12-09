@@ -160,7 +160,8 @@ Règles de reprise :
 - À l'envoi, l'expéditeur est toujours affiché en clair, avec sa couleur. Une réponse part du compte qui a reçu le
   message. Changer d'expéditeur demande une confirmation si le destinataire n'a jamais écrit à ce compte
   (« Send from another account? » : ancien et nouveau compte, le destinataire nommé ; « Garder » est le choix par
-  défaut).
+  défaut). « Jamais écrit » : aucun message de cette adresse dans le cache du compte, ni envoyé à elle (To, Cc) dans
+  ses Envoyés ; rien en cache compte comme jamais.
 - Un lien `mailto:` ou une réponse dans un courriel « On this PC » (importé) part du compte de travail ; dans la vue
   unifiée, le menu « New mail » s'ouvre pour choisir l'expéditeur (revue du 2026-12-09, UI-8).
 - **Supprimer un compte** liste d'abord ce qui attend encore dans ce compte (envois en délai d'annulation, envois
@@ -309,7 +310,9 @@ clic.
     reçoit une réponse d'échec.
   - **Fermer MailALM** alors qu'un message attend (délai d'annulation, fenêtre non enregistrée, brouillon en cours
     d'enregistrement) ouvre « Close MailALM? » : Revenir, Garder en brouillons et fermer, Envoyer maintenant et
-    fermer. Les envois différés sont gardés.
+    fermer. Les envois différés sont gardés. « Envoyer maintenant » n'envoie que les messages déjà en délai
+    d'annulation : une fenêtre jamais envoyée est gardée en brouillon. MailALM attend les réponses des serveurs ; un
+    échec, une fenêtre qui revient ou 130 s sans réponse le gardent ouvert.
 - Brouillons enregistrés sur le serveur du compte, un enregistrement à la fois par fenêtre ; sans réponse en 2 min,
   la fenêtre est prévenue.
 - Vérification avant l'envoi : expéditeur, destinataires externes, pièce jointe oubliée, Antidote (option).
@@ -519,7 +522,8 @@ clic.
     les messages (expéditeur, sujet, dossier, date, compte), l'invitation (titre, heure, organisateur, réponse),
     la règle (avant et après, avertissement si elle prendrait tout le courrier), le message auquel on répond. Une
     demande à la fois, avec le nombre de demandes en attente ; « Approuver » n'est actif qu'après 1 s. Ce qui
-    échouerait après l'accord est refusé avant de demander ;
+    échouerait après l'accord est refusé avant de demander. Le titre nomme le client MCP (`clientInfo` de
+    `initialize`, transmis par `mailalm-mcp`, nettoyé) ; ce nom n'est pas vérifiable, et l'infobulle le dit ;
   - `move_messages` refuse la Corbeille et les Indésirables : l'agent doit passer par `delete_messages` ou
     `block_sender`, qui demandent une confirmation ;
   - **tri assisté** (M2) : l'agent propose un classement (dossiers, catégories, à supprimer, à bloquer) ; MailALM
