@@ -122,6 +122,32 @@ fn what_graph_is_not_sent() {
 }
 
 #[test]
+fn a_whole_address_is_matched_exactly() {
+    let base = rule_of(&graph_rule(), &folders()).unwrap();
+    // Whole addresses: that sender, that recipient, not any address containing the text.
+    let exact = Rule {
+        conditions: vec![Condition::From(vec!["m@mail.example".into(), "info@bank.example".into()]), Condition::To(vec!["me@home.example".into()])],
+        ..base.clone()
+    };
+    let v = rule_json(&exact, &folders(), None).unwrap();
+    assert_eq!(
+        v["conditions"],
+        json!({
+            "fromAddresses": [{"emailAddress": {"address": "m@mail.example"}}, {"emailAddress": {"address": "info@bank.example"}}],
+            "sentToAddresses": [{"emailAddress": {"address": "me@home.example"}}],
+        })
+    );
+    // Read back as they were.
+    let mut again = v.clone();
+    again["id"] = json!("R5");
+    assert_eq!(rule_of(&again, &folders()).map(|r| r.conditions), Some(exact.conditions));
+    // A part of an address, or one word that isn't an address, stays a text search.
+    let partial = Rule { conditions: vec![Condition::From(vec!["m@mail.example".into(), "promo@".into()]), Condition::To(vec!["Zoe".into()])], ..base };
+    let v = rule_json(&partial, &folders(), None).unwrap();
+    assert_eq!(v["conditions"], json!({"senderContains": ["m@mail.example", "promo@"], "recipientContains": ["Zoe"]}));
+}
+
+#[test]
 fn rules_on_the_server() {
     let second = json!({"id": "R1", "displayName": "First", "sequence": 1, "conditions": {"subjectContains": ["x"]}, "actions": {"delete": true}});
     let made = json!({"id": "R9", "displayName": "Newsletters", "sequence": 3, "conditions": {"senderContains": ["news@"]}, "actions": {"markAsRead": true}});

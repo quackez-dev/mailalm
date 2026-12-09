@@ -6,7 +6,9 @@
 //! other. A rule with something the model can't say (an exception, a copy, an importance, a
 //! redirection…) is read with that listed in `unsupported`, and only ever deleted. Graph's
 //! `fromAddresses` and `sentToAddresses` are read as "from" and "to" conditions on those
-//! addresses, written back as `senderContains` and `recipientContains`.
+//! addresses. A "from" or "to" condition whose words are all whole addresses is written as
+//! `fromAddresses` or `sentToAddresses` (that sender exactly), any other as `senderContains` or
+//! `recipientContains` (the text anywhere in the sender).
 //!
 //! Everything Graph sends is hostile input: ids checked, texts cleaned and capped, lists capped.
 
@@ -92,6 +94,16 @@ fn truth(v: &Value) -> bool {
     }
 }
 
+/// Whether every word of a "from" or "to" condition is a whole address (not `news@`, not a name).
+fn whole_addresses(words: &[String]) -> bool {
+    !words.is_empty() && words.iter().all(|w| mailalm_model::pim::address_ok(w))
+}
+
+/// Addresses as Graph's recipients (`[{"emailAddress": {"address"}}]`).
+fn recipients(addresses: &[String]) -> Value {
+    Value::Array(addresses.iter().map(|a| json!({"emailAddress": {"address": a}})).collect())
+}
+
 /// A Graph `messageRule` as MailALM's rule; `None` without a usable id.
 pub(super) fn rule_of(v: &Value, folders: &[Folder]) -> Option<Rule> {
     let id = v.get("id").and_then(Value::as_str).filter(|id| id_ok(id))?;
@@ -174,7 +186,11 @@ pub(super) fn rule_json(rule: &Rule, folders: &[Folder], sequence: Option<u64>) 
     let mut conditions = Map::new();
     for c in &rule.conditions {
         let (key, value) = match c {
+            // CraftTools: a whole address is matched exactly; as text, blocking `m@gmail.com`
+            // blocked `tom@gmail.com` too (API-1).
+            Condition::From(w) if whole_addresses(w) => ("fromAddresses", recipients(w)),
             Condition::From(w) => ("senderContains", json!(w)),
+            Condition::To(w) if whole_addresses(w) => ("sentToAddresses", recipients(w)),
             Condition::To(w) => ("recipientContains", json!(w)),
             Condition::Subject(w) => ("subjectContains", json!(w)),
             Condition::Body(w) => ("bodyContains", json!(w)),
