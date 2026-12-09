@@ -894,7 +894,17 @@ pub fn address_is_valid(a: &str) -> bool {
 
 /// Reads a list of recipients typed by the user: `Name <a@b.c>, d@e.f; …`.
 pub fn parse_recipients(input: &str) -> Result<Vec<Person>, String> {
-    let mut out = Vec::new();
+    let (people, bad) = parse_recipients_lenient(input);
+    match bad.first() {
+        Some(item) => Err(format!("\"{}\" is not an e-mail address.", item)),
+        None => Ok(people),
+    }
+}
+
+/// [`parse_recipients`] for a draft: the recipients that are addresses, and the items typed that
+/// are not (a name half typed in the field), in order.
+pub fn parse_recipients_lenient(input: &str) -> (Vec<Person>, Vec<String>) {
+    let (mut out, mut bad) = (Vec::new(), Vec::new());
     for item in split_recipients(input) {
         let item = item.trim();
         if item.is_empty() {
@@ -907,12 +917,13 @@ pub fn parse_recipients(input: &str) -> Result<Vec<Person>, String> {
             },
             _ => Person { name: String::new(), address: item.to_owned() },
         };
-        if !address_is_valid(&person.address) {
-            return Err(format!("\"{}\" is not an e-mail address.", item));
+        if address_is_valid(&person.address) {
+            out.push(person);
+        } else {
+            bad.push(item.to_owned());
         }
-        out.push(person);
     }
-    Ok(out)
+    (out, bad)
 }
 
 /// Splits on commas and semicolons outside quotes and angle brackets.

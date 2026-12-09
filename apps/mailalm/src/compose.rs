@@ -161,6 +161,9 @@ pub struct Compose {
     notice: Option<String>,
     /// The user asked to discard a window with something in it.
     confirm_discard: bool,
+    /// The window was asked to close while the recipients hold something that isn't an address
+    /// (what, as shown): the question band is up; a second close goes on.
+    confirm_close: Option<String>,
     /// The text mentions an attachment and there is none: asked before sending.
     confirm_no_attachment: Option<When>,
     /// The band about a forgotten attachment was answered "Ignore": not said or asked again.
@@ -259,6 +262,7 @@ impl Compose {
             error,
             notice: None,
             confirm_discard: false,
+            confirm_close: None,
             confirm_no_attachment: None,
             attachment_ignored: false,
             mention: None,
@@ -347,11 +351,13 @@ impl Compose {
         self.touched || self.editor_revision() != self.revision
     }
 
-    /// The message as written. `draft`: it may have no recipient yet.
+    /// The message as written. `draft`: it may have no recipient yet, and what is typed in the
+    /// recipients that isn't an address ([`Compose::not_addresses`]) is left out of it.
     fn outgoing(&self, draft: bool) -> Result<Outgoing, String> {
-        let to = parse_recipients(&self.to)?;
-        let cc = parse_recipients(&self.cc)?;
-        let bcc = parse_recipients(&self.bcc)?;
+        let parse = |field: &str| if draft { Ok(mailalm_mime::parse_recipients_lenient(field).0) } else { parse_recipients(field) };
+        let to = parse(&self.to)?;
+        let cc = parse(&self.cc)?;
+        let bcc = parse(&self.bcc)?;
         if !draft && to.is_empty() && cc.is_empty() && bcc.is_empty() {
             return Err(tr("Add at least one recipient.").to_owned());
         }
@@ -372,6 +378,12 @@ impl Compose {
             calendar: None,
             html,
         })
+    }
+
+    /// What is typed in the recipients that isn't an address (`joce`, a name half typed): a
+    /// draft is kept without it.
+    fn not_addresses(&self) -> Vec<String> {
+        [&self.to, &self.cc, &self.bcc].iter().flat_map(|f| mailalm_mime::parse_recipients_lenient(f).1).collect()
     }
 
     /// What counts against the account's limit, and the limit.
@@ -617,14 +629,21 @@ impl Compose {
                 if !self.has_content() {
                     return ComposeAction::Discard;
                 }
-                match self.outgoing(true) {
-                    Ok(o) => {
-                        self.closing = true;
-                        return ComposeAction::Close(Box::new(o));
-                    }
-                    Err(e) => {
-                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                        self.error = Some(trf!("The draft could not be kept: {error} Correct it, or Discard.", error = e));
+                // Something typed in the recipients that isn't an address: asked once (a second
+                // close goes on), the draft then kept without it.
+                if self.confirm_close.is_none() && !self.not_addresses().is_empty() {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    self.confirm_close = Some(self.not_addresses().join(", "));
+                } else {
+                    match self.outgoing(true) {
+                        Ok(o) => {
+                            self.closing = true;
+                            return ComposeAction::Close(Box::new(o));
+                        }
+                        Err(e) => {
+                            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                            self.error = Some(trf!("The draft could not be kept: {error} Correct it, or Discard.", error = e));
+                        }
                     }
                 }
             }
@@ -733,7 +752,12 @@ impl Compose {
                     if save.on_hover_text(tr("Keep it in the account's Drafts folder on the server")).clicked() {
                         match self.outgoing(true) {
                             Ok(o) => {
-                                self.notice = Some(tr("Saving the draft…").to_owned());
+                                let left = self.not_addresses();
+                                self.notice = Some(if left.is_empty() {
+                                    tr("Saving the draft…").to_owned()
+                                } else {
+                                    trf!("Saving the draft without {items}: not an e-mail address.", items = left.join(", "))
+                                });
                                 *action = ComposeAction::SaveDraft(Box::new(o));
                             }
                             Err(e) => self.error = Some(trf!("The draft could not be kept: {error}", error = e)),
@@ -1121,6 +1145,28 @@ impl Compose {
             match answer {
                 Some(true) => *action = ComposeAction::Discard,
                 Some(false) => self.confirm_discard = false,
+                None => {}
+            }
+        }
+        if let Some(items) = self.confirm_close.clone() {
+            let mut answer: Option<bool> = None;
+            band(ui, t::warn_bg(), Some((Icon::Alert, warn)), |ui| {
+                band_text(ui, &trf!("{items}: not an e-mail address. Close and keep the draft without it?", items = items), warn);
+                if draw_button(ui, None, tr("Close"), false, &ButtonLook::outlined(warn)).clicked() {
+                    answer = Some(true);
+                }
+                if draw_button(ui, None, tr("Keep writing"), false, &ButtonLook::text(warn)).clicked() {
+                    answer = Some(false);
+                }
+            });
+            match answer {
+                Some(true) => {
+                    if let Ok(o) = self.outgoing(true) {
+                        self.closing = true;
+                        *action = ComposeAction::Close(Box::new(o));
+                    }
+                }
+                Some(false) => self.confirm_close = None,
                 None => {}
             }
         }
@@ -1751,6 +1797,12 @@ mod tests {
         assert!(c.outgoing(true).is_ok());
         let empty = Compose::new(4, AccountId(1), &Outgoing::default(), None, None, false);
         assert!(empty.outgoing(false).is_err() && empty.outgoing(true).is_ok(), "a draft needs no recipient");
+        // A name half typed: no message to send, a draft kept without it.
+        let mut half = Compose::new(5, AccountId(1), &Outgoing::default(), None, None, false);
+        half.to = "zoe@studio.example, joce".into();
+        assert!(half.outgoing(false).is_err());
+        assert_eq!(half.outgoing(true).map(|o| o.to.len()), Ok(1));
+        assert_eq!(half.not_addresses(), ["joce"]);
     }
 
     #[test]
