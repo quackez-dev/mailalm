@@ -6,6 +6,8 @@
 //! A provider that adds none (some IMAP providers) leaves the sender's own, if any, on top: the
 //! dialog says which server claims the results (`checked_by`) when the header names it.
 
+use crate::psl;
+
 /// The most of the header read.
 const MAX_HEADER: usize = 16 << 10;
 /// The deepest comment nesting followed.
@@ -169,13 +171,12 @@ pub enum SenderCheck {
 /// - **Unknown** otherwise: a pass for an unrelated domain, a failure for another domain,
 ///   nothing aligned.
 ///
-/// "Aligned" is DMARC's relaxed alignment, without a Public Suffix List: the two domains,
-/// lowercase and without a final dot, are equal, or one ends with `.` and the other; and the
-/// shorter must hold a dot and no empty label, so a bare `com` or `uk` never aligns anything.
-/// "A parent of" is the same, the reported domain being the shorter. Without a public suffix list,
-/// a pass for `co.uk` would align `a.co.uk` and `b.co.uk`: a theoretical gap, acceptable because
-/// the header read is the receiving provider's own (`mx.google.com`), which reports the domain it
-/// checked, not a value the sender chose.
+/// "Aligned" is DMARC's relaxed alignment (RFC 7489, section 3.1): the two domains have the same
+/// organizational domain, by the Public Suffix List ([`crate::psl`]), so `mail.bbc.co.uk` aligns
+/// with `bbc.co.uk` but `a.co.uk` never with `b.co.uk`, nor `shop1.myshopify.com` with
+/// `shop2.myshopify.com`; a public suffix (`com`, `co.uk`) aligns with nothing. "A parent of" is
+/// the From address's domain or a parent of it, in the same organization: a result reported for a
+/// public suffix is about nobody's domain.
 pub fn sender_dmarc(auth: &Authentication, from_address: &str) -> SenderCheck {
     if dmarc_alert(auth, from_address).is_some() {
         return SenderCheck::Failed;
@@ -202,22 +203,20 @@ fn from_domain(address: &str) -> String {
     address.trim().rsplit_once('@').map(|(_, d)| d.trim_end_matches('>').trim().trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default()
 }
 
-/// Whether `parent` is `child` or a parent domain of it (`example.com` of `news.example.com`).
-/// Compared lowercase, without a final dot. `parent` must hold a dot and no empty label: a bare
-/// suffix (`com`) is never anyone's domain.
+/// Whether `parent` is `child` or a parent domain of it (`example.com` of `news.example.com`),
+/// within the same organization (by the Public Suffix List): a public suffix (`com`, `co.uk`) is
+/// never anyone's domain. Compared lowercase, without a final dot.
 fn same_or_parent(parent: &str, child: &str) -> bool {
     let parent = parent.trim().trim_end_matches('.').to_ascii_lowercase();
     let child = child.trim().trim_end_matches('.').to_ascii_lowercase();
-    if !parent.contains('.') || parent.split('.').any(str::is_empty) {
-        return false;
-    }
-    child == parent || child.strip_suffix(parent.as_str()).is_some_and(|rest| rest.ends_with('.'))
+    let parent_of = child == parent || child.strip_suffix(parent.as_str()).is_some_and(|rest| rest.ends_with('.'));
+    parent_of && psl::same_organization(&parent, &child)
 }
 
-/// DMARC's relaxed alignment of two domains (see [`sender_dmarc`]): one is the other or a parent
-/// of it.
+/// DMARC's relaxed alignment of two domains (see [`sender_dmarc`]): the same organizational
+/// domain.
 fn aligned(a: &str, b: &str) -> bool {
-    same_or_parent(a, b) || same_or_parent(b, a)
+    psl::same_organization(a, b)
 }
 
 /// Reads the value of the message's first `Authentication-Results` header (`None`: it has none).

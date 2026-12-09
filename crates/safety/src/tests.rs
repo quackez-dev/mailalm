@@ -471,6 +471,15 @@ fn what_aligns_with_the_sender() {
     assert_eq!(check("mx; dkim=pass header.d=com", "a@com"), SenderCheck::Unknown);
     assert_eq!(check("mx; dmarc=fail header.from=com", "a@example.com"), SenderCheck::Unknown, "not this sender's failure");
 
+    // Alignment is by organizational domain, from the Public Suffix List (RFC 7489).
+    assert_eq!(check("mx; dkim=pass header.d=bbc.co.uk", "news@mail.bbc.co.uk"), SenderCheck::Passed);
+    assert_eq!(check("mx; dkim=pass header.d=a.co.uk", "x@b.co.uk"), SenderCheck::Unknown, "two organizations under co.uk");
+    assert_eq!(check("mx; dkim=pass header.d=co.uk", "x@b.co.uk"), SenderCheck::Unknown, "a public suffix");
+    assert_eq!(check("mx; spf=pass smtp.mailfrom=a@shop1.myshopify.com", "x@shop2.myshopify.com"), SenderCheck::Unknown, "two customers of one host");
+    assert_eq!(check("mx; dmarc=pass header.from=co.uk", "x@bank.co.uk"), SenderCheck::Unknown, "a pass for a public suffix");
+    assert_eq!(check("mx; dmarc=pass header.from=bank.co.uk", "x@mail.bank.co.uk"), SenderCheck::Passed);
+    assert_eq!(check("mx; dmarc=fail header.from=co.uk", "x@bank.co.uk"), SenderCheck::Unknown, "a failure for a public suffix");
+
     // Gmail's ARC comment alone never passes: anyone can seal an ARC claim.
     let arc = authentication(Some("mx.google.com; arc=pass (i=1 spf=pass spfdomain=example.com dkim=pass dkdomain=example.com dmarc=pass fromdomain=example.com)"));
     assert_eq!((arc.spf.verdict, arc.dkim.verdict, arc.dmarc.verdict), (Verdict::Missing, Verdict::Missing, Verdict::Missing));
