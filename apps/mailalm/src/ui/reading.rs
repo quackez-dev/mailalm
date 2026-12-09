@@ -5,7 +5,7 @@
 
 use egui::{Align, Color32, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui, Vec2, vec2};
 use mailalm_engine::{Command, UnsubscribeHow};
-use mailalm_mime::{AttachmentInfo, Outgoing, Unsubscribe};
+use mailalm_mime::{AttachmentInfo, Unsubscribe};
 use mailalm_model::{FolderRole, Person};
 use mailalm_safety::{Authentication, Verdict};
 
@@ -362,10 +362,12 @@ impl MailApp {
                 }
             }
             ViewAction::Write { to, subject, body } => {
-                let Some(account) = self.reading.as_ref().map(|r| r.key.account) else { return };
-                let me = self.me(account);
-                let o = Outgoing { from: me, to: vec![Person { name: String::new(), address: to }], subject, text: body, ..Outgoing::default() };
-                self.compose(account, o, None);
+                // From the account that received the message; mail kept on this PC has none.
+                let Some(received) = self.reading.as_ref().map(|r| r.key.account) else { return };
+                let pending = super::PendingWrite::Mailto { to: to.clone(), subject: subject.clone(), body: body.clone() };
+                if let Some(account) = self.sender_for(received, pending) {
+                    self.write_to(account, to, subject, body);
+                }
             }
             ViewAction::ApproveSender => {
                 let Some(sender) = self.reading.as_ref().and_then(|r| r.parsed.as_ref()).map(|p| p.from.address.clone()) else { return };

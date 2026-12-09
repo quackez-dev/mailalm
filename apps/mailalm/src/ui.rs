@@ -127,6 +127,15 @@ enum Row {
     Message { source: usize, pos: usize, no_reply: bool },
 }
 
+/// What to write once the user has chosen the account to send from (no default sender, PLAN
+/// 4.3): about mail kept on this PC, in the unified view.
+enum PendingWrite {
+    /// A `mailto:` link of the message read.
+    Mailto { to: String, subject: String, body: String },
+    /// An answer to, or a forward of, this message (still the one read).
+    Reply { key: MessageKey, all: bool, forward: bool },
+}
+
 /// What the list was built from: rebuilt when one of them changes.
 type ListKey = (View, u64, u64, usize, usize, listing::Filter, listing::Sort);
 
@@ -161,6 +170,10 @@ pub struct MailApp {
     create_menu: Option<Pos2>,
     /// The menu opened during this frame: the click that opened it must not close it.
     create_menu_just_opened: bool,
+    /// What the "New mail" menu was opened to write, once an account is chosen in it.
+    pending_write: Option<PendingWrite>,
+    /// Where the "New mail" button's menu opens (under the button, as it was last drawn).
+    new_mail_at: Pos2,
     search: String,
     search_state: Option<SearchState>,
     next_search: u64,
@@ -264,6 +277,8 @@ impl MailApp {
             sort: listing::Sort::default(),
             create_menu: None,
             create_menu_just_opened: false,
+            pending_write: None,
+            new_mail_at: pos2(16.0, 96.0),
             search: String::new(),
             search_state: None,
             next_search: 1,
@@ -730,22 +745,61 @@ impl MailApp {
             self.say(tr("Select a message first."));
             return;
         };
-        let Some(parsed) = &r.parsed else {
+        if r.parsed.is_none() {
             self.say(tr("The message is still loading."));
             return;
-        };
-        // Mail kept on this PC is answered from the focused account (or the first one).
-        let account = if r.key.account == LOCAL {
-            match self.ws.focused_account().or_else(|| self.ws.accounts().first()) {
-                Some(a) => a.id,
-                None => {
-                    self.say(tr("Add an account to answer from."));
-                    return;
+        }
+        let key = r.key.clone();
+        if let Some(account) = self.sender_for(key.account, PendingWrite::Reply { key: key.clone(), all, forward }) {
+            self.reply_from(account, all, forward);
+        }
+    }
+
+    /// The account to write from about a message `received` by an account: that account. Mail
+    /// kept on this PC is written from the focused account; in the unified view the user chooses
+    /// (no default sender, PLAN 4.3): the "New mail" menu opens, and `then` waits for the
+    /// account chosen in it.
+    fn sender_for(&mut self, received: AccountId, then: PendingWrite) -> Option<AccountId> {
+        if received != LOCAL {
+            return Some(received);
+        }
+        if let Some(a) = self.ws.focused_account() {
+            return Some(a.id);
+        }
+        if self.ws.accounts().is_empty() {
+            self.say(tr("Add an account to answer from."));
+            return None;
+        }
+        self.pending_write = Some(then);
+        self.open_create_menu(self.new_mail_at);
+        None
+    }
+
+    /// What waited for the account chosen in the "New mail" menu, written from `account`.
+    fn write_pending(&mut self, account: AccountId, pending: PendingWrite) {
+        match pending {
+            PendingWrite::Mailto { to, subject, body } => self.write_to(account, to, subject, body),
+            PendingWrite::Reply { key, all, forward } => {
+                if self.reading.as_ref().is_some_and(|r| r.key == key && r.parsed.is_some()) {
+                    self.reply_from(account, all, forward);
+                } else {
+                    self.say(tr("Select a message first."));
                 }
             }
-        } else {
-            r.key.account
-        };
+        }
+    }
+
+    /// A message to `to` (a `mailto:` link), from `account`.
+    fn write_to(&mut self, account: AccountId, to: String, subject: String, body: String) {
+        let me = self.me(account);
+        let o = Outgoing { from: me, to: vec![Person { name: String::new(), address: to }], subject, text: body, ..Outgoing::default() };
+        self.compose(account, o, None);
+    }
+
+    /// The answer to (or the forward of) the message read, from `account`.
+    fn reply_from(&mut self, account: AccountId, all: bool, forward: bool) {
+        let Some(r) = &self.reading else { return };
+        let Some(parsed) = &r.parsed else { return };
         let date = parsed.date.or_else(|| self.summary_of(&r.key).map(|s| s.date)).unwrap_or(0);
         let me = self.me(account);
         let long = time::long(date);
@@ -1233,6 +1287,7 @@ impl MailApp {
             None => main.on_hover_text(tr("New mail: choose the account to send from")),
         };
         let arrow = arrow.on_hover_text(tr("New mail from another account, event, meeting, task or contact"));
+        self.new_mail_at = main.rect.left_bottom();
         if main.clicked() {
             match action {
                 NewMail::From(id) => self.new_mail_from(id),
@@ -1251,8 +1306,14 @@ impl MailApp {
 
     /// The "New mail" menu: the account to write from, then the other things to create.
     fn create_menu(&mut self, ui: &mut Ui) {
-        let Some(anchor) = self.create_menu else { return };
+        let Some(anchor) = self.create_menu else {
+            // Closed without an account chosen: what it was opened to write is dropped.
+            self.pending_write = None;
+            return;
+        };
         let ctx = ui.ctx().clone();
+        // Opened to choose who writes a message (a mailto link, an answer): the accounts alone.
+        let choosing = self.pending_write.is_some();
         let focused = self.ws.focused_account().map(|a| a.id);
         let accounts: Vec<(AccountId, String, String, Color32)> =
             self.ws.accounts().iter().map(|a| (a.id, a.name.clone(), a.address.clone(), t::account(a.color))).collect();
@@ -1263,6 +1324,7 @@ impl MailApp {
         // The templates of the focused account, or of every account in the unified inbox.
         let templates: Vec<(AccountId, usize, String, String)> = accounts
             .iter()
+            .filter(|_| !choosing)
             .filter(|(id, ..)| focused.is_none_or(|f| f == *id))
             .flat_map(|(id, name, ..)| {
                 self.settings.writing(*id).map(|w| w.templates.iter().enumerate().map(|(i, tpl)| (*id, i, tpl.name.clone(), name.clone())).collect::<Vec<_>>()).unwrap_or_default()
@@ -1303,6 +1365,9 @@ impl MailApp {
                                 template = Some((*id, *i));
                             }
                         }
+                        if choosing {
+                            return;
+                        }
                         if templates.is_empty() && !accounts.is_empty() && menu_row(ui, None, tr("New mail from a template…"), "", "", false).clicked() {
                             chosen = Some(tr("No template yet: add them in Settings, Signatures, templates and quick replies.").to_owned());
                         }
@@ -1327,7 +1392,10 @@ impl MailApp {
             }
             self.create_menu = None;
         } else if let Some(id) = from {
-            self.new_mail_from(id);
+            match self.pending_write.take() {
+                Some(pending) => self.write_pending(id, pending),
+                None => self.new_mail_from(id),
+            }
             self.create_menu = None;
         } else if let Some((id, i)) = template {
             self.new_mail_from_template(id, i);
