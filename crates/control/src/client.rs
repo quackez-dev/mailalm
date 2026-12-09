@@ -1,5 +1,5 @@
 // Adapted from WordCraft (https://github.com/storytold/wordcraft), commit ca7f262a597c75da4a157b730c68aa2db8d12734, crates/mcp/src/backend.rs (Remote: the key looked up from the app's file, only a peer at 127.0.0.1, an unknown outcome never sent again). MIT OR Apache-2.0.
-// Changed: always 127.0.0.1 at the port from MailALM's control file (no address to give, no environment key, no lazy connection kept); a new connection and a fresh read of the file for every call; the key never sent: MailALM proves it holds it before the request goes, and the request carries the client's proof; nothing is ever sent twice; MailALM's request and answer format; errors say what to do when MailALM is not running or its MCP access is off.
+// Changed: always 127.0.0.1 at the port from MailALM's control file (no address to give, no environment key, no lazy connection kept); a new connection and a fresh read of the file for every call; the key never sent: MailALM proves it holds it before the request goes, and the request carries the client's proof; nothing is ever sent twice; MailALM's request and answer format, with the MCP client's name; errors say what to do when MailALM is not running or its MCP access is off.
 
 //! The client side, for `mailalm-mcp`: one call, one connection to `127.0.0.1` at the port in
 //! MailALM's control file, with its key (read again for every call, so a restart of MailALM,
@@ -116,12 +116,20 @@ impl Cancel {
 pub struct Client {
     dir: PathBuf,
     next_id: u64,
+    /// The MCP client's name, sent with every request for MailALM's confirmations.
+    name: String,
 }
 
 impl Client {
     /// A client for the MailALM whose files are in `dir`.
     pub fn new(dir: PathBuf) -> Client {
-        Client { dir, next_id: 1 }
+        Client { dir, next_id: 1, name: String::new() }
+    }
+
+    /// The name the MCP client gave itself (`clientInfo` of `initialize`): MailALM shows it in its
+    /// confirmations ([`crate::wire::client_name`] cleans it).
+    pub fn set_name(&mut self, name: &str) {
+        self.name = crate::wire::client_name(name);
     }
 
     /// A client for the MailALM of this user (`%LOCALAPPDATA%\MailALM`).
@@ -195,7 +203,7 @@ impl Client {
         let id = self.next_id;
         self.next_id = self.next_id.checked_add(1).unwrap_or(1);
         let proof = key.proof(Side::Client, &client, &server);
-        let request = RequestOut { proof: &proof, id, tool: tool.name(), args };
+        let request = RequestOut { proof: &proof, id, tool: tool.name(), args, client: &self.name };
         let mut line = serde_json::to_string(&request).map_err(|e| ClientError::BadAnswer(format!("the request could not be encoded: {e}")))?;
         line.push('\n');
 

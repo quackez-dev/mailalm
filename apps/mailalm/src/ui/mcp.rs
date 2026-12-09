@@ -5,15 +5,17 @@
 //! requests waiting are taken without blocking (`try_next`) and answered from
 //! [`crate::mcp::AppBackend`] (a long read, such as a search or a thread, on a thread of its
 //! own, answered at a later frame); a sensitive action waits for the user with exactly what will be
-//! done (approve or decline), and a triage proposal (M2) as a list with a box per line: in a card
-//! of the MCP page while it is shown, else in a dialog.
+//! done, read from MailALM's own data when its dialog first shows (`crate::mcp_confirm`: the
+//! messages as a table, the invitation, the rule before and after, the message and the one it
+//! answers), and a triage proposal (M2) as a list with a box per line: in a card of the MCP page
+//! while it is shown, else in a dialog.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use egui::{Align, Align2, Id, Layout, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
-use mailalm_control::types::{ProposeTriage, TriageAction};
+use egui::{Align, Align2, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui, pos2, vec2};
+use mailalm_control::types::{ProposeTriage, RuleChange, TriageAction};
 use mailalm_control::{Call, ControlServer, Deferred, Journal, Kind, PendingCall, Tool, ToolError};
 use mailalm_engine::RulesDone;
 use mailalm_model::{AccountId, Summary};
@@ -26,6 +28,7 @@ use crate::fonts;
 use crate::i18n::{tr, trf};
 use crate::icons::Icon;
 use crate::mcp::{AppBackend, MailSource, StoreSource, journal_line, tool_title, visible_to_mcp};
+use crate::mcp_confirm::{self as confirm, Body, Field, Row, RuleView, Side, Sources, Tone, View};
 use crate::settings::Settings;
 use crate::theme as t;
 use crate::time;
@@ -45,13 +48,26 @@ const PER_FRAME: usize = 16;
 /// Journal lines shown.
 const JOURNAL_SHOWN: usize = 200;
 
+/// A sensitive action or a triage waiting for the user.
+struct Waiting {
+    call: PendingCall,
+    /// Its number: the dialog knows by it when another request shows.
+    serial: u64,
+    /// What it does, read from MailALM's data when it first shows.
+    view: Option<View>,
+}
+
 /// The MCP access's state.
 #[derive(Default)]
 pub(in crate::ui) struct McpState {
     server: Option<ControlServer>,
     journal: Journal,
-    /// Sensitive actions and triages waiting for the user, oldest first.
-    pending: VecDeque<PendingCall>,
+    /// Sensitive actions and triages waiting for the user, oldest first; only the first shows.
+    pending: VecDeque<Waiting>,
+    /// The number of the last request put in `pending`.
+    last_serial: u64,
+    /// The triage whose lines `ticked` and `lines` are (its number).
+    triage_of: Option<u64>,
     /// The lines ticked of the triage shown (the first pending call).
     ticked: Vec<bool>,
     /// The lines of the triage shown, read from the cache once: the message, its actions, the
@@ -82,6 +98,187 @@ fn action_text(a: &TriageAction) -> String {
         TriageAction::Flag => tr("flag").to_owned(),
         TriageAction::Delete => tr("move to the Trash").to_owned(),
         TriageAction::BlockSender => tr("block the sender (Gmail filter)").to_owned(),
+    }
+}
+
+/// The icon of a request's title.
+fn tool_icon(tool: Tool) -> Icon {
+    match tool {
+        Tool::DeleteMessages => Icon::Trash,
+        Tool::SendMessage => Icon::Send,
+        Tool::BlockSender => Icon::Ban,
+        Tool::AnswerInvitation => Icon::Calendar,
+        Tool::ChangeRule => Icon::Rules,
+        Tool::ProposeTriage => Icon::Tag,
+        _ => Icon::Alert,
+    }
+}
+
+/// A request's title: its icon and what it asks. A client's name is its own claim: said on hover.
+fn request_header(ui: &mut Ui, icon: Icon, title: &str, named: bool) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+        crate::icons::paint(ui.painter(), r, icon, t::warn());
+        let response = ui.add(egui::Label::new(RichText::new(title).font(fonts::bold(17.0)).color(t::text())).wrap());
+        if named {
+            let _ = response.on_hover_text(tr("The name the MCP client gives itself: MailALM can't check it."));
+        }
+    });
+}
+
+/// Text in a box that scrolls (a message's text).
+fn text_box(ui: &mut Ui, text: &str, salt: &str) {
+    controls::inset(ui, |ui| {
+        ScrollArea::vertical().id_salt(salt).max_height(240.0).show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).monospace().color(t::muted())).wrap());
+        });
+    });
+}
+
+/// Refuse and Approve, on the right; what was clicked.
+fn approve_buttons(ui: &mut Ui, approve: &str) -> Option<Decision> {
+    let mut decision = None;
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if controls::primary(ui, approve).clicked() {
+                decision = Some(Decision::Approve(None));
+            }
+            if controls::secondary(ui, tr("Refuse")).clicked() {
+                decision = Some(Decision::Decline);
+            }
+        });
+    });
+    decision
+}
+
+/// The messages of a request: account colour, sender, subject, folder, date (the sender's
+/// address and the account on hover); then how many more, and how many are not in the cache.
+fn message_table(ui: &mut Ui, rows: &[Row], more: usize, unknown: usize) {
+    Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(10).inner_margin(Margin::symmetric(12, 4)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let width = ui.available_width();
+        let rest = (width - 24.0 - 70.0 - 30.0).max(150.0);
+        let from_x = 24.0;
+        let subject_x = from_x + rest * 1.1 / 3.5 + 10.0;
+        let folder_x = subject_x + rest * 1.6 / 3.5 + 10.0;
+        let date_x = folder_x + rest * 0.8 / 3.5 + 10.0;
+        let columns = [(from_x, subject_x), (subject_x, folder_x), (folder_x, date_x), (date_x, width + 10.0)];
+        let (head, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+        let p = ui.painter_at(head);
+        for (&(from, _), text) in columns.iter().zip([tr("From"), tr("Subject"), tr("Folder"), tr("Date")]) {
+            p.text(pos2(head.left() + from, head.center().y), Align2::LEFT_CENTER, text.to_uppercase(), fonts::semibold(11.0), t::faint());
+        }
+        controls::row_line(ui);
+        ScrollArea::vertical().id_salt("mailalm-mcp-rows").max_height(300.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, r) in rows.iter().enumerate() {
+                if i > 0 {
+                    controls::row_line(ui);
+                }
+                let (row, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+                let p = ui.painter_at(row);
+                let y = row.center().y;
+                let dot = Rect::from_center_size(pos2(row.left() + 5.0, y), vec2(10.0, 10.0));
+                p.rect_filled(dot, 3.0, r.account.color.map_or_else(t::faint, t::account));
+                let cell = |n: usize, text: &str, font: egui::FontId, color: egui::Color32| {
+                    let (from, to) = columns[n];
+                    let clip = Rect::from_min_max(pos2(row.left() + from, row.top()), pos2(row.left() + to - 10.0, row.bottom()));
+                    p.with_clip_rect(clip).text(pos2(row.left() + from, y), Align2::LEFT_CENTER, text, font, color);
+                };
+                let (from_color, subject_color) = if r.known { (t::text(), t::text()) } else { (t::warn(), t::faint()) };
+                cell(0, r.from.as_str(), fonts::regular(12.5), from_color);
+                cell(1, r.subject.as_str(), fonts::semibold(12.5), subject_color);
+                cell(2, r.folder.as_str(), fonts::regular(12.0), t::muted());
+                cell(3, r.date.as_str(), fonts::regular(12.0), t::muted());
+                let detail = if r.address.is_empty() {
+                    format!("{}\n{} · {}", r.subject, r.account.label, r.folder)
+                } else {
+                    format!("{} <{}>\n{}\n{} · {}", r.from, r.address, r.subject, r.account.label, r.folder)
+                };
+                let _ = response.on_hover_text(detail);
+            }
+        });
+    });
+    if more > 0 {
+        note(ui, &if more == 1 { tr("and 1 more message").to_owned() } else { trf!("and {count} more messages", count = more) });
+    }
+    if unknown > 0 {
+        let text = if unknown == 1 {
+            tr("1 of these messages is not in MailALM's cache: MailALM can't show what it is.").to_owned()
+        } else {
+            trf!("{count} of these messages are not in MailALM's cache: MailALM can't show what they are.", count = unknown)
+        };
+        ui.label(RichText::new(text).size(12.0).color(t::warn()));
+    }
+}
+
+/// A request's lines: what, and its value (an account with its colour).
+fn field_grid(ui: &mut Ui, fields: &[Field]) {
+    egui::Grid::new("mailalm-mcp-fields").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+        for f in fields {
+            ui.label(RichText::new(f.label).size(13.0).color(t::muted()));
+            ui.horizontal_wrapped(|ui| {
+                if let Some(c) = f.color {
+                    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    ui.painter().rect_filled(r, 3.0, t::account(c));
+                }
+                let (color, font) = match f.tone {
+                    Tone::Plain => (t::text(), fonts::regular(13.0)),
+                    Tone::Strong => (t::text(), fonts::semibold(13.0)),
+                    Tone::Ok => (t::ok(), fonts::semibold(13.0)),
+                    Tone::Warn => (t::warn(), fonts::semibold(13.0)),
+                    Tone::Danger => (t::danger(), fonts::bold(13.0)),
+                };
+                ui.add(egui::Label::new(RichText::new(&f.value).font(font).color(color)).wrap());
+            });
+            ui.end_row();
+        }
+    });
+}
+
+/// One side of a rule change, in a box (the side after it in the warning's colours).
+fn rule_side(ui: &mut Ui, title: &str, side: &Side, after: bool) {
+    let (fill, stroke, head) = if after { (t::warn_bg(), t::warn(), t::warn()) } else { (t::panel2(), t::line(), t::faint()) };
+    Frame::new().fill(fill).stroke(Stroke::new(1.0, stroke)).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(RichText::new(title.to_uppercase()).font(fonts::semibold(11.0)).color(head));
+        for line in &side.lines {
+            let text = RichText::new(line).size(13.0);
+            let text = if side.note { text.italics().color(t::muted()) } else { text.color(t::text()) };
+            ui.add(egui::Label::new(text).wrap());
+        }
+    });
+}
+
+/// A rule change: its name and account, before and after side by side, and a warning when it
+/// would catch every message.
+fn rule_change(ui: &mut Ui, r: &RuleView) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(&r.name).font(fonts::semibold(13.0)).color(t::text()));
+        ui.label(RichText::new("·").color(t::faint()));
+        if let Some(c) = r.account.color {
+            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+            ui.painter().rect_filled(dot, 3.0, t::account(c));
+        }
+        ui.label(RichText::new(&r.account.label).size(13.0).color(t::muted()));
+    });
+    let half = ((ui.available_width() - 10.0) / 2.0).max(120.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.vertical(|ui| {
+            ui.set_width(half);
+            rule_side(ui, tr("Before"), &r.before, false);
+        });
+        ui.vertical(|ui| {
+            ui.set_width(half);
+            rule_side(ui, tr("After"), &r.after, true);
+        });
+    });
+    if r.every_message {
+        ui.label(RichText::new(tr("This rule would match every incoming message.")).size(12.0).color(t::warn()));
     }
 }
 
@@ -164,8 +361,9 @@ impl MailApp {
     fn stop_mcp(&mut self) {
         self.mcp.ticked.clear();
         self.mcp.lines.clear();
-        for p in std::mem::take(&mut self.mcp.pending) {
-            p.withdraw(&mut self.mcp.journal);
+        self.mcp.triage_of = None;
+        for w in std::mem::take(&mut self.mcp.pending) {
+            w.call.withdraw(&mut self.mcp.journal);
         }
         for d in std::mem::take(&mut self.mcp.deferred) {
             d.abandon(&mut self.mcp.journal, "MCP access was turned off before the account answered");
@@ -188,8 +386,10 @@ impl MailApp {
         }
         for request in incoming {
             let waiting = self.with_backend(|backend, journal| mailalm_control::handle(backend, journal, request));
-            if let Some(p) = waiting {
-                self.mcp.pending.push_back(p);
+            // Behind the ones already waiting: a new request never takes the place of the one shown.
+            if let Some(call) = waiting {
+                self.mcp.last_serial += 1;
+                self.mcp.pending.push_back(Waiting { call, serial: self.mcp.last_serial, view: None });
             }
         }
         // Long reads done on their threads.
@@ -200,11 +400,11 @@ impl MailApp {
         // The agent stopped waiting: the dialog goes, nothing is done.
         let before = self.mcp.pending.len();
         let mut kept = VecDeque::new();
-        for p in std::mem::take(&mut self.mcp.pending) {
-            if p.is_expired() {
-                p.expire(&mut self.mcp.journal);
+        for w in std::mem::take(&mut self.mcp.pending) {
+            if w.call.is_expired() {
+                w.call.expire(&mut self.mcp.journal);
             } else {
-                kept.push_back(p);
+                kept.push_back(w);
             }
         }
         self.mcp.pending = kept;
@@ -218,9 +418,8 @@ impl MailApp {
         if !self.mcp.deferred.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_secs(5));
         }
+        // The triage's ticks stay with the triage they are for (`triage_of`).
         if self.mcp.pending.len() < before {
-            self.mcp.ticked.clear();
-            self.mcp.lines.clear();
             self.say(tr("An agent stopped waiting for your answer: nothing was done."));
         }
         if !self.mcp.pending.is_empty() {
@@ -242,105 +441,161 @@ impl MailApp {
         if self.mcp.pending.is_empty() || self.mcp_page_shown() {
             return;
         }
-        let triage = matches!(self.mcp.pending.front().map(PendingCall::call), Some(Call::ProposeTriage(_)));
-        let id = if triage { "mailalm-mcp-triage" } else { "mailalm-mcp-confirm" };
+        let wide = matches!(self.mcp.pending.front().map(|w| w.call.call()), Some(Call::ProposeTriage(_) | Call::DeleteMessages(_)));
+        let id = if wide { "mailalm-mcp-triage" } else { "mailalm-mcp-confirm" };
         let ctx = ui.ctx().clone();
-        let mut decision: Option<Decision> = None;
+        let mut decision: Option<(u64, Decision)> = None;
         let _ = egui::Modal::new(Id::unique(id)).show(&ctx, |ui| {
-            ui.set_width(if triage { 640.0 } else { 560.0 });
+            ui.set_width(if wide { 640.0 } else { 560.0 });
             decision = self.pending_body(ui);
         });
-        if let Some(d) = decision {
-            self.decide(d);
+        if let Some((serial, d)) = decision {
+            self.decide(serial, d);
         }
     }
 
-    /// What the first call waiting asks, and its buttons; what the user decided.
-    fn pending_body(&mut self, ui: &mut Ui) -> Option<Decision> {
-        let p = self.mcp.pending.front()?;
-        let call = p.call().clone();
-        let describe = p.describe();
-        let accounts: Vec<String> = call.accounts().into_iter().map(|a| self.account_label(a)).collect();
-        let mut decision: Option<Decision> = None;
-        match &call {
-            Call::ProposeTriage(triage) => {
-                // The lines are read from the cache once, not at every frame.
-                if self.mcp.ticked.len() != triage.proposals.len() || self.mcp.lines.len() != triage.proposals.len() {
-                    self.mcp.ticked = vec![true; triage.proposals.len()];
-                    self.mcp.lines = self.triage_lines(triage);
-                }
-                let (lines, ticked) = (&self.mcp.lines, &mut self.mcp.ticked);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    crate::icons::paint(ui.painter(), r, Icon::Tag, t::accent_text());
-                    card_title(ui, tr("An agent proposes a triage"));
-                });
-                note(ui, tr("Tick the lines to apply. Nothing is done until you choose; the subjects and senders below come from the messages, the reasons from the agent."));
-                ScrollArea::vertical().id_salt("mailalm-mcp-triage-lines").max_height(380.0).show(ui, |ui| {
-                    for (i, (message, actions, reason)) in lines.iter().enumerate() {
-                        if let Some(on) = ticked.get_mut(i) {
-                            controls::row_line(ui);
-                            ui.horizontal(|ui| {
-                                ui.checkbox(on, "");
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
-                                    ui.label(RichText::new(message).font(fonts::medium(13.0)).color(t::text()));
-                                    controls::chip(ui, None, actions, t::muted(), t::raised());
-                                    if !reason.is_empty() {
-                                        ui.label(RichText::new(trf!("Agent's reason: {reason}", reason = reason)).size(12.0).color(t::faint()));
-                                    }
-                                });
-                            });
-                        }
-                    }
-                });
-                let n = ticked.iter().filter(|x| **x).count();
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled_ui(n > 0, |ui| controls::primary(ui, &trf!("Apply the {count} ticked", count = n))).inner.clicked() {
-                        decision = Some(Decision::Approve(Some(ticked.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect())));
-                    }
-                    if controls::secondary(ui, tr("Apply all")).clicked() {
-                        decision = Some(Decision::Approve(None));
-                    }
-                    if controls::button(ui, tr("Decline"), &Look::plain(t::danger())).clicked() {
-                        decision = Some(Decision::Decline);
-                    }
-                });
-            }
-            _ => {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                    crate::icons::paint(ui.painter(), r, Icon::Send, t::accent_text());
-                    card_title(ui, &trf!("An agent asks: {tool}", tool = tool_title(call.tool())));
-                });
-                muted(ui, tr("MailALM does exactly this, and nothing else, if you approve:"));
-                if !accounts.is_empty() {
-                    note(ui, &trf!("Account: {accounts}", accounts = accounts.join(", ")));
-                }
-                egui::Frame::new().fill(t::panel()).stroke(egui::Stroke::new(1.0, t::line())).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ScrollArea::vertical().id_salt("mailalm-mcp-describe").max_height(360.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&describe).monospace().color(t::muted())).wrap());
-                    });
-                });
-                ui.horizontal(|ui| {
-                    if controls::primary(ui, tr("Approve")).clicked() {
-                        decision = Some(Decision::Approve(None));
-                    }
-                    if controls::button(ui, tr("Decline"), &Look::plain(t::danger())).clicked() {
-                        decision = Some(Decision::Decline);
-                    }
-                });
+    /// The account whose rules a rule change names (an update or a deletion), to show the rule
+    /// before it changes.
+    fn rules_account(call: &Call) -> Option<AccountId> {
+        match call {
+            Call::ChangeRule(c) if !matches!(c.change, RuleChange::Create { .. }) => Some(AccountId(c.account)),
+            _ => None,
+        }
+    }
+
+    /// What the first request does, from MailALM's data: the cache's summaries, the calendars,
+    /// the account's rules.
+    fn make_view(&self) -> Option<View> {
+        let w = self.mcp.pending.front()?;
+        let call = w.call.call();
+        let source = StoreSource::new(Settings::cache_dir());
+        let rules = Self::rules_account(call).and_then(|a| self.boxes.account(a)).and_then(|s| s.rules.as_deref());
+        let sources = Sources { accounts: self.ws.accounts(), mail: &source, pim: &self.pim.data, rules, date: time::short, span: time::span };
+        Some(confirm::view(call, w.call.client(), &sources))
+    }
+
+    /// The first request's view, taken out for the frame (made the first time it shows, and
+    /// again once the rules it names are listed; their listing is asked for).
+    fn front_view(&mut self) -> Option<View> {
+        let (rebuild, ask) = {
+            let w = self.mcp.pending.front()?;
+            let account = Self::rules_account(w.call.call());
+            let listed = account.map(|a| self.boxes.account(a).is_some_and(|s| s.rules.is_some()));
+            let rebuild = match &w.view {
+                None => true,
+                Some(v) => matches!(&v.body, Body::Rule(r) if r.waits_for_rules) && listed == Some(true),
+            };
+            (rebuild, account.filter(|_| listed == Some(false)))
+        };
+        if let Some(a) = ask {
+            self.ask_rules(vec![a]);
+        }
+        if rebuild {
+            let view = self.make_view();
+            if let Some(w) = self.mcp.pending.front_mut() {
+                w.view = view;
             }
         }
+        self.mcp.pending.front_mut()?.view.take()
+    }
+
+    /// What the first call waiting asks, and its buttons; what the user decided about it (its
+    /// number with the decision).
+    fn pending_body(&mut self, ui: &mut Ui) -> Option<(u64, Decision)> {
+        let (serial, tool, named) = {
+            let w = self.mcp.pending.front()?;
+            (w.serial, w.call.call().tool(), !w.call.client().trim().is_empty())
+        };
+        let view = self.front_view()?;
+        request_header(ui, tool_icon(tool), &view.title, named);
+        if !view.lead.is_empty() {
+            muted(ui, &view.lead);
+        }
+        let decision = match &view.body {
+            Body::Triage => self.triage_body(ui, serial),
+            body => {
+                match body {
+                    Body::Messages { rows, more, unknown } => message_table(ui, rows, *more, *unknown),
+                    Body::Fields(fields) => field_grid(ui, fields),
+                    Body::Rule(r) => rule_change(ui, r),
+                    Body::Text(text) => text_box(ui, text, "mailalm-mcp-describe"),
+                    Body::Triage => {}
+                }
+                if let Some(text) = &view.text {
+                    let shown = if text.is_empty() { tr("(no text)") } else { text.as_str() };
+                    text_box(ui, shown, "mailalm-mcp-text");
+                }
+                approve_buttons(ui, &view.approve)
+            }
+        };
+        // Put back for the next frame, unless another request shows now.
+        if let Some(w) = self.mcp.pending.front_mut()
+            && w.serial == serial
+        {
+            w.view = Some(view);
+        }
+        decision.map(|d| (serial, d))
+    }
+
+    /// A triage's lines, a box each, and its buttons.
+    fn triage_body(&mut self, ui: &mut Ui, serial: u64) -> Option<Decision> {
+        // The lines are read from the cache once, not at every frame.
+        if self.mcp.triage_of != Some(serial) {
+            let lines = match self.mcp.pending.front().map(|w| w.call.call()) {
+                Some(Call::ProposeTriage(triage)) => self.triage_lines(triage),
+                _ => Vec::new(),
+            };
+            self.mcp.ticked = vec![true; lines.len()];
+            self.mcp.lines = lines;
+            self.mcp.triage_of = Some(serial);
+        }
+        let mut decision: Option<Decision> = None;
+        let (lines, ticked) = (&self.mcp.lines, &mut self.mcp.ticked);
+        ScrollArea::vertical().id_salt("mailalm-mcp-triage-lines").max_height(380.0).show(ui, |ui| {
+            for (i, (message, actions, reason)) in lines.iter().enumerate() {
+                if let Some(on) = ticked.get_mut(i) {
+                    controls::row_line(ui);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(on, "");
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(RichText::new(message).font(fonts::medium(13.0)).color(t::text()));
+                            controls::chip(ui, None, actions, t::muted(), t::raised());
+                            if !reason.is_empty() {
+                                ui.label(RichText::new(trf!("Agent's reason: {reason}", reason = reason)).size(12.0).color(t::faint()));
+                            }
+                        });
+                    });
+                }
+            }
+        });
+        let n = ticked.iter().filter(|x| **x).count();
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled_ui(n > 0, |ui| controls::primary(ui, &trf!("Apply the {count} ticked", count = n))).inner.clicked() {
+                decision = Some(Decision::Approve(Some(ticked.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect())));
+            }
+            if controls::secondary(ui, tr("Apply all")).clicked() {
+                decision = Some(Decision::Approve(None));
+            }
+            if controls::button(ui, tr("Refuse"), &Look::plain(t::danger())).clicked() {
+                decision = Some(Decision::Decline);
+            }
+        });
         decision
     }
 
-    /// Does what the user decided about the first call waiting.
-    fn decide(&mut self, decision: Decision) {
-        let Some(p) = self.mcp.pending.pop_front() else { return };
+    /// Does what the user decided about the call numbered `serial`, if it is still the first
+    /// waiting.
+    fn decide(&mut self, serial: u64, decision: Decision) {
+        if self.mcp.pending.front().is_none_or(|w| w.serial != serial) {
+            return;
+        }
+        let Some(w) = self.mcp.pending.pop_front() else { return };
+        let p = w.call;
         self.mcp.ticked.clear();
         self.mcp.lines.clear();
+        self.mcp.triage_of = None;
         match decision {
             Decision::Decline => {
                 p.decline(&mut self.mcp.journal);
@@ -384,7 +639,7 @@ impl MailApp {
         let mut toggle: Option<bool> = None;
         let mut clear = false;
         let mut new_key = false;
-        let mut decision: Option<Decision> = None;
+        let mut decision: Option<(u64, Decision)> = None;
         ui.horizontal_top(|ui| {
             let width = (ui.available_width() - 250.0).max(260.0);
             let header = ui
@@ -428,8 +683,8 @@ impl MailApp {
                 card(ui, |ui| new_key = self.mcp_connection(ui));
             }
         });
-        if let Some(d) = decision {
-            self.decide(d);
+        if let Some((serial, d)) = decision {
+            self.decide(serial, d);
         }
         if clear {
             self.mcp.journal.clear();

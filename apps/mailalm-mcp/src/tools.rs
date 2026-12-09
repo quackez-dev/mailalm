@@ -12,11 +12,19 @@ use serde_json::{Value, json};
 /// how the agent's `notifications/cancelled` gives the call up.
 pub(crate) trait Forward {
     fn forward(&mut self, tool: Tool, args: &Value, cancel: &Cancel) -> Result<Value, ClientError>;
+
+    /// The MCP client named itself (`clientInfo` of `initialize`): MailALM shows the name in its
+    /// confirmations.
+    fn client_named(&mut self, _name: &str) {}
 }
 
 impl Forward for Client {
     fn forward(&mut self, tool: Tool, args: &Value, cancel: &Cancel) -> Result<Value, ClientError> {
         self.call_cancellable(tool, args, cancel)
+    }
+
+    fn client_named(&mut self, name: &str) {
+        self.set_name(name);
     }
 }
 

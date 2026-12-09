@@ -90,6 +90,30 @@ fn initialize_negotiates_the_version() {
     assert_eq!(r["result"], json!({}));
 }
 
+/// A stand-in for MailALM that keeps the name the client gave itself.
+struct Named(Arc<Mutex<Vec<String>>>);
+
+impl Forward for Named {
+    fn forward(&mut self, tool: Tool, _: &Value, _: &Cancel) -> Result<Value, ClientError> {
+        echo(tool)
+    }
+
+    fn client_named(&mut self, name: &str) {
+        self.0.lock().unwrap().push(name.to_owned());
+    }
+}
+
+#[test]
+fn initialize_hands_the_client_name_to_mailalm() {
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let mut s = Server::new(Box::new(Named(names.clone())));
+    let init = |info: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION, "clientInfo": info}});
+    ask(&mut s, init(json!({"name": "claude-ai", "title": "Claude Desktop", "version": "1"})));
+    ask(&mut s, init(json!({"name": "some-client", "version": "1"})));
+    ask(&mut s, init(json!({"name": " ", "title": ""})));
+    assert_eq!(*names.lock().unwrap(), vec!["Claude Desktop".to_owned(), "some-client".to_owned()]);
+}
+
 #[test]
 fn notifications_and_responses_get_no_answer() {
     let (mut s, seen) = server(echo);

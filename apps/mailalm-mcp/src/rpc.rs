@@ -1,5 +1,5 @@
 // Adapted from WordCraft (https://github.com/storytold/wordcraft), commit ca7f262a597c75da4a157b730c68aa2db8d12734, crates/mcp/src/server.rs. MIT OR Apache-2.0.
-// Changed: tools only (no resources); MailALM's name, version and instructions (no links); notifications are ignored but `notifications/cancelled`, which gives up the tool call it names (nothing is sent before `initialized` anyway); stdin is read on the main thread while the calls run one at a time on another, and when stdin closes the calls not done are given up; the line reader is mailalm-control's; a tool call goes to tools::call.
+// Changed: tools only (no resources); MailALM's name, version and instructions (no links); notifications are ignored but `notifications/cancelled`, which gives up the tool call it names (nothing is sent before `initialized` anyway); stdin is read on the main thread while the calls run one at a time on another, and when stdin closes the calls not done are given up; the line reader is mailalm-control's; a tool call goes to tools::call; the client's name (its `clientInfo`) goes to MailALM with each call.
 
 //! JSON-RPC 2.0 over stdio, one message per line, and the MCP methods: `initialize`, `ping`,
 //! `tools/list`, `tools/call`. Notifications get no answer. Logs go to stderr: stdout is the
@@ -262,6 +262,12 @@ impl Server {
             "initialize" => {
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSION);
                 let version = if SUPPORTED_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSION };
+                // The client's name (its title, else its name), for MailALM's confirmations.
+                let info = params.get("clientInfo");
+                let named = |field: &str| info.and_then(|i| i.get(field)).and_then(Value::as_str).filter(|n| !n.trim().is_empty());
+                if let Some(name) = named("title").or_else(|| named("name")) {
+                    self.forward.client_named(name);
+                }
                 Ok(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},

@@ -136,6 +136,24 @@ fn a_request_with_the_key_reaches_the_app_and_gets_its_answer() {
 }
 
 #[test]
+fn the_client_name_reaches_the_app_cleaned() {
+    let (server, dir) = boot("named", Limits::DEFAULT);
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let seen = names.clone();
+    let app = App::run(server, move |i| {
+        seen.lock().unwrap().push(i.client().to_owned());
+        echo(i);
+    });
+    let mut client = Client::new(dir.clone());
+    client.call(Tool::ListAccounts, &json!({})).unwrap();
+    client.set_name("Claude\u{202e} Desktop\n");
+    client.call(Tool::ListAccounts, &json!({})).unwrap();
+    assert_eq!(*names.lock().unwrap(), vec![String::new(), "Claude Desktop".to_owned()]);
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_wrong_or_missing_proof_is_refused_and_counted() {
     let (server, dir) = boot("wrong", Limits::DEFAULT);
     let port = server.port();

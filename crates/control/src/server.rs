@@ -99,6 +99,8 @@ pub struct Incoming {
     args: Value,
     reply: Sender<Answer>,
     state: Arc<AtomicU8>,
+    /// The MCP client's name, as it gave it ([`crate::wire::client_name`]).
+    client: String,
 }
 
 impl Incoming {
@@ -106,7 +108,7 @@ impl Incoming {
     pub(crate) fn queued(id: u64, tool: Tool, args: Value) -> (Incoming, Waiter) {
         let (reply, rx) = channel();
         let state = Arc::new(AtomicU8::new(QUEUED));
-        (Incoming { id, tool, args, reply, state: state.clone() }, Waiter { id, rx, state })
+        (Incoming { id, tool, args, reply, state: state.clone(), client: String::new() }, Waiter { id, rx, state })
     }
 
     /// The request's id, as the client gave it.
@@ -116,6 +118,12 @@ impl Incoming {
 
     pub fn tool(&self) -> Tool {
         self.tool
+    }
+
+    /// The name the MCP client gave itself (MCP's `clientInfo`), cleaned; empty when it gave
+    /// none. Nothing checks it: MailALM shows it as the client's own claim.
+    pub fn client(&self) -> &str {
+        &self.client
     }
 
     /// The arguments as sent (not checked yet: [`crate::Call::parse`] does it).
@@ -560,7 +568,8 @@ fn answer_line(line: &str, shared: &Shared, client: &Nonce, server: &Nonce, gone
         shared.refuse(ErrorCode::UnknownTool, format!("no tool named {name:?}"));
         return Some(Answer::error(request.id, ToolError::new(ErrorCode::UnknownTool, format!("no tool named {name:?}"))));
     };
-    let (incoming, waiter) = Incoming::queued(request.id, tool, request.args);
+    let (mut incoming, waiter) = Incoming::queued(request.id, tool, request.args);
+    incoming.client = crate::wire::client_name(&request.client);
     if shared.calls.send(incoming).is_err() {
         return Some(Answer::error(request.id, ToolError::new(ErrorCode::Closed, "MailALM is turning its MCP access off; nothing was done")));
     }

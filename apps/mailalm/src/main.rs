@@ -33,6 +33,7 @@ mod links;
 mod local;
 mod mailbox;
 mod mcp;
+mod mcp_confirm;
 mod pictures;
 mod preview;
 mod reading;

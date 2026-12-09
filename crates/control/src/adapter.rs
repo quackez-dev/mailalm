@@ -719,6 +719,11 @@ impl PendingCall {
         self.call.describe()
     }
 
+    /// The name the MCP client gave itself ([`Incoming::client`]); empty when it gave none.
+    pub fn client(&self) -> &str {
+        self.incoming.client()
+    }
+
     /// The agent stopped waiting: the dialog can close, nothing will be done.
     pub fn is_expired(&self) -> bool {
         self.incoming.is_cancelled()
