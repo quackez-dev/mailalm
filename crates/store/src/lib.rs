@@ -23,6 +23,7 @@
 //! the new one, never half of one. The cache is not encrypted (decision Q8): BitLocker and the
 //! Windows session protect it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -57,6 +58,52 @@ pub struct FolderState {
     /// last reset for: older, its `Unknown` results are looked at again.
     #[serde(default)]
     pub dmarc_version: u32,
+    /// Outlook (Graph): a first pass of the folder cut short (`delta` is then `None`), to go on
+    /// from where it stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
+}
+
+/// Where a first pass of an Outlook folder stopped: its next page, and the messages it listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    /// The nextLink the pass was to ask for next.
+    pub link: String,
+    /// The numbers of the messages listed so far, as ranges (first, last): at the pass's end,
+    /// those it never listed are gone from the folder.
+    pub listed: Vec<(u32, u32)>,
+}
+
+impl Resume {
+    /// The most numbers a pass's ranges may hold (far more than a pass lists).
+    pub const MAX_LISTED: u64 = 2_000_000;
+
+    /// Numbers as ranges, in order.
+    pub fn ranges(numbers: &HashSet<u32>) -> Vec<(u32, u32)> {
+        let mut sorted: Vec<u32> = numbers.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for n in sorted {
+            match out.last_mut() {
+                Some((_, last)) if last.checked_add(1) == Some(n) => *last = n,
+                _ => out.push((n, n)),
+            }
+        }
+        out
+    }
+
+    /// The numbers listed so far; `None` when the ranges hold more than [`Resume::MAX_LISTED`]
+    /// (a damaged file: the pass starts over).
+    pub fn numbers(&self) -> Option<HashSet<u32>> {
+        let mut total: u64 = 0;
+        for (first, last) in &self.listed {
+            total += u64::from(last.checked_sub(*first)?) + 1;
+            if total > Self::MAX_LISTED {
+                return None;
+            }
+        }
+        Some(self.listed.iter().flat_map(|(first, last)| *first..=*last).collect())
+    }
 }
 
 /// A change waiting for the server, with the numbering of its folder when it was made: its
@@ -534,7 +581,7 @@ mod tests {
         s.remove_messages("Work/2026", &[7, 8]).expect("remove");
         assert!(!s.has_message("Work/2026", 7));
 
-        let state = FolderState { path: "Work/2026".into(), uidvalidity: 5, uidnext: 9, delta: Some("https://graph.example/delta".into()), dmarc_read: true, dmarc_version: 2 };
+        let state = FolderState { path: "Work/2026".into(), uidvalidity: 5, uidnext: 9, delta: Some("https://graph.example/delta".into()), dmarc_read: true, dmarc_version: 2, resume: None };
         s.save_ids("Work/2026", &[(1, "AAMk-1".into())]).expect("ids");
         assert_eq!(s.ids("Work/2026"), vec![(1, "AAMk-1".to_string())]);
         s.save_folder_state(&state).expect("state");
@@ -697,6 +744,20 @@ mod tests {
         assert!(kept.folders().is_empty());
         assert!(base.join("10").exists(), "another account's cache stays");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A first pass cut short keeps the messages it listed as ranges; damaged ranges start it over.
+    #[test]
+    fn a_pass_cut_short_keeps_what_it_listed() {
+        let listed: HashSet<u32> = [1, 2, 3, 7, 9, 10, u32::MAX].into_iter().collect();
+        let r = Resume { link: "https://graph.example/next".into(), listed: Resume::ranges(&listed) };
+        assert_eq!(r.listed, vec![(1, 3), (7, 7), (9, 10), (u32::MAX, u32::MAX)]);
+        assert_eq!(r.numbers(), Some(listed));
+        assert_eq!(Resume { listed: vec![(5, 4)], ..r.clone() }.numbers(), None);
+        assert_eq!(Resume { listed: vec![(1, u32::MAX)], ..r.clone() }.numbers(), None);
+        let state = FolderState { path: "Inbox".into(), uidvalidity: 2, uidnext: 11, resume: Some(r), ..FolderState::default() };
+        let back: FolderState = serde_json::from_str(&serde_json::to_string(&state).expect("json")).expect("state");
+        assert_eq!(back, state);
     }
 
     #[test]

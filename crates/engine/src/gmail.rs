@@ -822,7 +822,7 @@ impl Gmail {
         let (dmarc_read, dmarc_version) = (state.dmarc_read, state.dmarc_version);
         // The history id is kept only once the folder is whole: else the next sync goes on.
         let delta = if complete { mark } else { None };
-        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta, dmarc_read, dmarc_version });
+        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: 1, uidnext: ids.next, delta, dmarc_read, dmarc_version, resume: None });
         self.update_counts(&path, &summaries);
         if complete {
             self.prefetch(folder, &summaries, &ids, commands);

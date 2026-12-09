@@ -17,7 +17,7 @@ use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole,
 use mailalm_net::NetError;
 use mailalm_net::graph::{DeltaNext, GraphClient};
 use mailalm_net::oauth::{self, Provider, Tokens};
-use mailalm_store::{FolderState, Store};
+use mailalm_store::{FolderState, Resume, Store};
 
 use crate::ids::Ids;
 use crate::local::{self, sort_newest_first};
@@ -504,15 +504,21 @@ impl Outlook {
         // messages again from 1, under the next one, so that a change waiting with the old numbers
         // is dropped, not sent to other messages.
         let mut generation = state.uidvalidity.max(1);
-        let mut link = state.delta.clone();
-        let mut full = link.is_none();
+        let mut full = state.delta.is_none();
+        // A first pass cut short (stopped, an error, too many pages) goes on from its next page,
+        // with the messages it listed so far; not from the start every 30 seconds.
+        let resume = state.resume.as_ref().filter(|_| full).and_then(|r| Some((r.link.clone(), r.numbers()?)));
+        let mut resuming = resume.is_some();
+        let (mut link, mut listed): (Option<String>, HashSet<u32>) = match resume {
+            Some((next, listed)) => (Some(next), listed),
+            // A full pass lists every message: those it doesn't list are gone.
+            None => (state.delta.clone(), HashSet::new()),
+        };
         // Whether the delta brought nothing so far: no message, no other page.
         let mut quiet = !full;
         if full {
             self.activity(Some(format!("Syncing {}…", folder.name())));
         }
-        // A full pass lists every message: those it doesn't list are gone.
-        let mut listed: HashSet<u32> = HashSet::new();
         let mut restarted = false;
         let mut pages = 0;
         let done_link = loop {
@@ -525,6 +531,14 @@ impl Outlook {
             let from = link.clone();
             let page = match self.call(|c| c.delta(&wire, from.as_deref())) {
                 Ok(p) => p,
+                Err(NetError::Resync(_)) if resuming => {
+                    // The next page of the pass cut short is no longer there: the pass starts
+                    // again, the cache and its numbers kept.
+                    resuming = false;
+                    link = None;
+                    listed.clear();
+                    continue;
+                }
                 Err(NetError::Resync(_)) if !restarted => {
                     // Graph forgot where the last sync ended: start the folder over.
                     restarted = true;
@@ -543,10 +557,15 @@ impl Outlook {
                 Err(e) => {
                     if self.online() {
                         self.error(format!("{} could not be synced: {}", folder.name(), describe(&e)));
+                        // Graph refused the kept next page itself: the pass starts over next time.
+                        if resuming {
+                            link = None;
+                        }
                     }
                     break None;
                 }
             };
+            resuming = false;
             if quiet && (!page.changed.is_empty() || !page.removed.is_empty() || matches!(page.next, DeltaNext::More(_))) {
                 quiet = false;
                 self.activity(Some(format!("Syncing {}…", folder.name())));
@@ -582,6 +601,7 @@ impl Outlook {
                     if full && (pages <= 2 || pages % SAVE_EVERY_PAGES == 0) {
                         self.activity(Some(format!("Syncing {}… {} messages", folder.name(), summaries.len())));
                         self.save_folder(&path, &mut summaries, &ids);
+                        self.save_pass(&path, generation, ids.next, link.as_deref(), &listed);
                     }
                     if self.serve_waiting(commands) {
                         local::overlay_pending(&self.store, &path, &mut summaries);
@@ -626,10 +646,19 @@ impl Outlook {
         local::dmarc_from_cache(&self.store, &path, &mut summaries);
         self.save_folder(&path, &mut summaries, &ids);
         if let Some(d) = &done_link {
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: generation, uidnext: ids.next, delta: Some(d.clone()), dmarc_read: false, dmarc_version: DMARC_RULES });
+            let _ = self.store.save_folder_state(&FolderState {
+                path: path.clone(),
+                uidvalidity: generation,
+                uidnext: ids.next,
+                delta: Some(d.clone()),
+                dmarc_read: false,
+                dmarc_version: DMARC_RULES,
+                resume: None,
+            });
         } else if full {
-            // An unfinished first pass starts over next time; the numbers given so far are kept.
-            let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: generation, uidnext: ids.next, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES });
+            // An unfinished first pass goes on from its next page next time; the numbers given so
+            // far are kept.
+            self.save_pass(&path, generation, ids.next, link.as_deref(), &listed);
         }
         self.update_counts(&path, &summaries);
         if done_link.is_some() {
@@ -667,6 +696,14 @@ impl Outlook {
                 break;
             }
         }
+    }
+
+    /// Keeps where a first pass of a folder stands: `link`, its next page (`None`: none known,
+    /// it starts over), and the messages it listed so far.
+    fn save_pass(&self, path: &str, generation: u32, next: u32, link: Option<&str>, listed: &HashSet<u32>) {
+        let resume = link.map(|l| Resume { link: l.to_owned(), listed: Resume::ranges(listed) });
+        let state = FolderState { path: path.to_owned(), uidvalidity: generation, uidnext: next, dmarc_version: DMARC_RULES, resume, ..FolderState::default() };
+        let _ = self.store.save_folder_state(&state);
     }
 
     /// Saves and shows a folder's messages, with the changes still waiting for the server.

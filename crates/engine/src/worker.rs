@@ -748,7 +748,7 @@ impl Worker {
         self.read_dmarc(&path, &mut summaries, commands);
         sort_newest_first(&mut summaries);
         let _ = self.store.save_summaries(&path, &summaries);
-        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: mailbox.uidvalidity, uidnext: mailbox.uidnext, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES });
+        let _ = self.store.save_folder_state(&FolderState { path: path.clone(), uidvalidity: mailbox.uidvalidity, uidnext: mailbox.uidnext, delta: None, dmarc_read: false, dmarc_version: DMARC_RULES, resume: None });
         self.update_counts(&path, &summaries);
         self.emit(Event::Summaries { account: self.id, folder: path.clone(), summaries: summaries.clone() });
 
