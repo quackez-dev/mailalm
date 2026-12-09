@@ -367,6 +367,42 @@ pub(super) fn event_json(e: &Event, zones: &dyn ZoneRules, with_recurrence: bool
     Ok(v)
 }
 
+/// A meeting the user was invited to by mail, as Google's `events.import` takes it (CAL-4): the
+/// event, under its UID, sequence and organizer, its guests with their answers.
+pub(super) fn import_json(e: &Event, zones: &dyn ZoneRules) -> Result<Value> {
+    let uid = clean_line(&e.uid, 1000);
+    if uid.is_empty() {
+        return Err(NetError::Invalid("a meeting without a UID can't be put in Google Calendar".into()));
+    }
+    let mut v = event_json(e, zones, e.recurrence_id.is_none(), "")?;
+    v["iCalUID"] = json!(uid);
+    v["sequence"] = json!(e.sequence);
+    if let Some(o) = &e.organizer
+        && let Some(address) = clean_address(&o.email)
+    {
+        v["organizer"] = json!({"email": address, "displayName": o.name});
+    }
+    if let Some(guests) = v.get_mut("attendees").and_then(Value::as_array_mut) {
+        for g in guests.iter_mut() {
+            let answer = g.get("email").and_then(Value::as_str).and_then(|a| e.attendee(a)).map(|a| response_text(a.response));
+            if let Some(status) = answer {
+                g["responseStatus"] = json!(status);
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// An answer as Google writes it.
+fn response_text(r: Response) -> &'static str {
+    match r {
+        Response::Accepted => "accepted",
+        Response::Tentative => "tentative",
+        Response::Declined => "declined",
+        Response::NeedsAction => "needsAction",
+    }
+}
+
 /// A task list; `default` for the first one Google lists (its "My Tasks").
 pub(super) fn task_list_of(v: &Value, default: bool) -> Option<TaskList> {
     let id = v.get("id").and_then(Value::as_str).filter(|id| id_ok(id))?;

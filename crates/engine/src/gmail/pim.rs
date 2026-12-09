@@ -160,6 +160,11 @@ impl PimWorker for Gmail {
         self.gcall(|g| g.respond(&event.calendar, &event.remote.id, answer, send, comment, None))
     }
 
+    fn copy_invitation(&mut self, event: &CalendarEvent) -> Result<CalendarEvent, NetError> {
+        let zones = Arc::clone(&self.zones);
+        self.gcall(|g| g.import_event(&event.calendar, event, &*zones))
+    }
+
     fn send_mail(&mut self, message: &Outgoing) -> Result<(), NetError> {
         let (raw, _) = mailalm_mime::build_for_api(message).map_err(NetError::Invalid)?;
         self.call(|c| c.send_mime(&raw))

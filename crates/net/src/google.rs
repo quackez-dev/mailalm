@@ -237,6 +237,18 @@ impl GoogleClient {
         convert::event_of(&json_of(&resp)?, &cal, zones).ok_or_else(|| NetError::Protocol("Google Calendar made the event but sent it back unreadable".into()))
     }
 
+    /// Put a meeting the user was invited to by mail in a calendar (`events.import`: a private
+    /// copy, under its UID and organizer, its guests with their answers); no one hears of it.
+    /// Not sent again once it may have been acted on (CAL-4).
+    pub fn import_event(&mut self, calendar_id: &str, event: &Event, zones: &dyn ZoneRules) -> Result<Event> {
+        let cal = checked(calendar_id, "a calendar")?.to_string();
+        let body = convert::import_json(event, zones)?;
+        let url = format!("{}/calendars/{}/events/import?conferenceDataVersion=0", self.base(Api::Calendar), http::pct(&cal));
+        let resp = self.exchange(Api::Calendar, json_request("POST", &url, &body)?, true, false).map_err(|f| self.hide(f.error))?;
+        self.checked(&resp)?;
+        convert::event_of(&json_of(&resp)?, &cal, zones).ok_or_else(|| NetError::Protocol("Google Calendar took the meeting in but sent it back unreadable".into()))
+    }
+
     /// Change an event (`event.calendar`, `event.remote.id`); its guests hear of it. A series'
     /// rule goes too, unless it is one occurrence.
     pub fn update_event(&mut self, event: &Event, zones: &dyn ZoneRules) -> Result<Event> {

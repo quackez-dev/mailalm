@@ -264,6 +264,27 @@ fn a_series_keeps_its_taken_out_and_added_dates() {
     assert_eq!((back.exdates, back.rdates), (e.exdates, e.rdates));
 }
 
+/// A meeting accepted from a mail goes in under its UID and organizer, the user's answer with it,
+/// its link a link (CAL-4).
+#[test]
+fn an_invitation_is_imported_as_it_came() {
+    let e = Event {
+        uid: "abc@calendar.example".into(),
+        organizer: Some(Attendee::new("ann@studio.example", "Ann")),
+        attendees: vec![Attendee::new("ann@studio.example", "Ann"), Attendee { response: Response::Accepted, ..Attendee::new("me@gmail.example", "") }],
+        online: OnlineMeeting::at("https://meet.example/abc"),
+        sequence: 3,
+        is_organizer: false,
+        ..new_event()
+    };
+    let v = convert::import_json(&e, &November).unwrap();
+    assert_eq!((v["iCalUID"].as_str(), v["sequence"].as_u64()), (Some("abc@calendar.example"), Some(3)));
+    assert_eq!(v["organizer"], json!({"email": "ann@studio.example", "displayName": "Ann"}));
+    assert_eq!(v["attendees"], json!([{"email": "me@gmail.example", "responseStatus": "accepted"}]));
+    assert!(v.get("conferenceData").is_none(), "no meeting of Google's own");
+    assert!(convert::import_json(&Event { uid: String::new(), ..e }, &November).is_err());
+}
+
 /// The visibility and the guests' rights: Google's defaults when it leaves them out, as it says
 /// them otherwise, and written back the same (the rights by the organizer only).
 #[test]

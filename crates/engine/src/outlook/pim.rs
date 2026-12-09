@@ -90,6 +90,14 @@ impl PimWorker for Outlook {
         self.call(|c| c.respond(&event.remote.id, answer, send, comment, proposal))
     }
 
+    fn copy_invitation(&mut self, event: &CalendarEvent) -> Result<CalendarEvent, NetError> {
+        // Graph takes no UID nor organizer, and invites any guest given: the meeting goes in as
+        // the user's own event, without its guests.
+        let own = CalendarEvent { organizer: None, attendees: Vec::new(), is_organizer: true, ..event.clone() };
+        let zones = Arc::clone(&self.zones);
+        self.call(|c| c.create_event(&own.calendar, &own, &*zones))
+    }
+
     fn send_mail(&mut self, message: &Outgoing) -> Result<(), NetError> {
         let (raw, _) = mailalm_mime::build_for_api(message).map_err(NetError::Invalid)?;
         self.call(|c| c.send_mime(&raw))
