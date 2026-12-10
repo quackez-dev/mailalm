@@ -74,6 +74,8 @@ const MESSAGES_WIDTH: f32 = 400.0;
 const ROW_HEIGHT: f32 = 48.0;
 const CHIP_HEIGHT: f32 = 25.0;
 const GROUP_HEIGHT: f32 = 28.0;
+/// How often what grows with use is written to the log ([`MailApp::note_memory`]).
+const MEMORY_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// What the message list shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +250,8 @@ pub struct MailApp {
     tray: Option<crate::tray::Tray>,
     /// Started in the notification area (`--tray`): the window is hidden at the first pass.
     start_in_tray: bool,
+    /// When what grows with use was last written to the log ([`MailApp::note_memory`]).
+    memory_noted: Option<std::time::Instant>,
 }
 
 impl MailApp {
@@ -332,6 +336,7 @@ impl MailApp {
             quit: quit::QuitState::default(),
             tray,
             start_in_tray,
+            memory_noted: None,
         };
         app.pim.calendar.set_hidden(&app.settings.hidden_calendars);
         // MCP access left on when MailALM was last closed listens again.
@@ -901,6 +906,35 @@ impl MailApp {
         }
     }
 
+    /// Every [`MEMORY_NOTE_EVERY`], what grows with use written to the log: egui's font atlas
+    /// (one texture, kept in memory too, that only grows until it is 80 % full), the textures and
+    /// their size, the sender pictures, the messages listed, the windows. When MailALM's memory
+    /// grows, the log says which.
+    fn note_memory(&mut self, ctx: &egui::Context) {
+        if self.memory_noted.is_some_and(|at| at.elapsed() < MEMORY_NOTE_EVERY) {
+            return;
+        }
+        self.memory_noted = Some(std::time::Instant::now());
+        let (atlas, fill) = ctx.fonts(|f| (f.font_image_size(), f.font_atlas_fill_ratio()));
+        let (textures, bytes) = {
+            let manager = ctx.tex_manager();
+            let manager = manager.read();
+            (manager.num_allocated(), manager.allocated().map(|(_, meta)| meta.bytes_used()).sum::<usize>())
+        };
+        let (slots, pictures) = self.senders.counts();
+        let summaries: usize = self.boxes.accounts.values().flat_map(|a| a.summaries.values()).map(Vec::len).sum();
+        log::info!(
+            "memory: font atlas {}x{} ({:.0} % full), {textures} textures ({:.1} MB), {slots} sender pictures looked up ({pictures} found), \
+             {summaries} summaries, {} message windows, {} compose windows",
+            atlas[0],
+            atlas[1],
+            fill * 100.0,
+            bytes as f64 / 1e6,
+            self.windows.len(),
+            self.composes.len(),
+        );
+    }
+
     fn remove_account(&mut self, id: AccountId) {
         let name = self.account(id).map(|a| a.name.clone()).unwrap_or_default();
         if let Err(e) = self.engine.remove(id, true) {
@@ -1001,6 +1035,7 @@ impl eframe::App for MailApp {
         t::sync(ui.ctx());
         self.poll();
         self.sender_pictures(ui.ctx());
+        self.note_memory(ui.ctx());
         self.mcp_tick(ui);
         // The selection follows the message open, whoever changed it.
         self.selection.follow(self.selected.as_ref());

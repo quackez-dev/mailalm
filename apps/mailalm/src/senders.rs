@@ -798,6 +798,11 @@ impl Senders {
         std::mem::take(&mut self.asks)
     }
 
+    /// The slots of the session and, among them, the pictures found (textures): for the log.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.slots.len(), self.slots.values().filter(|s| s.texture.is_some()).count())
+    }
+
     /// The pictures not drawn for [`FORGET_AFTER`] let go, their textures freed (a lookup under
     /// way keeps its slot). Drawn again, each is looked up again, from the disk first.
     fn forget_unseen(&mut self, now: i64) {
