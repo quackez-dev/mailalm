@@ -1,0 +1,63 @@
+# Changelog
+
+## 1.0.0 (2026-12-10)
+
+The first release of MailALM, a mail and calendar client for Windows: every phase of [PLAN.md](PLAN.md)
+is in.
+
+### Accounts
+
+- Outlook.com/Hotmail (Microsoft Graph), Gmail (Gmail API) and classic IMAP/SMTP accounts
+  (Vidéotron, Bell and others) side by side, each kept clearly apart. Outlook and Gmail are signed
+  in on the provider's page, in the browser.
+- Reading, sending, folders and labels, moving, flags, a local cache, search in the cache, and
+  changes made while offline. New mail arrives every 30 seconds for Outlook and Gmail, at once
+  for IMAP (IDLE).
+- Junk and spam reported to Outlook.com and Gmail; senders blocked or allowed with Gmail filters.
+
+### Safety
+
+- Attachments stay locked until reviewed one by one: real type found from the content, size,
+  sender, SPF, DKIM and DMARC results, and warnings (double extension, program, script, macros,
+  archive, shortcut, disk image). Saved files carry Windows' "from the internet" mark.
+- Messages are shown formatted without a web engine. Links show their real domain and warn about
+  look-alike names; pictures from the internet stay blocked unless loaded or approved for a
+  sender; tracking pictures never load; a sender failing DMARC is flagged.
+
+### Calendar, tasks and contacts
+
+- Google Calendar (with Meet), Outlook calendars (with Teams), and a calendar kept on this PC for
+  IMAP accounts; day, work week, week, month and list views; reminders; Google Tasks and
+  Microsoft To Do; contacts.
+- Invitations shown in the message with what they clash with in the user's own calendars, and
+  the answer already given.
+
+### Writing and reading
+
+- Rich text or plain text, templates, signatures with pictures, undo send, send later, pasted
+  and dropped pictures, and the Antidote corrector when it is installed.
+
+### Organizing
+
+- Search across accounts (on the servers too), search folders, rules (on the server for Outlook
+  and Gmail, in MailALM for IMAP), snooze and follow-up, leaving a mailing list.
+- MCP access for an agent, off by default, asking before every sensitive action.
+- Export as .eml, PDF and .mbox; import of .eml, .mbox (Thunderbird, eM Client) and Outlook
+  .pst/.ost files into "On this PC".
+
+### Windows
+
+- An eM Client-like look, dark, light or as Windows is set; English or French.
+- An icon in the notification area: closing the window keeps MailALM running there; it can start
+  with Windows.
+- Drawing with Direct3D 12, and a journal on this PC (`%LOCALAPPDATA%\MailALM\logs`) that is
+  never sent anywhere.
+- French and English MSI installers.
+
+### Known limits
+
+- The MSI installers are not signed: Windows SmartScreen warns before installing.
+- An Outlook account sends at most 3 MB of attachments.
+- No PDF preview inside MailALM; Google contacts are read only.
+- The local cache is not encrypted: BitLocker and the Windows session protect it.
+- Windows only.

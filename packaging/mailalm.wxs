@@ -32,8 +32,8 @@
 
     <SummaryInformation Description="!(loc.Description)" />
 
-    <!-- The builds share their version number (0.1.0) until a release: an MSI of the same version
-         replaces the one installed too, instead of being installed beside it.
+    <!-- The builds between two releases share the last release's version number (1.0.0): an MSI of
+         the same version replaces the one installed too, instead of being installed beside it.
          IgnoreLanguage: without it, an MSI only replaced one of its own language, so the fr-FR MSI was
          installed beside an en-US one (and the reverse). The two shared mailalm.exe, which Windows
          Installer does not overwrite with a file of the same version (0.1.0.0): the older build stayed. -->
