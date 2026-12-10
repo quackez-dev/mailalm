@@ -2,7 +2,7 @@
 //! invitation, an update, a cancellation, an answer), that part alone is decoded at the reading
 //! pane's request and read with MailALM's own iCalendar reader (`mailalm_model::pim::ical`), which
 //! cleans and caps everything. The panel shows the date, time, place, link (by its domain, opened
-//! only on a click), organizer, guests, and what it clashes with in every calendar of every
+//! only on a click), organizer, guests, and what it clashes with in the user's own calendars of every
 //! account; then Accept, Tentative, Decline and Propose another time, the reply to the organizer
 //! ticked by default. Nothing enters the calendar before the user answers; an update or a
 //! cancellation shows what changes, and is applied only once confirmed.
@@ -315,7 +315,7 @@ impl Pim {
                 });
             }
 
-            // Clashes with every calendar of every account, and the hours around it.
+            // Clashes with the user's own calendars of every account (not those they only read), and the hours around it.
             if matches!(method, Method::Request | Method::Counter) {
                 if r.seen.as_ref().is_some_and(|s| s.generation != generation) {
                     r.seen = None;

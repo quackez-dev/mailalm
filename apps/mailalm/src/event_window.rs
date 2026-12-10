@@ -1333,7 +1333,7 @@ impl EventEditor {
     }
 
     /// The scheduling assistant: the event's day from eight hours around it, the time taken in
-    /// every calendar of every account in one row (each in its account's colour), the guests
+    /// the user's own calendars of every account in one row (each in its account's colour), the guests
     /// (whose availability MailALM does not ask for), the time chosen; then free times nearby to
     /// pick, and what the event clashes with. Its X closes it.
     fn assistant(&mut self, ui: &mut Ui, accounts: &[AccountLook]) {
@@ -1499,7 +1499,7 @@ impl EventEditor {
         }
     }
 
-    /// What the event clashes with in every calendar of every account.
+    /// What the event clashes with in the user's own calendars of every account.
     fn clash_list(&self, ui: &mut Ui) {
         if self.times().is_err() {
             return;

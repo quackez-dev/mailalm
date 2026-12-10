@@ -168,10 +168,12 @@ pub struct Clash {
     pub status: BusyStatus,
 }
 
-/// What `[start, end)` clashes with in every calendar of every account: each occurrence that
-/// takes time (not free, not cancelled, not declined) and overlaps it, in order; an event of UID
-/// `skip` (the one being planned or answered) left out. An all-day event takes its days in the
-/// viewer's zone.
+/// What `[start, end)` clashes with in the user's own calendars of every account: each
+/// occurrence that takes time (not free, not cancelled, not declined) and overlaps it, in order;
+/// an event of UID `skip` (the one being planned or answered) left out. An all-day event takes its
+/// days in the viewer's zone. A calendar of someone else's that the user only reads (a
+/// colleague's, the holidays) is not theirs: a meeting there doesn't take their time. The same
+/// meeting in two of an account's calendars is one clash.
 pub fn clashes(sources: &[Source<'_>], start: i64, end: i64, skip: &str, zones: &dyn ZoneRules) -> Vec<Clash> {
     let mut out = Vec::new();
     if end <= start {
@@ -181,7 +183,7 @@ pub fn clashes(sources: &[Source<'_>], start: i64, end: i64, skip: &str, zones: 
         // Two days more each way: an all-day event's dates are UTC's, the viewer's day differs.
         for o in occurrences(s.events, start.saturating_sub(2 * 86_400), end.saturating_add(2 * 86_400), zones) {
             let Some(e) = s.events.get(o.event) else { continue };
-            if !e.takes_time() || (!skip.is_empty() && e.uid == skip) {
+            if !e.takes_time() || (!skip.is_empty() && e.uid == skip) || !is_mine(s.calendars, &e.calendar) {
                 continue;
             }
             let (a, b) = if e.all_day { (utc_time(zones, "", o.start), utc_time(zones, "", o.end)) } else { (o.start, o.end) };
@@ -190,8 +192,15 @@ pub fn clashes(sources: &[Source<'_>], start: i64, end: i64, skip: &str, zones: 
             }
         }
     }
-    out.sort_by_key(|c| (c.start, c.end));
+    out.sort_by(|x, y| (x.start, x.end, x.account, &x.title).cmp(&(y.start, y.end, y.account, &y.title)));
+    out.dedup_by(|x, y| (x.start, x.end, x.account, &x.title) == (y.start, y.end, y.account, &y.title));
     out
+}
+
+/// Whether the calendar of id `id` is the user's: their main one, or one they can change. One
+/// the account doesn't list (an IMAP account's own) is theirs.
+fn is_mine(calendars: &[Calendar], id: &str) -> bool {
+    calendars.iter().find(|c| c.id == id).is_none_or(|c| c.primary || c.can_edit)
 }
 
 /// The time taken in `[from, to)` in every calendar of every account, merged (A3).
@@ -433,6 +442,24 @@ mod tests {
         let blocks = busy(&sources, DAY, DAY + 86_400, &UtcOnly);
         assert_eq!(blocks.len(), 1, "merged: {blocks:?}");
         assert_eq!((blocks[0].start, blocks[0].end), (DAY + 10 * H, DAY + 11 * H + 1800));
+    }
+
+    #[test]
+    fn clashes_leave_out_calendars_only_read_and_count_a_meeting_once() {
+        let cal = |id: &str, primary: bool, can_edit: bool| Calendar { id: id.into(), name: id.into(), primary, can_edit, ..Calendar::default() };
+        let calendars = [cal("me", true, true), cal("shared", false, true), cal("colleague", false, false), cal("holidays", false, false)];
+        let in_cal = |uid: &str, title: &str, calendar: &str| Event { calendar: calendar.into(), title: title.into(), ..event(uid, DAY + 10 * H, &[]) };
+        let events = [
+            in_cal("scrum", "Scrum", "me"),
+            in_cal("scrum", "Scrum", "colleague"),
+            in_cal("scrum", "Scrum", "shared"),
+            in_cal("their-call", "Their call", "colleague"),
+            in_cal("review", "Review", "shared"),
+            in_cal("unlisted", "Local", "local"),
+        ];
+        let c = clashes(&[source(&events, &[], &calendars)], DAY + 10 * H, DAY + 11 * H, "", &UtcOnly);
+        let titles: Vec<&str> = c.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Local", "Review", "Scrum"], "a colleague's calendar doesn't count; the scrum is in two of mine, once");
     }
 
     #[test]
