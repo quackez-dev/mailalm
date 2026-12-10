@@ -68,7 +68,7 @@ fn main() -> eframe::Result {
         .with_app_id("mailalm")
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([960.0, 600.0])
-        // MailALM draws its own title bar (the design's teal bar with the window buttons).
+        // MailALM draws its own title bar (the design's grey bar with the window buttons).
         .with_decorations(false)
         // The taskbar's icon (the same on every MailALM window).
         .with_icon(app_icon::icon());
