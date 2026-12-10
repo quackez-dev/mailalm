@@ -11,6 +11,7 @@
 //! itself (AddAccount mockup) is `accounts.rs`.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Frame, Margin, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use mailalm_engine::Link;
@@ -139,7 +140,13 @@ pub(in crate::ui) struct SettingsUi {
     pub(in crate::ui) google_grants: HashMap<AccountId, (bool, bool)>,
     /// "Later" on the banner asking for those permissions: hidden until MailALM starts again.
     pub(in crate::ui) grants_later: bool,
+    /// Whether Windows starts MailALM at sign-in, as last read from Windows, and when.
+    startup: Option<(crate::tray::Startup, Instant)>,
 }
+
+/// How long what Windows says of MailALM's start is trusted before it is read again (it can change
+/// in Windows' startup apps while the setting is shown).
+const STARTUP_READ_EVERY: Duration = Duration::from_secs(2);
 
 /// "Back to Mail", at the top of the column: outlined, with its arrow.
 fn back_button(ui: &mut Ui) -> Response {
@@ -694,11 +701,56 @@ impl MailApp {
             card_title(ui, tr("Reminders"));
             muted(ui, tr("When a reminder rings, its window opens in the bottom-right corner of the screen, over the other windows, and Windows flashes MailALM in the taskbar. Reminders ring only while MailALM runs."));
         });
+        if cfg!(windows) {
+            ui.add_space(16.0);
+            self.notification_area_card(ui);
+        }
         if example {
             self.popup.example();
         }
         if changed && let Err(e) = self.settings.save() {
             self.warn(e);
+        }
+    }
+}
+
+impl MailApp {
+    /// The user's choice (2026-12-10): MailALM's icon in the notification area (`tray.rs`), and
+    /// MailALM started with Windows there, off by default. The switch shows what Windows has (the
+    /// user's Run key), read again every few seconds, not a copy kept in MailALM's settings.
+    fn notification_area_card(&mut self, ui: &mut Ui) {
+        use crate::tray::Startup;
+        let fresh = self.settings_ui.startup.as_ref().is_some_and(|(_, at)| at.elapsed() < STARTUP_READ_EVERY);
+        if !fresh {
+            self.settings_ui.startup = Some((crate::tray::startup(), Instant::now()));
+        }
+        let startup = self.settings_ui.startup.as_ref().map_or(Startup::Off, |(s, _)| s.clone());
+        let mut on = startup == Startup::On;
+        let mut asked: Option<bool> = None;
+        card(ui, |ui| {
+            card_title(ui, tr("Notification area"));
+            muted(ui, tr("MailALM's icon stays there while MailALM runs. Closing the window keeps MailALM running, out of the taskbar: a click on the icon shows the window again, and its right-click menu has Quit MailALM."));
+            ui.add_space(8.0);
+            if controls::switch_row(
+                ui,
+                &mut on,
+                tr("Start MailALM with Windows, in the notification area"),
+                tr("When you sign in to Windows, MailALM starts without its window: its icon only. For your Windows account alone."),
+            ) {
+                asked = Some(on);
+            }
+            match &startup {
+                Startup::TurnedOff => note(ui, tr("Turned off in Windows' startup apps: turning it on here turns it on there too.")),
+                Startup::Elsewhere(command) => note(ui, &trf!("Windows starts MailALM from another place: {command}", command = command)),
+                Startup::Off | Startup::On => {}
+            }
+        });
+        if let Some(on) = asked {
+            if let Err(e) = crate::tray::set_startup(on) {
+                self.warn(trf!("Windows refused this change: {error}", error = e));
+            }
+            // Read again at once: the switch shows what Windows has now.
+            self.settings_ui.startup = None;
         }
     }
 }

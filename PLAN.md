@@ -375,8 +375,9 @@ clic.
     (copie seulement) ;
   - un fichier dangereux ne se glisse pas : son nom le dit avant tout décodage, son contenu après. Il passe par
     Enregistrer dans un dossier et sa confirmation ;
-  - c'est un des deux modules `unsafe` de MailALM (`apps/mailalm/src/drag.rs`, Windows seulement) ; l'autre est
-    `crates/net/src/dns.rs`, l'appel à `DnsQuery_W` des images des expéditeurs (relu le 2026-12-09, sain).
+  - c'est un des trois modules `unsafe` de MailALM (`apps/mailalm/src/drag.rs`, Windows seulement) ; les autres
+    sont `crates/net/src/dns.rs`, l'appel à `DnsQuery_W` des images des expéditeurs (relu le 2026-12-09, sain), et
+    `apps/mailalm/src/tray.rs`, l'icône de la zone de notification et le démarrage avec Windows (2026-12-10).
 
 ### 10.2 Lecture des messages
 
@@ -500,7 +501,8 @@ clic.
   compte ne sont jamais redonnés (au-delà du plus grand trouvé dans le cache et les envois différés). Un worker
   arrêté n'écrit plus rien dans le cache ; une suppression de compte interrompue est terminée au démarrage.
 - **Une seule instance** : un verrou sur `%LOCALAPPDATA%\MailALM\instance.lock` ; une deuxième instance ramène la
-  première au premier plan et se termine.
+  première au premier plan et se termine (lancée avec `--tray`, par Windows à l'ouverture de session, elle se
+  termine sans la ramener).
 - Hôtes choisis par un message (images, désabonnement) : port 443 et adresse publique d'Internet seulement (ni
   boucle locale, ni réseau privé, ni lien local, ni IPv4 cachée dans IPv6), et la connexion se fait à l'adresse
   vérifiée. Toute requête HTTP a une échéance (15 min pour les API). Après une connexion gardée perdue, seule une
@@ -583,7 +585,14 @@ D'après la capture fournie (MailCraft), avec une identité propre à MailALM :
   - la **rédaction** et la **nouvelle réunion** s'ouvrent dans des **fenêtres séparées**, avec leurs propres
     boutons réduire, agrandir et fermer (lire un courriel en écrivant, plusieurs brouillons côte à côte) ;
   - « Ajouter un compte » et « Approuver une pièce jointe » sont des dialogues par-dessus la fenêtre ;
-- thèmes sombre et clair.
+- thèmes sombre et clair ;
+- **zone de notification** (décision du 2026-12-10) : l'icône de MailALM y est tant qu'il tourne ; fermer la
+  fenêtre principale la cache là (hors de la barre des tâches), seul « Quit MailALM » du menu de l'icône quitte
+  (avec la question de D-1 si du courrier n'est pas parti). Clic : la fenêtre revient ; clic droit : Open MailALM,
+  New mail, Send and receive all (F9), Quit MailALM. Infobulle « MailALM · N unread » (total des boîtes de
+  réception), sans pastille. Réglage (Notifications), désactivé par défaut : démarrer avec Windows dans la zone de
+  notification (valeur `MailALM` de la clé Run de l'utilisateur, `"<mailalm.exe>" --tray` ; Windows en est la
+  seule mémoire).
 
 Écrans à concevoir :
 

@@ -48,28 +48,35 @@ mod svg;
 mod tasks;
 mod theme;
 mod time;
+mod tray;
 mod ui;
 mod window;
 mod zones;
 
 fn main() -> eframe::Result {
-    // One MailALM at a time: one started while another runs brings that one to the front.
-    let instance = match instance::start() {
+    // Started by Windows as the user signs in (Settings, Notifications): in the notification
+    // area, without the window (`tray.rs`).
+    let in_tray = std::env::args_os().skip(1).any(|a| a == tray::TRAY_ARG);
+    // One MailALM at a time: one started while another runs brings that one to the front, unless
+    // it was started in the notification area.
+    let instance = match instance::start(!in_tray) {
         instance::Start::First(instance) => instance,
         instance::Start::Other => return Ok(()),
     };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("MailALM")
-            .with_app_id("mailalm")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([960.0, 600.0])
-            // MailALM draws its own title bar (the design's teal bar with the window buttons).
-            .with_decorations(false)
-            // The taskbar's icon (the same on every MailALM window).
-            .with_icon(app_icon::icon()),
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("MailALM")
+        .with_app_id("mailalm")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([960.0, 600.0])
+        // MailALM draws its own title bar (the design's teal bar with the window buttons).
+        .with_decorations(false)
+        // The taskbar's icon (the same on every MailALM window).
+        .with_icon(app_icon::icon());
+    // eframe shows the window after its first frame whatever the builder says; the app hides it
+    // in that same pass (`ui/tray.rs`). Not active, it does not take the focus meanwhile (winit
+    // shows it with SW_SHOWNOACTIVATE the first time).
+    let viewport = if in_tray { viewport.with_active(false) } else { viewport };
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     // The rich-text editor's toolbar draws the app's icons.
     mailalm_compose::set_toolbar_look(compose::toolbar_look());
     // The search's `before:` and `after:` days start at midnight here, not in UTC.
@@ -81,7 +88,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             instance.watch(&cc.egui_ctx);
-            Ok(Box::new(ui::MailApp::new(&cc.egui_ctx)))
+            Ok(Box::new(ui::MailApp::new(&cc.egui_ctx, in_tray)))
         }),
     )
 }

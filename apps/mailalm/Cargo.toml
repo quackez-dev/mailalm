@@ -8,7 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 # The workspace's lints, but `unsafe_code` denied rather than forbidden: dragging attachments to
-# Explorer (src/drag.rs) allows it in its one Windows module; nothing else in this crate may.
+# Explorer (src/drag.rs) and the notification area's icon with the start with Windows
+# (src/tray.rs) allow it, each in its one Windows module; nothing else in this crate may.
 [lints.rust]
 unsafe_code = "deny"
 
@@ -51,12 +52,15 @@ rfd = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Dragging attachments to Explorer (src/drag.rs): the shell's data object and drag loop. The
-# windows-sys already in our lock (eframe, egui-winit, mailalm-net), with the parts it needs.
+# notification area's icon, its window and menu, and the user's Run key (src/tray.rs). The
+# windows-sys already in our lock (eframe, egui-winit, mailalm-net), with the parts they need.
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

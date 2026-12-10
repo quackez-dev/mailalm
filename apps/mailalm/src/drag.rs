@@ -7,9 +7,10 @@
 //! drop source and its own picture). The drop copies the files: Explorer keeps their mark. Only
 //! copying is offered, never moving or linking.
 //!
-//! This is the app's only `unsafe` code (Windows only). It owns what it creates: each item id list
-//! is freed once, the data object is released once, OLE is left as many times as it was entered.
-//! Nothing it reads comes from a message: the paths are MailALM's own.
+//! This is one of the app's two modules with `unsafe` code (Windows only; the other is `tray.rs`).
+//! It owns what it creates: each item id list is freed once, the data object is released once, OLE
+//! is left as many times as it was entered. Nothing it reads comes from a message: the paths are
+//! MailALM's own.
 
 use std::path::{Path, PathBuf};
 

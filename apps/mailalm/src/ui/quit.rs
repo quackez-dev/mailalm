@@ -17,6 +17,10 @@
 //! MailALM open, said in the status bar; so does a server silent for longer than the drafts' two
 //! minutes. The scheduled messages are not asked about: kept on disk, they go at their time the
 //! next time MailALM is open.
+//!
+//! With MailALM's icon in the notification area (`tray.rs`, the user's choice of 2026-12-10),
+//! closing the main window (its ×, Alt+F4, Windows' own close) hides it there instead, and nothing
+//! is lost: only Quit MailALM, in the icon's menu, closes MailALM, held and asked about as above.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -45,6 +49,9 @@ pub(super) struct QuitState {
     closing: Option<Closing>,
     /// Nothing waits any more: the next close request goes through.
     allowed: bool,
+    /// Quit MailALM was chosen (the notification area's menu): a close that is not turned into
+    /// hiding the window. Forgotten with the rest when the user goes back to MailALM.
+    for_real: bool,
 }
 
 struct Closing {
@@ -97,6 +104,14 @@ impl MailApp {
     /// which runs even while the window is minimized.
     pub(super) fn quit_requested(&mut self, ctx: &egui::Context) {
         if self.quit.allowed || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        // With the icon in the notification area, closing the window hides it there: MailALM
+        // goes on (new mail, reminders, the MCP). Not without the icon: nothing could bring the
+        // window back.
+        if self.tray.is_some() && !self.quit.for_real {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::CancelClose);
+            super::tray::hide_main_window(ctx);
             return;
         }
         if !self.quit.asked && self.sending.unsent(&self.composes).is_empty() {
@@ -231,6 +246,13 @@ impl MailApp {
             }
             None => {}
         }
+    }
+
+    /// Quit MailALM (the notification area's menu): a close that goes through to MailALM's end,
+    /// held and asked about here as any close while mail has not left (the window then shown).
+    pub(super) fn quit_for_real(&mut self, ctx: &egui::Context) {
+        self.quit.for_real = true;
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
     }
 
     /// Nothing waits: MailALM closes.

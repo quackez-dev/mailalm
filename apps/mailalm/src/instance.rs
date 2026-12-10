@@ -3,7 +3,8 @@
 //! holds an exclusive lock on `instance.lock` in MailALM's folder on this PC for as long as it
 //! runs; one started after it (the installer's "Launch MailALM", then the shortcut) leaves a
 //! `show` file there, which the first looks for every half second to come to the front, and
-//! quits.
+//! quits. One started in the notification area (`--tray`, as Windows starts it at sign-in) leaves
+//! nothing: the one running stays as it is.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -33,12 +34,12 @@ pub enum Start {
     Other,
 }
 
-/// Takes the lock, or asks the MailALM that holds it to come to the front.
-pub fn start() -> Start {
-    start_in(&Settings::local_dir())
+/// Takes the lock, or asks the MailALM that holds it to come to the front (when `show`).
+pub fn start(show: bool) -> Start {
+    start_in(&Settings::local_dir(), show)
 }
 
-fn start_in(dir: &Path) -> Start {
+fn start_in(dir: &Path, show: bool) -> Start {
     let request = dir.join("show");
     let _ = std::fs::create_dir_all(dir);
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("instance.lock"));
@@ -46,7 +47,9 @@ fn start_in(dir: &Path) -> Start {
         Ok(file) => match file.try_lock() {
             Ok(()) => Some(file),
             Err(TryLockError::WouldBlock) => {
-                let _ = std::fs::write(&request, b"show");
+                if show {
+                    let _ = std::fs::write(&request, b"show");
+                }
                 return Start::Other;
             }
             Err(TryLockError::Error(_)) => None,
@@ -90,13 +93,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("made");
         std::fs::write(dir.join("show"), b"show").expect("written");
-        let Start::First(first) = start_in(&dir) else { panic!("the first one runs") };
+        let Start::First(first) = start_in(&dir, true) else { panic!("the first one runs") };
         assert!(first._lock.is_some());
         assert!(!dir.join("show").exists(), "an old request is not for this one");
-        assert!(matches!(start_in(&dir), Start::Other));
+        assert!(matches!(start_in(&dir, false), Start::Other));
+        assert!(!dir.join("show").exists(), "one started in the notification area asks nothing");
+        assert!(matches!(start_in(&dir, true), Start::Other));
         assert!(dir.join("show").exists(), "the second asked the first to come forward");
         drop(first);
-        assert!(matches!(start_in(&dir), Start::First(_)), "once the first has ended");
+        assert!(matches!(start_in(&dir, true), Start::First(_)), "once the first has ended");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
