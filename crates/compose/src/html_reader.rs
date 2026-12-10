@@ -72,7 +72,7 @@ struct Cached {
 pub(crate) struct ReaderState {
     cache: Option<Cached>,
     /// The pictures' textures, by content id (`None`: it could not be decoded).
-    textures: HashMap<String, Option<TextureHandle>>,
+    pub(crate) textures: HashMap<String, Option<TextureHandle>>,
     anchor: Spot,
     head: Spot,
     /// The link under the pointer in the last frame.
@@ -91,6 +91,18 @@ impl MessageHtml {
     /// (and asks).
     pub fn take_clicked_link(&mut self) -> Option<LinkHit> {
         self.state.clicked.take()
+    }
+
+    /// Takes over the pictures `old` (the same message, laid out before more of its web pictures
+    /// came) has already decoded, by content id: the window builds the message again each time
+    /// some arrive, and each picture was decoded and uploaded to the GPU again then (a message of
+    /// 30 pictures arriving one by one: hundreds of textures made and freed). Those `old` had and
+    /// this one no longer shows are freed with it.
+    pub fn keep_pictures_of(&mut self, old: MessageHtml) {
+        let shown: std::collections::HashSet<&str> = self.doc.images.iter().map(|i| i.content_id.as_str()).collect();
+        let mut textures = old.state.textures;
+        textures.retain(|id, _| shown.contains(id.as_str()));
+        self.state.textures = textures;
     }
 }
 

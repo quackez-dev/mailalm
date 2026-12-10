@@ -475,3 +475,20 @@ fn text_sizes_are_drawn_from_a_short_list() {
         assert!((drawn_size(size) - size).abs() <= 0.25 + 1e-4, "{size}");
     }
 }
+
+/// A message built again as its web pictures arrive keeps the pictures already decoded (and on
+/// the GPU) that it still shows; those it no longer shows go.
+#[test]
+fn pictures_decoded_before_are_kept_when_the_message_is_built_again() {
+    let a = InlineImage::with_content_id(png(4, 4), "a@x").unwrap();
+    let b = InlineImage::with_content_id(png(4, 4), "b@x").unwrap();
+    let mut old = MessageHtml::new("<img src=\"cid:a@x\"><img src=\"cid:b@x\">", &[a.clone(), b], &[]);
+    for id in ["a@x", "b@x", "gone@x"] {
+        old.state.textures.insert(id.to_owned(), None);
+    }
+    let mut new = MessageHtml::new("<img src=\"cid:a@x\">", &[a], &[]);
+    new.keep_pictures_of(old);
+    let mut kept: Vec<&str> = new.state.textures.keys().map(String::as_str).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, ["a@x"]);
+}

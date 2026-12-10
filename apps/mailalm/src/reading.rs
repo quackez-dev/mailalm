@@ -63,7 +63,12 @@ impl MessageView {
 
     fn convert(&mut self) {
         let Some(h) = &self.html else { return };
-        let page = MessageHtml::new(&h.html, &self.provided, &self.loaded);
+        let mut page = MessageHtml::new(&h.html, &self.provided, &self.loaded);
+        // Built again as web pictures arrive: the pictures already on the GPU are kept, not
+        // decoded and uploaded again each time.
+        if let Some(old) = self.page.take() {
+            page.keep_pictures_of(old);
+        }
         self.remote = page.remote().to_vec();
         self.page = Some(page);
     }
