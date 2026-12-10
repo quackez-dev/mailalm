@@ -1084,9 +1084,10 @@ impl MailApp {
             Page::Pim(p) => p.title().to_owned(),
             _ => trf!("{view} · {count} unread", view = self.view_name(), count = unread),
         };
-        // The mockup's header: 4 points around 30-point buttons.
+        // The redesign's title bar (2026-12-10, as eM Client's): 32 points, the title bar's grey,
+        // the window's buttons as Windows draws them, flush with the top-right corner.
         egui::Panel::top("title-bar")
-            .exact_size(38.0)
+            .exact_size(32.0)
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::new().fill(t::title()))
@@ -1096,33 +1097,35 @@ impl MailApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.add_space(12.0);
-                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                    ui.painter().rect_filled(logo, 6.0, Color32::WHITE);
-                    ui.painter().text(logo.center(), Align2::CENTER_CENTER, "M", fonts::bold(12.0), t::title());
-                    ui.add(egui::Label::new(RichText::new("MailALM").color(t::title_text()).font(fonts::bold(14.0))).selectable(false));
+                    // MailALM's icon, as the taskbar shows it.
+                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    if let Some(texture) = logo_texture(ui.ctx(), (16.0 * ui.ctx().pixels_per_point()).ceil() as u32) {
+                        ui.painter().image(texture.id(), logo, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    ui.add(egui::Label::new(RichText::new("MailALM").color(t::title_text()).font(fonts::semibold(13.0))).selectable(false));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.add_space(4.0);
-                        let size = vec2(40.0, 30.0);
-                        let hover = Color32::from_white_alpha(40);
+                        let size = vec2(46.0, 32.0);
+                        let hover = TitleHover { fill: t::raised(), radius: 0.0, ink: t::title_text() };
                         let ctx = ui.ctx().clone();
-                        if title_button(ui, Icon::Close, size, 14.0, 2.0, Color32::from_rgb(0xc4, 0x2b, 0x1c), tr("Close")).clicked() {
+                        // Windows' red under Close, its cross in white.
+                        let close = TitleHover { fill: Color32::from_rgb(0xc4, 0x2b, 0x1c), ink: Color32::WHITE, ..hover };
+                        if title_button(ui, Icon::Close, size, (14.0, 2.0), close, tr("Close")).clicked() {
                             // CraftTools: D-1. Held, and asked about, while mail has not left (`ui/quit.rs`).
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
-                        if title_button(ui, Icon::Maximize, size, 13.0, 2.0, hover, tr("Maximize or restore")).clicked() {
+                        if title_button(ui, Icon::Maximize, size, (13.0, 2.0), hover, tr("Maximize or restore")).clicked() {
                             window::toggle_maximized(&ctx);
                         }
-                        if title_button(ui, Icon::Minimize, size, 14.0, 2.0, hover, tr("Minimize")).clicked() {
+                        if title_button(ui, Icon::Minimize, size, (14.0, 2.0), hover, tr("Minimize")).clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                         }
                         // The line between the window's buttons and MailALM's.
                         ui.add_space(8.0);
-                        let (line, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
-                        ui.painter().rect_filled(line, 0.0, Color32::from_white_alpha(77));
+                        let (line, _) = ui.allocate_exact_size(vec2(1.0, 16.0), Sense::hover());
+                        ui.painter().rect_filled(line, 0.0, t::line());
                         ui.add_space(8.0);
-                        let small = vec2(32.0, 30.0);
-                        if title_button(ui, Icon::Sliders, small, 16.0, 1.8, hover, tr("Settings")).clicked() {
+                        if title_button(ui, Icon::Sliders, vec2(32.0, 28.0), (16.0, 1.8), TitleHover { radius: 4.0, ..hover }, tr("Settings")).clicked() {
                             self.page = if self.page == Page::Settings { Page::Mail } else { Page::Settings };
                             self.create_menu = None;
                         }
@@ -1130,7 +1133,7 @@ impl MailApp {
                         // bar, after "New", as eM Client's Refresh.
                         ui.add_space(10.0);
                         ui.centered_and_justified(|ui| {
-                            ui.add(egui::Label::new(RichText::new(title).color(t::title_text().gamma_multiply(0.92)).size(12.0)).selectable(false).truncate());
+                            ui.add(egui::Label::new(RichText::new(title).color(t::muted()).size(12.0)).selectable(false).truncate());
                         });
                     });
                 });
@@ -1138,35 +1141,69 @@ impl MailApp {
     }
 }
 
-/// A button of the title bar: its icon (`side` points, a line `width` wide in the 24 box) in
-/// white, `hover_fill` under it on hover, and its tooltip.
-fn title_button(ui: &mut Ui, icon: Icon, size: Vec2, side: f32, width: f32, hover_fill: Color32, tooltip: &str) -> Response {
+/// How a button of the title bar looks under the pointer: the fill, its corners (none for the
+/// window's buttons, flush with the window's edge as Windows draws them), the icon's ink.
+#[derive(Clone, Copy)]
+struct TitleHover {
+    fill: Color32,
+    radius: f32,
+    ink: Color32,
+}
+
+/// A button of the title bar: its icon (`icon_size`: `side` points, a line `width` wide in the 24
+/// box) in the title's ink, as `hover` says under the pointer, and its tooltip.
+fn title_button(ui: &mut Ui, icon: Icon, size: Vec2, icon_size: (f32, f32), hover: TitleHover, tooltip: &str) -> Response {
+    let (side, width) = icon_size;
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    if response.hovered() {
-        ui.painter().rect_filled(rect, 6.0, hover_fill);
-    }
-    icons::paint_with(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)), icon, t::title_text(), width);
+    let ink = if response.hovered() {
+        ui.painter().rect_filled(rect, hover.radius, hover.fill);
+        hover.ink
+    } else {
+        t::title_text()
+    };
+    icons::paint_with(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(side)), icon, ink, width);
     response.on_hover_text(tooltip)
+}
+
+/// MailALM's icon for the title bar, `side` pixels wide: the picture of `windows/mailalm.ico`
+/// made for that size (at 100 % the 16-pixel one, drawn sharp for it), uploaded once per size
+/// (the screen's scale can change) and kept in egui's memory. None if the icon could not be read.
+fn logo_texture(ctx: &egui::Context, side: u32) -> Option<egui::TextureHandle> {
+    let id = Id::new(("mailalm-title-logo", side));
+    if let Some(made) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return made;
+    }
+    let texture = crate::app_icon::picture(side).map(|icon| {
+        let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+        ctx.load_texture("mailalm-title-logo", image, egui::TextureOptions::LINEAR)
+    });
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
 }
 
 // ---- command bar ------------------------------------------------------------------------------
 
-/// The line between groups of commands (1 x 22, 6 points on each side).
+/// The line between groups of commands (1 x 18, 6 points on each side).
 fn separator(ui: &mut Ui) {
     ui.add_space(2.0);
-    let (r, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, t::line());
     ui.add_space(2.0);
 }
 
-/// A command of the bar: its 16-point icon and its label, flat until hovered.
+/// The height of the command bar's buttons (the redesign's compact bar: 28 points in 4 points of
+/// margin, as eM Client's), and their corners.
+const BAR_BUTTON: f32 = 28.0;
+const BAR_RADIUS: u8 = 4;
+
 /// "Sync" of the command bar, after "New" (every page has it there).
 pub fn sync_button(ui: &mut Ui) -> Response {
     tool(ui, Icon::Refresh, tr("Sync")).on_hover_text(tr("Send and receive all accounts (F9)"))
 }
 
+/// A command of the bar: its 16-point icon and its label, flat until hovered.
 fn tool(ui: &mut Ui, icon: Icon, label: &str) -> Response {
-    ui.add(Button::new((icons::atom_sized(icon, 16.0), RichText::new(label).color(t::text()))).frame_when_inactive(false).gap(6.0))
+    ui.add(Button::new((icons::atom_sized(icon, 16.0), RichText::new(label).color(t::text()))).frame_when_inactive(false).gap(6.0).min_size(vec2(0.0, BAR_BUTTON)).corner_radius(BAR_RADIUS))
 }
 
 /// Where a menu of commands is drawn.
@@ -1187,7 +1224,11 @@ enum MenuPlace {
 fn menu_of(ui: &mut Ui, place: MenuPlace, icon: Icon, label: &str, add_contents: impl FnOnce(&mut Ui)) -> Response {
     match place {
         MenuPlace::Bar => {
-            let button = Button::new((icons::atom_sized(icon, 16.0), RichText::new(label).color(t::text()), icons::atom(Icon::ChevronDown))).frame_when_inactive(false).gap(6.0);
+            let button = Button::new((icons::atom_sized(icon, 16.0), RichText::new(label).color(t::text()), icons::atom(Icon::ChevronDown)))
+                .frame_when_inactive(false)
+                .gap(6.0)
+                .min_size(vec2(0.0, BAR_BUTTON))
+                .corner_radius(BAR_RADIUS);
             egui::menu::MenuButton::from_button(button).ui(ui, add_contents).0
         }
         MenuPlace::Pane => {
@@ -1228,7 +1269,9 @@ impl MailApp {
     fn command_bar(&mut self, ui: &mut Ui) {
         egui::Panel::top("command-bar")
             .resizable(false)
-            .frame(Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(12, 8)))
+            // 4 points above and below the 28-point buttons and the "New mail" button's two lines:
+            // a bar of about 38 points (54 before the redesign).
+            .frame(Frame::new().fill(t::panel()).inner_margin(Margin::symmetric(8, 4)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // The calendar, contacts and tasks have their own commands.
@@ -1240,9 +1283,10 @@ impl MailApp {
                         }
                         return;
                     }
-                    // The mockup's toolbar: 4 points between commands, 7 x 9 inside them.
+                    // The redesign's toolbar: 4 points between commands, 5 x 8 inside them (the
+                    // buttons' height is set: 28).
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().button_padding = vec2(9.0, 7.0);
+                    ui.spacing_mut().button_padding = vec2(8.0, 5.0);
                     self.new_mail_button(ui);
                     if sync_button(ui).clicked() {
                         self.sync_all();
@@ -1290,9 +1334,10 @@ impl MailApp {
         self.say(tr("Checking every account for new mail…"));
     }
 
-    /// "New mail", with the focused account's name under it, and its arrow. Its width follows its
-    /// texts, measured in the language shown (the mockup's: 12 points, the 16-point plus, 8
-    /// points, the texts, 12 points; then the 27-point arrow).
+    /// "New mail", with the focused account's name under it (the user asked to keep it), and its
+    /// arrow: the one orange button. Its width follows its texts, measured in the language shown
+    /// (the redesign's: 10 points, the 14-point plus, 7 points, the texts, 10 points; then the
+    /// 22-point arrow). As high as its two lines and 4 points, 30 at least.
     fn new_mail_button(&mut self, ui: &mut Ui) {
         let action = self.ws.new_mail();
         let sender = match action {
@@ -1302,30 +1347,32 @@ impl MailApp {
         let (main, arrow) = ui
             .scope(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let ink = t::on_accent();
-                let title = ui.painter().layout_no_wrap(tr("New mail").to_owned(), fonts::semibold(13.0), ink);
-                let under = sender.as_ref().map(|name| ui.painter().layout_no_wrap(name.clone(), fonts::regular(11.0), ink));
+                let ink = t::on_new();
+                let title = ui.painter().layout_no_wrap(tr("New mail").to_owned(), fonts::semibold(12.5), ink);
+                let under = sender.as_ref().map(|name| ui.painter().layout_no_wrap(name.clone(), fonts::regular(10.0), ink));
                 // A very long account name is cut, not the button made huge.
                 let text_width = under.as_ref().map_or(0.0, |g| g.size().x).min(220.0).max(title.size().x);
                 let text_height = title.size().y + under.as_ref().map_or(0.0, |g| g.size().y);
-                let h = (text_height + 6.0).max(38.0);
-                let (main_rect, main) = ui.allocate_exact_size(vec2(12.0 + 16.0 + 8.0 + text_width.ceil() + 12.0, h), Sense::click());
-                let (arrow_rect, arrow) = ui.allocate_exact_size(vec2(27.0, h), Sense::click());
+                let h = (text_height + 4.0).max(30.0);
+                let (main_rect, main) = ui.allocate_exact_size(vec2(10.0 + 14.0 + 7.0 + text_width.ceil() + 10.0, h), Sense::click());
+                let (arrow_rect, arrow) = ui.allocate_exact_size(vec2(22.0, h), Sense::click());
                 let p = ui.painter();
-                let fill = |r: &Response| if r.hovered() { t::accent_text() } else { t::accent() };
-                p.rect_filled(main_rect, CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, fill(&main));
-                p.rect_filled(arrow_rect, CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 }, fill(&arrow));
-                p.line_segment([arrow_rect.left_top(), arrow_rect.left_bottom()], Stroke::new(1.0, Color32::from_black_alpha(64)));
-                icons::paint(p, Rect::from_center_size(pos2(main_rect.left() + 20.0, main_rect.center().y), Vec2::splat(16.0)), Icon::Plus, ink);
-                let text_x = main_rect.left() + 36.0;
+                // Hovered: the orange a tenth of the way to black (its ink stays dark on it).
+                let fill = |r: &Response| if r.hovered() { t::new_fill().lerp_to_gamma(Color32::BLACK, 0.1) } else { t::new_fill() };
+                p.rect_filled(main_rect, CornerRadius { nw: BAR_RADIUS, sw: BAR_RADIUS, ne: 0, se: 0 }, fill(&main));
+                p.rect_filled(arrow_rect, CornerRadius { nw: 0, sw: 0, ne: BAR_RADIUS, se: BAR_RADIUS }, fill(&arrow));
+                // The thin line between the two parts, a darker orange.
+                p.line_segment([arrow_rect.left_top() + vec2(0.0, 5.0), arrow_rect.left_bottom() - vec2(0.0, 5.0)], Stroke::new(1.0, Color32::from_black_alpha(56)));
+                icons::paint(p, Rect::from_center_size(pos2(main_rect.left() + 17.0, main_rect.center().y), Vec2::splat(14.0)), Icon::Plus, ink);
+                let text_x = main_rect.left() + 31.0;
                 let top = main_rect.center().y - text_height / 2.0;
                 let under_height = under.as_ref().map_or(0.0, |g| g.size().y);
                 p.galley(pos2(text_x, top), title, ink);
                 if let Some(g) = under {
-                    let clip = Rect::from_min_max(pos2(text_x, main_rect.top()), pos2(main_rect.right() - 12.0, main_rect.bottom()));
+                    let clip = Rect::from_min_max(pos2(text_x, main_rect.top()), pos2(main_rect.right() - 10.0, main_rect.bottom()));
                     p.with_clip_rect(clip).galley(pos2(text_x, top + text_height - under_height), g, ink);
                 }
-                icons::paint_with(p, Rect::from_center_size(arrow_rect.center(), Vec2::splat(13.0)), Icon::ChevronDown, ink, 2.2);
+                icons::paint_with(p, Rect::from_center_size(arrow_rect.center(), Vec2::splat(12.0)), Icon::ChevronDown, ink, 2.2);
                 (main, arrow)
             })
             .inner;
@@ -1466,8 +1513,9 @@ impl MailApp {
 fn menu_row(ui: &mut Ui, dot: Option<Color32>, label: &str, detail: &str, right: &str, current: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
     let p = ui.painter_at(rect);
+    // The current line on the selected folder's grey: the accent's check and note read on it.
     if current {
-        p.rect_filled(rect, 6.0, t::sel());
+        p.rect_filled(rect, 6.0, t::folder_sel());
     } else if response.hovered() {
         p.rect_filled(rect, 6.0, t::panel2());
     }
@@ -1544,12 +1592,12 @@ impl Default for FolderLine<'_> {
 }
 
 /// A line of the folder pane, as the mockup draws them: icon, name, count; the current one on the
-/// selection colour.
+/// selected folder's grey (eM Client's: the blue is the selected message's).
 fn folder_line(ui: &mut Ui, l: FolderLine<'_>) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), l.height), Sense::click());
     let p = ui.painter_at(rect);
     if l.selected {
-        p.rect_filled(rect, 6.0, t::sel());
+        p.rect_filled(rect, 6.0, t::folder_sel());
     } else if response.hovered() {
         p.rect_filled(rect, 6.0, t::raised());
     }
@@ -1641,8 +1689,11 @@ impl MailApp {
                         let active = self.page == page || (page == Page::Mail && self.page == Page::Settings);
                         let rect = Rect::from_center_size(pos2(row.left() + step * (n as f32 + 0.5), row.center().y), vec2(40.0, 36.0));
                         let response = ui.interact(rect, ui.scope_id().with(("mailalm-module", n)), Sense::click()).on_hover_text(label);
+                        // The module shown: its icon in the accent over a short accent bar (eM
+                        // Client's), on the selected folder's grey.
                         if active {
-                            ui.painter().rect_filled(rect, 8.0, t::sel());
+                            ui.painter().rect_filled(rect, 8.0, t::folder_sel());
+                            ui.painter().rect_filled(Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 1.0), vec2(16.0, 2.0)), 1.0, t::accent());
                         } else if response.hovered() {
                             ui.painter().rect_filled(rect, 8.0, t::raised());
                         }
@@ -2144,12 +2195,13 @@ fn list_title(ui: &mut Ui, title: &str, subtitle: &str, swatch: Color32) {
     }
 }
 
-/// A quick filter's chip: 12 points, rounded; the one chosen in the accent colours.
+/// A quick filter's chip: 12 points, rounded; the one chosen outlined in the accent, on the
+/// selected folder's grey.
 fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), fonts::regular(12.0), Color32::PLACEHOLDER);
     let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 22.0, 24.0), Sense::click());
     let (fill, line, ink) = if on {
-        (t::sel(), t::accent(), t::accent_text())
+        (t::folder_sel(), t::accent(), t::accent_text())
     } else if response.hovered() {
         (t::raised(), t::line(), t::text())
     } else {
@@ -2256,8 +2308,14 @@ fn row_trash_rect(row: Rect) -> Rect {
 /// the 24-point avatar, 10 points, then the sender and the date, the subject with its clip (grey
 /// once read), and the chip of a follow-up without an answer; a line under it. No preview: the
 /// search still finds it. While hovered, a Trash button on the right, on the subject's line.
+/// Selected, the line is solid blue (the redesign's, as eM Client's): its texts and marks are
+/// then written in the selection's own inks, the accent and the greys not reading on it.
 fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
-    if look.selected {
+    let on_sel = look.selected;
+    // The ink of what is secondary (the date, a read subject, the clip, a flag's outline), of an
+    // unread subject and date, and of the unread dot.
+    let (secondary, unread_ink, dot) = if on_sel { (t::sel_muted(), t::sel_muted(), t::sel_text()) } else { (t::faint(), t::accent_text(), t::accent()) };
+    if on_sel {
         p.rect_filled(rect, 0.0, t::sel());
     } else if look.hovered {
         p.rect_filled(rect, 0.0, t::raised());
@@ -2271,14 +2329,14 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     // Not read: an accent dot of 8 points on the sender's line (as eM Client's). It stays while
     // the line is hovered.
     if unread {
-        p.circle_filled(pos2(rect.left() + ROW_MARK_X, rect.top() + ROW_SENDER_Y), 4.0, t::accent());
+        p.circle_filled(pos2(rect.left() + ROW_MARK_X, rect.top() + ROW_SENDER_Y), 4.0, dot);
     }
     // The flag, level with the avatar's centre, or under the dot.
     let flag = Rect::from_center_size(row_flag_center(rect, unread), Vec2::splat(13.0));
     if m.flags.flagged {
         icons::paint_flag_filled(p, flag, t::danger());
     } else if look.hovered {
-        icons::paint(p, flag, Icon::Flag, if look.flag_hovered { t::danger() } else { t::faint() });
+        icons::paint(p, flag, Icon::Flag, if look.flag_hovered { t::danger() } else { secondary });
     }
     let avatar = pos2(rect.left() + ROW_AVATAR_LEFT + ROW_AVATAR_RADIUS, rect.top() + ROW_AVATAR_Y);
     paint_avatar(p, avatar, ROW_AVATAR_RADIUS, look.picture, avatar_color(&m.from.address), from, fonts::semibold(9.5));
@@ -2288,18 +2346,19 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
     let (line1, line2) = (rect.top() + ROW_SENDER_Y, rect.top() + ROW_SUBJECT_Y);
     let weight = |size: f32| if unread { fonts::semibold(size) } else { fonts::regular(size) };
     // The date always shows; the texts before it end with "…" when too long (as eM Client's).
-    let time_rect = p.text(pos2(right, line1), Align2::RIGHT_CENTER, time::short(m.date), weight(11.5), if unread { t::accent_text() } else { t::faint() });
-    one_line(p, x, line1, time_rect.left() - 8.0, from, weight(12.5), t::text());
+    let time_rect = p.text(pos2(right, line1), Align2::RIGHT_CENTER, time::short(m.date), weight(11.5), if unread { unread_ink } else { secondary });
+    one_line(p, x, line1, time_rect.left() - 8.0, from, weight(12.5), if on_sel { t::sel_text() } else { t::text() });
     // The subject stops before the Trash button while it shows.
     let text_right = if look.trash.is_some() { row_trash_rect(rect).left() - 5.0 } else { right };
     // The clip at the end of the subject's line.
     let mut marks_left = text_right;
     if m.has_attachments {
-        icons::paint(p, Rect::from_min_size(pos2(marks_left - 13.0, line2 - 6.5), Vec2::splat(13.0)), Icon::Clip, t::faint());
+        icons::paint(p, Rect::from_min_size(pos2(marks_left - 13.0, line2 - 6.5), Vec2::splat(13.0)), Icon::Clip, secondary);
         marks_left -= 19.0;
     }
     let subject = if m.subject.is_empty() { tr("(no subject)") } else { m.subject.as_str() };
-    one_line(p, x, line2, marks_left - 4.0, subject, weight(12.5), if unread { t::accent_text() } else { t::muted() });
+    let read_subject = if on_sel { t::sel_muted() } else { t::muted() };
+    one_line(p, x, line2, marks_left - 4.0, subject, weight(12.5), if unread { unread_ink } else { read_subject });
     if look.no_reply {
         let text = p.layout_no_wrap(tr("No reply yet").to_owned(), fonts::regular(11.0), t::muted());
         let chip = Rect::from_min_size(pos2(x, rect.top() + ROW_HEIGHT - 3.0), vec2(7.0 + 11.0 + 4.0 + text.size().x + 7.0, 19.0));
@@ -2313,7 +2372,8 @@ fn message_row(p: &Painter, rect: Rect, m: &Summary, look: RowLook) {
         if over {
             p.rect_filled(button, 5.0, t::line());
         }
-        icons::paint_with(p, Rect::from_center_size(button.center(), Vec2::splat(15.0)), Icon::Trash, if over { t::text() } else { t::muted() }, 1.8);
+        let idle = if on_sel { t::sel_muted() } else { t::muted() };
+        icons::paint_with(p, Rect::from_center_size(button.center(), Vec2::splat(15.0)), Icon::Trash, if over { t::text() } else { idle }, 1.8);
     }
 }
 

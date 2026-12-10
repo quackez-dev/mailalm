@@ -202,7 +202,7 @@ impl MailApp {
                 if more > 0 {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), MORE), Sense::click());
                     if resp.hovered() {
-                        ui.painter().rect_filled(r, 0.0, t::sel());
+                        ui.painter().rect_filled(r, 0.0, t::folder_sel());
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     ui.painter().line_segment([r.left_top(), r.right_top()], (1.0, t::line()));
@@ -294,8 +294,9 @@ fn card(ui: &mut Ui, n: usize, a: &Arrival, account: &str, color: Color32, pictu
     if n > 0 {
         painter.line_segment([body.left_top(), body.right_top()], (1.0, t::line()));
     }
+    // The popup is raised: a step above it under the pointer.
     if open.hovered() {
-        painter.rect_filled(body.shrink(1.0), 0.0, t::sel());
+        painter.rect_filled(body.shrink(1.0), 0.0, t::folder_sel());
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     if open.clicked() {
@@ -306,7 +307,8 @@ fn card(ui: &mut Ui, n: usize, a: &Arrival, account: &str, color: Color32, pictu
     painter.text(pos2(body.left() + PAD + 12.0, body.top() + 20.0), Align2::LEFT_CENTER, "MailALM", fonts::regular(12.0), t::muted());
     let close = Rect::from_center_size(pos2(body.right() - PAD - 4.0, body.top() + 20.0), vec2(24.0, 24.0));
     let mut c = ui.new_child(UiBuilder::new().max_rect(close).layout(Layout::left_to_right(Align::Center)));
-    if icons::button(&mut c, Icon::Close, vec2(24.0, 24.0), t::muted(), t::sel(), tr("Close")).clicked() {
+    // On the card, itself that grey under the pointer: the line's, a step further.
+    if icons::button(&mut c, Icon::Close, vec2(24.0, 24.0), t::muted(), t::line(), tr("Close")).clicked() {
         act = Some(Act::Close);
     }
     // The avatar, then the sender, subject, first words and account.
@@ -332,7 +334,7 @@ fn card(ui: &mut Ui, n: usize, a: &Arrival, account: &str, color: Color32, pictu
         let r = Rect::from_min_size(pos2(row.left() + third * i as f32, row.top()), vec2(third, ACTIONS));
         let resp = ui.interact(r, Id::unique(("mailalm-popup-action", n, i)), Sense::click());
         if resp.hovered() {
-            painter.rect_filled(r.shrink(5.0), 4.0, t::sel());
+            painter.rect_filled(r.shrink(5.0), 4.0, t::folder_sel());
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         icons::paint(&painter, Rect::from_center_size(pos2(r.center().x, r.top() + 19.0), vec2(16.0, 16.0)), icon, t::text());

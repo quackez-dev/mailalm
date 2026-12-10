@@ -473,7 +473,7 @@ impl MailApp {
     /// ··· in the command bar: mark as read or unread, sync the folder, export.
     pub(super) fn more_menu(&mut self, ui: &mut Ui) {
         let mut more: Option<usize> = None;
-        let button = Button::new(icons::atom_sized(Icon::More, 16.0)).frame_when_inactive(false).min_size(vec2(32.0, 32.0));
+        let button = Button::new(icons::atom_sized(Icon::More, 16.0)).frame_when_inactive(false).min_size(Vec2::splat(super::BAR_BUTTON)).corner_radius(super::BAR_RADIUS);
         let (response, _) = egui::menu::MenuButton::from_button(button).ui(ui, |ui| {
             for (n, icon, item) in [(0, Icon::Check, tr("Mark as read")), (1, Icon::Mail, tr("Mark as unread")), (2, Icon::Refresh, tr("Sync this folder now"))] {
                 if menu_item(ui, icon, item, true) {

@@ -531,7 +531,7 @@ fn view_group(ui: &mut Ui, view: &mut CalendarView) {
                 let (l, r) = (if i == 0 { 7 } else { 0 }, if i == last { 7 } else { 0 });
                 let radius = CornerRadius { nw: l, sw: l, ne: r, se: r };
                 let text = RichText::new(m.label()).font(if on { fonts::semibold(13.0) } else { fonts::regular(13.0) }).color(if on { t::accent_text() } else { t::text() });
-                let b = if on { Button::new(text).fill(t::sel()) } else { Button::new(text).frame_when_inactive(false) };
+                let b = if on { Button::new(text).fill(t::folder_sel()) } else { Button::new(text).frame_when_inactive(false) };
                 if look::add(ui, true, vec2(10.0, 5.0), b.corner_radius(radius)).clicked() {
                     view.mode = m;
                 }
@@ -579,7 +579,7 @@ impl Pim {
         let on = v.overlay;
         let text = RichText::new(tr("Availability: all accounts")).font(fonts::regular(13.0)).color(if on { t::accent_text() } else { t::text() });
         let b = Button::new((busy_swatch(), text)).corner_radius(8).stroke(Stroke::new(1.0, if on { t::accent() } else { t::line() }));
-        let b = if on { b.fill(t::sel()) } else { b.frame_when_inactive(false) };
+        let b = if on { b.fill(t::folder_sel()) } else { b.frame_when_inactive(false) };
         if look::add(ui, true, vec2(10.0, 5.0), b).on_hover_text(tr("Draws the time taken in every calendar of every account, hidden ones too, beside each day.")).clicked() {
             v.overlay = !v.overlay;
         }
@@ -765,7 +765,7 @@ fn mini_month(ui: &mut Ui, view: &mut CalendarView) {
             let (bg, fg, strong) = if d == today {
                 (t::accent(), t::on_accent(), true)
             } else if in_view(d) {
-                (t::sel(), t::text(), true)
+                (t::folder_sel(), t::text(), true)
             } else if response.hovered() {
                 (t::raised(), if dm == m { t::text() } else { t::faint() }, false)
             } else {
@@ -1043,14 +1043,22 @@ fn month(ui: &mut Ui, view: &mut CalendarView, data: &BTreeMap<AccountId, Accoun
                 let response = ui.interact(line, Id::unique(("mailalm-calendar-month-item", it.account.0, it.event, it.start, d)), Sense::click());
                 let colors = view.color(it, data, cx);
                 let lp = p.with_clip_rect(line);
-                if view.is_selected(it, data) {
+                // Selected: the selection's blue, its own inks on it.
+                let selected = view.is_selected(it, data);
+                if selected {
                     lp.rect_filled(line, 4.0, t::sel());
                 } else if response.hovered() {
                     lp.rect_filled(line, 4.0, t::raised());
                 }
                 lp.circle_filled(pos2(line.left() + 5.0, line.center().y), 3.5, colors.1);
                 let label = if it.all_day { it.shown_title().to_owned() } else { format!("{} {}", time::clock(it.start), it.shown_title()) };
-                look::text_cut(&lp, pos2(line.left() + 12.0, line.center().y), Align2::LEFT_CENTER, &label, fonts::regular(11.5), if it.tentative { t::muted() } else { t::text() }, line.width() - 14.0);
+                let ink = match (selected, it.tentative) {
+                    (true, true) => t::sel_muted(),
+                    (true, false) => t::sel_text(),
+                    (false, true) => t::muted(),
+                    (false, false) => t::text(),
+                };
+                look::text_cut(&lp, pos2(line.left() + 12.0, line.center().y), Align2::LEFT_CENTER, &label, fonts::regular(11.5), ink, line.width() - 14.0);
                 item_clicks(&response, view, it, data, actions);
             }
             if here.len() > lines {
@@ -1093,17 +1101,20 @@ fn list(ui: &mut Ui, view: &CalendarView, data: &BTreeMap<AccountId, AccountPim>
             for it in here {
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                 let p = ui.painter_at(rect);
-                if view.is_selected(it, data) {
+                // Selected: the selection's blue, its own inks on it.
+                let selected = view.is_selected(it, data);
+                if selected {
                     p.rect_filled(rect, 6.0, t::sel());
                 } else if response.hovered() {
                     p.rect_filled(rect, 6.0, t::raised());
                 }
+                let (text, muted, faint) = if selected { (t::sel_text(), t::sel_muted(), t::sel_muted()) } else { (t::text(), t::muted(), t::faint()) };
                 let when = if it.all_day { tr("all day").to_owned() } else { format!("{} – {}", time::clock(it.start), time::clock(it.end)) };
-                p.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, when, fonts::regular(12.0), t::muted());
+                p.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, when, fonts::regular(12.0), muted);
                 let colors = view.color(it, data, cx);
                 p.rect_filled(Rect::from_center_size(pos2(rect.left() + 122.0, rect.center().y), vec2(3.0, 18.0)), 1.0, colors.1);
-                let title = p.text(pos2(rect.left() + 132.0, rect.center().y), Align2::LEFT_CENTER, it.shown_title(), fonts::semibold(13.0), if it.tentative { t::muted() } else { t::text() });
-                p.text(pos2(title.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, cx.name(it.account), fonts::regular(11.5), t::faint());
+                let title = p.text(pos2(rect.left() + 132.0, rect.center().y), Align2::LEFT_CENTER, it.shown_title(), fonts::semibold(13.0), if it.tentative { muted } else { text });
+                p.text(pos2(title.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, cx.name(it.account), fonts::regular(11.5), faint);
                 item_clicks(&response, view, it, data, actions);
             }
         }

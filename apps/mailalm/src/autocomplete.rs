@@ -274,8 +274,9 @@ fn show(ui: &mut Ui, id: Id, text: &mut String, width: f32, hint: &str, people: 
 fn row(ui: &mut Ui, people: &People<'_>, s: &Suggestion, selected: bool) -> RowAction {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::CLICK);
     let painter = ui.painter().clone();
+    // The row Enter would add on the selected folder's grey: its greys and the accent read on it.
     if selected {
-        painter.rect_filled(rect, 6, t::sel());
+        painter.rect_filled(rect, 6, t::folder_sel());
     }
     let address = s.person.address.as_str();
     let name = s.person.name.as_str();

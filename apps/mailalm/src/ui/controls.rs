@@ -24,11 +24,11 @@ pub(crate) fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// A card that asks for attention: the selection's colour, a line in the accent (a rule's
-/// preview, what an agent waits for).
+/// A card that asks for attention: a line in the accent around the selected folder's grey (a
+/// rule's preview, what an agent waits for). Not the selection's blue: any text reads on it.
 pub(crate) fn accent_card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
-        .fill(t::sel())
+        .fill(t::folder_sel())
         .stroke(Stroke::new(1.0, t::accent()))
         .corner_radius(10)
         .inner_margin(Margin::same(14))
@@ -166,7 +166,7 @@ impl Look {
         Look {
             fg: t::on_accent(),
             bg: t::accent(),
-            hover_bg: t::accent_text(),
+            hover_bg: t::accent_hover(),
             stroke: None,
             radius: 8,
             pad: vec2(14.0, 7.0),
@@ -183,7 +183,7 @@ impl Look {
 
     /// Outlined in the accent ("New rule").
     pub fn outline_accent() -> Look {
-        Look { fg: t::accent_text(), bg: Color32::TRANSPARENT, hover_bg: t::sel(), stroke: Some(t::accent()), pad: vec2(12.0, 5.0), ..Look::primary() }
+        Look { fg: t::accent_text(), bg: Color32::TRANSPARENT, hover_bg: t::folder_sel(), stroke: Some(t::accent()), pad: vec2(12.0, 5.0), ..Look::primary() }
     }
 
     /// Text alone, in a colour ("Show matches", "Refuse").
@@ -254,13 +254,13 @@ pub(crate) fn small(ui: &mut Ui, text: &str) -> Response {
     button(ui, text, &Look::small())
 }
 
-/// A tab with an account's colour dot ("Outlook", "Gmail"…): the selection's colour and an
+/// A tab with an account's colour dot ("Outlook", "Gmail"…): the selected folder's grey and an
 /// accent line when it is the one shown.
 pub(crate) fn account_tab(ui: &mut Ui, color: Color32, text: &str, selected: bool) -> Response {
     let look = Look {
         fg: t::text(),
-        bg: if selected { t::sel() } else { Color32::TRANSPARENT },
-        hover_bg: if selected { t::sel() } else { t::panel2() },
+        bg: if selected { t::folder_sel() } else { Color32::TRANSPARENT },
+        hover_bg: if selected { t::folder_sel() } else { t::panel2() },
         stroke: Some(if selected { t::accent() } else { t::line() }),
         radius: 8,
         pad: vec2(12.0, 6.0),
@@ -309,7 +309,7 @@ pub(crate) fn dot_chip(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Res
 }
 
 /// A choice among a few, side by side in one outlined box (the mockups' access levels): the one
-/// chosen in the selection's colour. The one clicked, if another.
+/// chosen in the accent on the selected folder's grey. The one clicked, if another.
 pub(crate) fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &[(T, &str)]) -> Option<T> {
     let mut picked = None;
     let font = fonts::regular(12.5);
@@ -342,7 +342,7 @@ pub(crate) fn segmented<T: Copy + PartialEq>(ui: &mut Ui, current: T, options: &
             se: if i == last { 8 } else { 0 },
         };
         let fill = if on {
-            t::sel()
+            t::folder_sel()
         } else if response.hovered() {
             t::panel2()
         } else {

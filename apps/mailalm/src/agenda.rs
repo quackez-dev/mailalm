@@ -367,8 +367,8 @@ pub mod look {
         add(ui, enabled, vec2(10.0, 7.0), b.frame_when_inactive(false).corner_radius(6))
     }
 
-    /// A choice among a few, as a chip: outlined in the accent and filled with the selection
-    /// colour when chosen (Suggested times…). `lead`: an icon before the text, or none.
+    /// A choice among a few, as a chip: outlined in the accent and filled with the selected
+    /// folder's grey when chosen (Suggested times…). `lead`: an icon before the text, or none.
     pub fn choice(ui: &mut Ui, enabled: bool, on: bool, lead: Lead, text: &str, radius: u8) -> Response {
         let color = if on { t::accent_text() } else { t::text() };
         let text = label(text, 13.0, on, color);
@@ -376,7 +376,7 @@ pub mod look {
             Lead::None => Button::new(text),
             Lead::Icon(i) => Button::new((self::icon(i, 15.0, color), text)),
         };
-        let b = b.fill(if on { t::sel() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { t::accent() } else { t::line() })).corner_radius(radius);
+        let b = b.fill(if on { t::folder_sel() } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, if on { t::accent() } else { t::line() })).corner_radius(radius);
         add(ui, enabled, vec2(12.0, 6.0), b)
     }
 

@@ -100,9 +100,10 @@ pub(crate) fn quiet(ui: &mut Ui, text: &str) -> Response {
     look::add(ui, true, vec2(14.0, 8.0), b)
 }
 
-/// The safe answer, outlined in the accent on the selection's colour: Keep as drafts, Keep Work.
+/// The safe answer, outlined in the accent on the selected folder's grey: Keep as drafts, Keep
+/// Work.
 pub(crate) fn safe(ui: &mut Ui, text: &str) -> Response {
-    let b = Button::new(RichText::new(text).font(fonts::semibold(13.0)).color(t::accent_text())).fill(t::sel()).stroke(Stroke::new(1.0, t::accent())).corner_radius(8);
+    let b = Button::new(RichText::new(text).font(fonts::semibold(13.0)).color(t::accent_text())).fill(t::folder_sel()).stroke(Stroke::new(1.0, t::accent())).corner_radius(8);
     look::add(ui, true, vec2(14.0, 8.0), b)
 }
 
