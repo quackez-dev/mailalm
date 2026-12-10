@@ -1195,7 +1195,7 @@ fn title_button(ui: &mut Ui, icon: Icon, size: Vec2, icon_size: (f32, f32), hove
 /// made for that size (at 100 % the 16-pixel one, drawn sharp for it), uploaded once per size
 /// (the screen's scale can change) and kept in egui's memory. None if the icon could not be read.
 fn logo_texture(ctx: &egui::Context, side: u32) -> Option<egui::TextureHandle> {
-    let id = Id::new(("mailalm-title-logo", side));
+    let id = Id::unique(("mailalm-title-logo", side));
     if let Some(made) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
         return made;
     }
