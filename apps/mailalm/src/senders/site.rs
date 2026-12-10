@@ -1,30 +1,42 @@
 //! The icons a sender's website declares on its home page (`<link rel="icon" href="…">`), for
 //! the sender pictures when neither `/apple-touch-icon.png` nor `/favicon.ico` gives one (one site
 //! names `/favicon`). The page is never shown nor run: its first 512 KB are only scanned here for
-//! `<link>` tags, and an icon is kept only when it is on the sender's own site (its domain or a
-//! name under it, `www.`), never on another domain (a CDN): the user's decision of 2026-12-08.
+//! `<link>` tags. An icon on the sender's own site (its domain or a name under it, `www.`) is
+//! tried first; one on another domain (a CDN: a site builder's or a store's static server) only
+//! when the user turned that on in Settings, Security (off at a new install: the user's decision
+//! of 2026-12-10, which lifts the one of 2026-12-08 that never asked another domain), after every
+//! icon on the site, at most [`MAX_ELSEWHERE`] of them, on a plain DNS name over `https://`.
 
 /// The most `<link>` tags looked at.
 const MAX_LINKS: usize = 300;
-/// The most icons kept from a page, best first.
+/// The most icons kept from a page on the sender's own site, best first.
 pub(crate) const MAX_DECLARED: usize = 3;
+/// The most icons kept from a page on another domain (a CDN), best first, after those on the
+/// site: each is a request to a host the sender doesn't own, which sees the user's IP address.
+pub(crate) const MAX_ELSEWHERE: usize = 2;
 /// The longest icon address kept.
 const MAX_HREF: usize = 512;
 
-/// An icon a page declares, as a place on the sender's own site.
+/// An icon a page declares: where it is asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Declared {
-    /// The name it is asked of: the site or a name under it.
+    /// The name it is asked of: the site or a name under it; or, `elsewhere`, a name on another
+    /// domain (a plain DNS name: no IP address, no port, no credentials).
     pub host: String,
     /// Its path, from `/`, with its query.
     pub path: String,
+    /// It is on another domain than the sender's (a CDN): asked only when the user allows it,
+    /// with `mailalm_net::fetch_icon_elsewhere` (no redirect at all).
+    pub elsewhere: bool,
 }
 
-/// The icons `html` (the start of `host`'s home page, untrusted) declares on `site` (the
-/// sender's organizational domain), best first: Apple's touch icons (large), then the others by
-/// their declared size, largest first, and SVG ones last (a picture made at its size draws
-/// better than what MailALM's capped SVG reader can). Masks (`mask-icon`, one colour) and
-/// compressed SVG (`.svgz`) are left out. At most [`MAX_DECLARED`].
+/// The icons `html` (the start of `host`'s home page, untrusted) declares, best first: those on
+/// `site` (the sender's organizational domain) or a name under it, at most [`MAX_DECLARED`];
+/// then those on another domain ([`Declared::elsewhere`]), at most [`MAX_ELSEWHERE`]. Within
+/// each, Apple's touch icons (large) first, then the others by their declared size, largest
+/// first, and SVG ones last (a picture made at its size draws better than what MailALM's capped
+/// SVG reader can). Masks (`mask-icon`, one colour) and compressed SVG (`.svgz`) are left out.
+/// The caller leaves out those on another domain unless the user allowed them.
 pub(crate) fn declared_icons(html: &[u8], site: &str, host: &str) -> Vec<Declared> {
     let text = String::from_utf8_lossy(html);
     let lower = text.to_ascii_lowercase();
@@ -52,7 +64,7 @@ pub(crate) fn declared_icons(html: &[u8], site: &str, host: &str) -> Vec<Declare
         }
         let svg_type = value("type").is_some_and(|t| t.to_ascii_lowercase().contains("svg"));
         let Some(href) = value("href").map(decode_entities) else { continue };
-        let Some(place) = on_site(&href, site, host) else { continue };
+        let Some(place) = place_of(&href, site, host) else { continue };
         let without_query = place.path.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
         if without_query.ends_with(".svgz") {
             continue;
@@ -65,7 +77,9 @@ pub(crate) fn declared_icons(html: &[u8], site: &str, host: &str) -> Vec<Declare
         found.push(((u8::from(!apple), u8::from(svg), u32::MAX - size), place));
     }
     found.sort_by_key(|(rank, _)| *rank);
-    found.into_iter().take(MAX_DECLARED).map(|(_, d)| d).collect()
+    let on_site = found.iter().filter(|(_, d)| !d.elsewhere).take(MAX_DECLARED);
+    let elsewhere = found.iter().filter(|(_, d)| d.elsewhere).take(MAX_ELSEWHERE);
+    on_site.chain(elsewhere).map(|(_, d)| d.clone()).collect()
 }
 
 /// The attributes of a tag's inside (`tag`, and the same in lower case), names in lower case:
@@ -135,11 +149,13 @@ fn largest_size(sizes: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Where `href` (as the home page of `host` writes it) points, when that is on `site`: an
-/// `https://` address on `site` or a name under it, one without its scheme (`//…`), or a path
-/// on `host`. `None` for anything else: another domain, plain `http:`, `data:`, `javascript:`,
-/// a port, credentials, spaces or control characters.
-pub(crate) fn on_site(href: &str, site: &str, host: &str) -> Option<Declared> {
+/// Where `href` (as the home page of `host` writes it) points: a path on `host` (from `/`, or
+/// relative to the home page); an `https://` address, or one without its scheme (`//…`), on
+/// `site` or a name under it; or such an address on another domain, marked
+/// [`Declared::elsewhere`], when its name is a plain DNS name (`mailalm_net::dns::name_ok`: no IP
+/// address). `None` for anything else: plain `http:`, `data:`, `javascript:`, a port,
+/// credentials, an IP address, spaces or control characters.
+pub(crate) fn place_of(href: &str, site: &str, host: &str) -> Option<Declared> {
     let href = href.trim();
     if href.is_empty() || href.len() > MAX_HREF || href.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
@@ -151,13 +167,13 @@ pub(crate) fn on_site(href: &str, site: &str, host: &str) -> Option<Declared> {
     } else if href.starts_with("//") {
         href.get(2..)?
     } else if href.starts_with('/') {
-        return Some(Declared { host: host.to_owned(), path: ascii_path(href)? });
+        return Some(Declared { host: host.to_owned(), path: ascii_path(href)?, elsewhere: false });
     } else if lower.contains(':') {
         // Another scheme (http:, data:, javascript:…).
         return None;
     } else {
         // Relative to the home page, `/`.
-        return Some(Declared { host: host.to_owned(), path: ascii_path(&format!("/{href}"))? });
+        return Some(Declared { host: host.to_owned(), path: ascii_path(&format!("/{href}"))?, elsewhere: false });
     };
     let (name, path) = match rest.find(['/', '?']) {
         Some(i) => (rest.get(..i)?, rest.get(i..)?),
@@ -169,11 +185,13 @@ pub(crate) fn on_site(href: &str, site: &str, host: &str) -> Option<Declared> {
     }
     let name = name.trim_end_matches('.');
     let under = name == site || name.strip_suffix(site).is_some_and(|before| before.ends_with('.'));
-    if !under {
+    // Another domain: a plain DNS name only (labels of letters, digits, `-` and `_`; never an IP
+    // address), which the network side checks again before anything is sent.
+    if !under && !mailalm_net::dns::name_ok(name) {
         return None;
     }
     let path = if path.starts_with('?') { format!("/{path}") } else { path.to_owned() };
-    Some(Declared { host: name.to_owned(), path: ascii_path(&path)? })
+    Some(Declared { host: name.to_owned(), path: ascii_path(&path)?, elsewhere: !under })
 }
 
 /// `path` as it goes on the request line: each byte of a character outside ASCII

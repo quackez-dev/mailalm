@@ -400,7 +400,7 @@ fn only_a_sender_that_passed_shows_a_picture_out_of_junk() {
 #[test]
 fn a_contacts_photo_needs_a_sender_that_passed() {
     let folder = scratch("contact");
-    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    let mut s = Senders::new(folder.clone(), SenderPictures::all_on());
     s.contacts.insert(
         "zoe@example.com".to_owned(),
         vec![Known { account: AccountId(1), id: "c1".to_owned(), tag: "t".to_owned(), origin: ContactOrigin::Own }],
@@ -430,7 +430,7 @@ fn key(uid: u32) -> MessageKey {
 #[test]
 fn the_internet_is_asked_only_for_a_message_that_passed() {
     let dir = scratch("gate");
-    let mut s = Senders::new(dir.clone(), SenderPictures::default());
+    let mut s = Senders::new(dir.clone(), SenderPictures::all_on());
     // Not verified, or failed in the list: nothing is asked (and there is no contact).
     s.want("zoe@example.com", None, Dmarc::Unknown, false);
     s.want("zoe@example.com", None, Dmarc::Failed, false);
@@ -468,7 +468,7 @@ fn the_internet_is_asked_only_for_a_message_that_passed() {
     assert_eq!(s.jobs[2].key(), &Key::Gravatar("bob@other.example".to_owned()));
     assert!(s.passes.passed("other.example", crate::time::now()));
     // Off: nothing more is recorded or asked.
-    s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
+    s.set_choice(SenderPictures { on: false, ..SenderPictures::all_on() });
     assert!(s.jobs.is_empty());
     s.message_read(&key(3), &auth("mx.google.com; dmarc=pass header.from=third.example"), "a@third.example", false);
     s.want("a@third.example", None, Dmarc::Passed, false);
@@ -480,7 +480,7 @@ fn the_internet_is_asked_only_for_a_message_that_passed() {
 fn the_sources_come_in_order_each_with_its_switch() {
     let now = 1_800_000_000;
     let folder = scratch("order");
-    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    let mut s = Senders::new(folder.clone(), SenderPictures::all_on());
     let known = |account: u32, id: &str, origin| Known { account: AccountId(account), id: id.to_owned(), tag: format!("t-{id}"), origin };
     s.contacts.insert(
         "zoe@example.com".to_owned(),
@@ -493,26 +493,33 @@ fn the_sources_come_in_order_each_with_its_switch() {
     let dir = Key::Contact(AccountId(2), "dir".to_owned());
     let logo = Key::Domain("example.com".to_owned());
     let gravatar = Key::Gravatar("zoe@example.com".to_owned());
-    let site = Key::Site("example.com".to_owned());
+    let site = Key::Site("example.com".to_owned(), true);
     // eM Client's order: own contacts and the directory, Gravatar, BIMI, the website, and the
     // "Other contacts" last.
     assert_eq!(keys(&s, "zoe@example.com", true), [own.clone(), dir.clone(), gravatar.clone(), logo.clone(), site.clone(), other.clone()]);
     assert_eq!(keys(&s, "zoe@example.com", false), [own.clone(), dir.clone(), other.clone()], "the internet not allowed");
-    assert_eq!(s.sources("zoe@example.com", true, now)[4].1, "5", "a website icon looked up the new way");
+    assert_eq!(s.sources("zoe@example.com", true, now)[4].1, "5+elsewhere", "a website icon looked up with the icons elsewhere");
     assert_eq!(s.sources("zoe@example.com", true, now)[0].1, "t-own", "a contact's tag");
+    // Without the icons elsewhere: a lookup of its own, with its own tag.
+    s.set_choice(SenderPictures { website_elsewhere: false, ..SenderPictures::all_on() });
+    assert_eq!(s.sources("zoe@example.com", true, now)[4], (Key::Site("example.com".to_owned(), false), "5".to_owned()));
+    // A new install: the photos of the user's accounts only, nothing from the internet.
+    s.set_choice(SenderPictures::default());
+    assert_eq!(keys(&s, "zoe@example.com", true), [own.clone(), dir.clone(), other.clone()], "a new install");
+    s.set_choice(SenderPictures::all_on());
     // Each switch leaves its source out.
-    s.set_choice(SenderPictures { contacts: false, gravatar: false, ..SenderPictures::default() });
+    s.set_choice(SenderPictures { contacts: false, gravatar: false, ..SenderPictures::all_on() });
     assert_eq!(keys(&s, "zoe@example.com", true), [dir, logo, site]);
-    s.set_choice(SenderPictures { directory: false, bimi: false, website: false, ..SenderPictures::default() });
+    s.set_choice(SenderPictures { directory: false, bimi: false, website: false, ..SenderPictures::all_on() });
     assert_eq!(keys(&s, "zoe@example.com", true), [own, gravatar, other]);
     // A public mail service's sender: no website icon; a domain that never passed: no logo.
-    s.set_choice(SenderPictures::default());
+    s.set_choice(SenderPictures::all_on());
     assert_eq!(keys(&s, "ann@gmail.com", true), [Key::Gravatar("ann@gmail.com".to_owned())]);
     // A subdomain (one for each recipient, say): its organization's logo and site, never its own
     // name's; a public suffix: nothing from the internet.
     assert_eq!(
         keys(&s, "a@r1234.news.example.com", true),
-        [Key::Gravatar("a@r1234.news.example.com".to_owned()), Key::Domain("example.com".to_owned()), Key::Site("example.com".to_owned())]
+        [Key::Gravatar("a@r1234.news.example.com".to_owned()), Key::Domain("example.com".to_owned()), Key::Site("example.com".to_owned(), true)]
     );
     assert!(keys(&s, "a@github.io", true).is_empty());
     let _ = std::fs::remove_dir_all(&folder);
@@ -531,7 +538,7 @@ fn public_mail_services_keep_their_initials() {
 #[test]
 fn forgetting_all_pictures_deletes_them_only() {
     let dir = scratch("forget");
-    let mut s = Senders::new(dir.clone(), SenderPictures::default());
+    let mut s = Senders::new(dir.clone(), SenderPictures::all_on());
     let picture = Entry { kind: Kind::Picture, at: 1_800_000_000, tag: String::new(), pixels: vec![9; (SIDE * SIDE * 4) as usize], tries: 0 };
     let none = Entry { kind: Kind::None, at: 1_800_000_000, tag: String::new(), pixels: Vec::new(), tries: 0 };
     cache::write(&cache::logo_path(&dir, "example.com"), &dir, &picture).expect("written");
@@ -561,11 +568,11 @@ fn forgetting_all_pictures_deletes_them_only() {
 #[test]
 fn turning_a_source_off_drops_its_lookups_waiting() {
     let folder = scratch("switch");
-    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    let mut s = Senders::new(folder.clone(), SenderPictures::all_on());
     s.message_read(&key(1), &auth("mx.google.com; dmarc=pass header.from=example.com"), "zoe@example.com", false);
     s.want("zoe@example.com", Some(&key(1)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 1, "Gravatar first");
-    s.set_choice(SenderPictures { gravatar: false, ..SenderPictures::default() });
+    s.set_choice(SenderPictures { gravatar: false, ..SenderPictures::all_on() });
     assert!(s.jobs.is_empty(), "nothing more goes to Gravatar");
     let gravatar = Key::Gravatar("zoe@example.com".to_owned());
     assert!(s.slots.get(&gravatar).is_some_and(|slot| !slot.busy && !slot.done));
@@ -578,13 +585,46 @@ fn turning_a_source_off_drops_its_lookups_waiting() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// The switch of the icons a website declares elsewhere: moved either way, the site lookups
+/// waiting made the other way are dropped, and the site is looked up again the new way (a lookup
+/// of its own, under its own tag); off with the website's icon, it asks nothing.
+#[test]
+fn moving_the_icons_elsewhere_switch_looks_again() {
+    let folder = scratch("elsewhere");
+    let only_site = SenderPictures { bimi: false, gravatar: false, ..SenderPictures::all_on() };
+    let mut s = Senders::new(folder.clone(), only_site);
+    let with = Key::Site("example.com".to_owned(), true);
+    let without = Key::Site("example.com".to_owned(), false);
+    let waiting = |s: &Senders| s.jobs.iter().map(|j| j.key().clone()).collect::<Vec<_>>();
+    s.want("zoe@example.com", None, Dmarc::Passed, false);
+    assert_eq!(waiting(&s), [with.clone()]);
+    assert!(s.source_on(&with) && !s.source_on(&without));
+    // Off: the lookup waiting is dropped, its slot freed; the site is looked up without them.
+    s.set_choice(SenderPictures { website_elsewhere: false, ..only_site });
+    assert!(s.jobs.is_empty(), "the lookup with the icons elsewhere is dropped");
+    assert!(s.slots.get(&with).is_some_and(|slot| !slot.busy));
+    assert!(!s.source_on(&with) && s.source_on(&without));
+    s.want("zoe@example.com", None, Dmarc::Passed, false);
+    assert_eq!(waiting(&s), [without.clone()]);
+    // On again, though the lookup without them had found none: looked up again with them.
+    s.jobs.clear();
+    s.slots.insert(without.clone(), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    s.set_choice(only_site);
+    s.want("zoe@example.com", None, Dmarc::Passed, false);
+    assert_eq!(waiting(&s), [with.clone()]);
+    // The website's icon off: neither way is on.
+    s.set_choice(SenderPictures { website: false, ..only_site });
+    assert!(s.jobs.is_empty() && !s.source_on(&with) && !s.source_on(&without));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// Once every picture is forgotten, or pictures are turned off, a lookup under way writes nothing
 /// to the cache.
 #[test]
 fn a_lookup_under_way_writes_nothing_once_forgotten_or_off() {
     let folder = scratch("gate-write");
     std::fs::create_dir_all(folder.join("3")).expect("an account's cache");
-    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    let mut s = Senders::new(folder.clone(), SenderPictures::all_on());
     let photo = |id: &str| Job::Photo {
         key: Key::Contact(AccountId(3), id.to_owned()),
         path: cache::photo_path(&folder, 3, id),
@@ -599,7 +639,7 @@ fn a_lookup_under_way_writes_nothing_once_forgotten_or_off() {
     let _ = run(photo("b"), 1_800_000_000, &gate, before);
     assert!(!cache::photo_path(&folder, 3, "b").exists(), "nothing written after forgetting");
     let now = s.epoch;
-    s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
+    s.set_choice(SenderPictures { on: false, ..SenderPictures::all_on() });
     let _ = run(photo("c"), 1_800_000_000, &gate, now);
     assert!(!cache::photo_path(&folder, 3, "c").exists(), "nothing written once off");
     assert_eq!(s.epoch, 2);
@@ -875,8 +915,9 @@ impl FakeSite {
     }
 
     /// What `host` answers for `path`: a 404 for what it doesn't have; `Err`, a network failure.
-    fn answer(&mut self, host: &str, path: &str) -> Result<Option<Vec<u8>>, NetError> {
-        self.asked.push(format!("{host}{path}"));
+    /// An icon asked as one hosted elsewhere is noted `elsewhere <host><path>`.
+    fn answer(&mut self, host: &str, path: &str, elsewhere: bool) -> Result<Option<Vec<u8>>, NetError> {
+        self.asked.push(if elsewhere { format!("elsewhere {host}{path}") } else { format!("{host}{path}") });
         match self.answers.get(&(host.to_owned(), path.to_owned())) {
             Some(Ok(a)) => Ok(a.clone()),
             Some(Err(())) => Err(NetError::Io("timed out".to_owned())),
@@ -884,16 +925,68 @@ impl FakeSite {
         }
     }
 
-    /// The site's icon looked up with `time` for each name.
+    /// The site's icon looked up with `time` for each name, without the icons elsewhere.
     fn look_up(&mut self, time: Duration) -> (Kind, Vec<u8>) {
+        self.look_up_with(time, false)
+    }
+
+    /// The site's icon looked up with `time` for each name, with the icons its home page
+    /// declares on another domain when `elsewhere`.
+    fn look_up_with(&mut self, time: Duration, elsewhere: bool) -> (Kind, Vec<u8>) {
         let site = std::cell::RefCell::new(self);
         site_icon(
             "example.com",
             time,
-            |host: &str, path: &str| site.borrow_mut().answer(host, path),
-            |host: &str| site.borrow_mut().answer(host, "/"),
+            elsewhere,
+            |host: &str, path: &str, off_site: bool| site.borrow_mut().answer(host, path, off_site),
+            |host: &str| site.borrow_mut().answer(host, "/", false),
         )
     }
+}
+
+/// An icon the home page declares on another domain (a CDN, as a site builder's): asked only
+/// when the user allows it, as one hosted elsewhere, after every icon on the site that page
+/// declares, at most two, each once in a lookup; the white favicon.ico still passed over.
+#[test]
+fn an_icon_declared_elsewhere_is_asked_only_when_allowed() {
+    let white = one_colour(32, 32, [255, 255, 255, 255], image::ImageFormat::Ico);
+    let colour = marked(16, 16, [0, 51, 153, 255], image::ImageFormat::Ico);
+    let page = br#"<html><head><link rel="icon" type="image/x-icon" href="https://cdn.builder.example/40446ade/site_favicon_16.ico"/>
+        <link rel="icon" href="https://two.cdn.example/b.ico"><link rel="icon" href="https://three.cdn.example/c.ico"><link rel="icon" href="/own.png"></head>"#
+        .to_vec();
+    let answers = || {
+        vec![
+            ("example.com", "/favicon.ico", Ok(Some(white.clone()))),
+            ("example.com", "/", Ok(Some(page.clone()))),
+            ("www.example.com", "/", Ok(Some(page.clone()))),
+            ("cdn.builder.example", "/40446ade/site_favicon_16.ico", Ok(Some(colour.clone()))),
+        ]
+    };
+    // Off: never asked of the CDN; nothing found.
+    let mut site = FakeSite::new(answers());
+    assert_eq!(site.look_up_with(NAME_TIME, false), (Kind::None, Vec::new()));
+    assert!(site.asked.iter().all(|a| !a.contains("cdn")), "{:?}", site.asked);
+    // On: the site's own icons first, then the CDN's, as one hosted elsewhere.
+    let mut site = FakeSite::new(answers());
+    let (kind, px) = site.look_up_with(NAME_TIME, true);
+    assert_eq!(kind, Kind::Picture);
+    assert_eq!(px, icon_pixels(&colour).expect("the CDN's icon"));
+    assert_eq!(
+        site.asked,
+        [
+            "example.com/apple-touch-icon.png",
+            "example.com/favicon.ico",
+            "example.com/",
+            "example.com/own.png",
+            "elsewhere cdn.builder.example/40446ade/site_favicon_16.ico"
+        ]
+    );
+    // Nothing anywhere: at most two of the CDNs' icons, each asked once though both pages name it.
+    let mut site = FakeSite::new(vec![("example.com", "/", Ok(Some(page.clone()))), ("www.example.com", "/", Ok(Some(page.clone())))]);
+    assert_eq!(site.look_up_with(NAME_TIME, true).0, Kind::None);
+    let elsewhere: Vec<&String> = site.asked.iter().filter(|a| a.starts_with("elsewhere ")).collect();
+    assert_eq!(elsewhere, ["elsewhere cdn.builder.example/40446ade/site_favicon_16.ico", "elsewhere two.cdn.example/b.ico"]);
+    assert_eq!(site.asked.iter().filter(|a| a.ends_with("/own.png")).count(), 2, "the site's own, on each name");
 }
 
 /// A plain icon is passed over: the next path, the `www.` name, the home page's icons; only
@@ -959,15 +1052,22 @@ fn a_site_lookup_out_of_time_failed_rather_than_found_none() {
 }
 
 #[test]
-fn a_home_page_declares_its_icons_on_its_own_site_only() {
-    use super::site::{Declared, declared_icons, on_site};
-    let at = |host: &str, path: &str| Declared { host: host.to_owned(), path: path.to_owned() };
+fn a_home_page_declares_its_icons_on_its_own_site_first() {
+    use super::site::{Declared, MAX_ELSEWHERE, declared_icons, place_of};
+    let at = |host: &str, path: &str| Declared { host: host.to_owned(), path: path.to_owned(), elsewhere: false };
+    let cdn_at = |host: &str, path: &str| Declared { host: host.to_owned(), path: path.to_owned(), elsewhere: true };
     // As a maker's page: a path on the name asked.
     let maker = br#"<html><head><LINK REL="stylesheet" href="/a.css"><link rel="icon" type="image/x-icon" href="/favicon" /></head>"#;
     assert_eq!(declared_icons(maker, "maker.example", "www.maker.example"), [at("www.maker.example", "/favicon")]);
-    // As a store's or a Wix site's: every icon on another domain (a CDN) is left out.
-    let cdn = br#"<link href="https://cdn.shopstatic.example/webapp/favicon_48x48.png" rel="icon"/><link rel='apple-touch-icon' href='https://static.wixstatic.com/media/x.jpg'>"#;
-    assert!(declared_icons(cdn, "shop.example", "www.shop.example").is_empty());
+    // As a store's or a site builder's: every icon on another domain (a CDN), marked so, best
+    // first (Apple's touch icon), at most two; after those on the site.
+    let cdn = br#"<link href="https://cdn.shopstatic.example/webapp/favicon_48x48.png" rel="icon"/><link rel='apple-touch-icon' href='https://static.builder.example/media/x.jpg'>
+        <link rel="icon" href="//third.cdn.example/f.ico"><link rel="icon" href="/own.ico">"#;
+    assert_eq!(
+        declared_icons(cdn, "shop.example", "www.shop.example"),
+        [at("www.shop.example", "/own.ico"), cdn_at("static.builder.example", "/media/x.jpg"), cdn_at("cdn.shopstatic.example", "/webapp/favicon_48x48.png")]
+    );
+    assert_eq!(MAX_ELSEWHERE, 2);
     // Best first: Apple's touch icon, then the largest, SVG last; masks never; no duplicate.
     let many = br#"<link rel="shortcut icon" href="/s.ico"><link rel="icon" sizes="16x16 32x32" href="/32.png">
         <link rel="mask-icon" href="/m.png"><link rel="icon" type="image/svg+xml" href="/v"><link rel="icon" href="/x.svg?v=1">
@@ -980,16 +1080,38 @@ fn a_home_page_declares_its_icons_on_its_own_site_only() {
     // SVG ones after the others, whatever their size; a compressed one never.
     let svg = br#"<link rel="icon" type="image/svg+xml" sizes="any" href="/v"><link rel="icon" href="/z.svgz"><link rel="icon" href="/f.ico">"#;
     assert_eq!(declared_icons(svg, "example.com", "example.com"), [at("example.com", "/f.ico"), at("example.com", "/v")]);
-    // What is not on the site, or not a web address.
-    for href in ["http://example.com/i.png", "data:image/png;base64,AAAA", "javascript:x", "https://notexample.com/i.png", "https://example.com.evil.net/i.png",
-        "https://user@example.com/i.png", "https://example.com:8443/i.png", "https://[::1]/i.png", "/a b.png", ""]
-    {
-        assert_eq!(on_site(href, "example.com", "example.com"), None, "{href}");
+    // What is not a web address MailALM asks: plain http, another scheme, credentials, a port, an
+    // IP address, spaces; on the site or elsewhere.
+    for href in [
+        "http://example.com/i.png",
+        "http://cdn.example.net/i.png",
+        "data:image/png;base64,AAAA",
+        "javascript:x",
+        "https://user@example.com/i.png",
+        "https://user@cdn.example.net/i.png",
+        "https://example.com:8443/i.png",
+        "https://cdn.example.net:8443/i.png",
+        "https://[::1]/i.png",
+        "https://203.0.113.7/i.png",
+        "//10.0.0.1/i.png",
+        "https://localhost/i.png",
+        "/a b.png",
+        "",
+    ] {
+        assert_eq!(place_of(href, "example.com", "example.com"), None, "{href}");
     }
-    assert_eq!(on_site("favicon.png", "example.com", "www.example.com"), Some(at("www.example.com", "/favicon.png")), "relative to /");
-    assert_eq!(on_site("https://WWW.Example.com.?x=1", "example.com", "example.com"), Some(at("www.example.com", "/?x=1")));
+    // Another domain, or one that only looks like the site: elsewhere.
+    assert_eq!(place_of("https://cdn.example.net/x.ico", "example.com", "example.com"), Some(cdn_at("cdn.example.net", "/x.ico")));
+    assert_eq!(place_of("//CDN.example.net/x.ico?v=3", "example.com", "www.example.com"), Some(cdn_at("cdn.example.net", "/x.ico?v=3")), "without its scheme");
+    assert_eq!(place_of("https://notexample.com/i.png", "example.com", "example.com"), Some(cdn_at("notexample.com", "/i.png")));
+    assert_eq!(place_of("https://example.com.evil.net/i.png", "example.com", "example.com"), Some(cdn_at("example.com.evil.net", "/i.png")));
+    // On the site: a path, relative or not, or an address on it or a name under it.
+    assert_eq!(place_of("favicon.png", "example.com", "www.example.com"), Some(at("www.example.com", "/favicon.png")), "relative to /");
+    assert_eq!(place_of("/x.ico", "example.com", "www.example.com"), Some(at("www.example.com", "/x.ico")));
+    assert_eq!(place_of("//static.example.com/x.ico", "example.com", "example.com"), Some(at("static.example.com", "/x.ico")));
+    assert_eq!(place_of("https://WWW.Example.com.?x=1", "example.com", "example.com"), Some(at("www.example.com", "/?x=1")));
     // A character outside ASCII is percent-encoded, as a browser sends it.
-    assert_eq!(on_site("/icône.png", "example.com", "example.com"), Some(at("example.com", "/ic%C3%B4ne.png")));
+    assert_eq!(place_of("/icône.png", "example.com", "example.com"), Some(at("example.com", "/ic%C3%B4ne.png")));
     // `<linkx>` is another element; a page cut in a tag is read up to there.
     assert!(declared_icons(br#"<linkx rel="icon" href="/a.png"><link rel="icon" href="/b"#, "example.com", "example.com").len() <= 1);
 }
@@ -1000,7 +1122,7 @@ fn a_home_page_declares_its_icons_on_its_own_site_only() {
 #[test]
 fn the_people_search_shows_known_pictures_only() {
     let folder = scratch("people");
-    let mut s = Senders::new(folder.clone(), SenderPictures::default());
+    let mut s = Senders::new(folder.clone(), SenderPictures::all_on());
     // A domain that never passed: nothing from the internet, no contact: nothing asked.
     s.want_person("ann@unknown.example");
     assert!(s.jobs.is_empty());
@@ -1012,7 +1134,7 @@ fn the_people_search_shows_known_pictures_only() {
     assert!(s.jobs.iter().all(|j| matches!(j, Job::Kept { .. })), "no lookup on the internet");
     assert!(matches!(&s.jobs[0], Job::Kept { key: Key::Gravatar(a), .. } if a == "jo@example.com"));
     assert!(matches!(&s.jobs[1], Job::Kept { key: Key::Domain(d), path, .. } if d == "example.com" && *path == cache::logo_path(&folder, "example.com")));
-    assert_eq!(s.jobs[2].key(), &Key::Site("example.com".to_owned()));
+    assert_eq!(s.jobs[2].key(), &Key::Site("example.com".to_owned(), true));
     assert!(s.person_picture("jo@example.com").is_none(), "not read yet: passed over");
     // Asked again while under way: nothing more.
     s.want_person("jo@example.com");
@@ -1022,7 +1144,7 @@ fn the_people_search_shows_known_pictures_only() {
     assert_eq!(key, Key::Gravatar("jo@example.com".to_owned()));
     assert!(matches!(got, Got::Nothing(1_800_000_000)));
     // Off: nothing.
-    s.set_choice(SenderPictures { on: false, ..SenderPictures::default() });
+    s.set_choice(SenderPictures { on: false, ..SenderPictures::all_on() });
     s.want_person("jo@example.com");
     assert!(s.person_picture("jo@example.com").is_none());
     let _ = std::fs::remove_dir_all(&folder);

@@ -97,8 +97,11 @@ pub struct Settings {
 }
 
 /// The senders' pictures (`senders.rs`): where they may be looked for, each source with its own
-/// switch, in the order they are tried. All on by default (a file written before the sources
-/// reads with them on).
+/// switch, in the order they are tried. At a new install, pictures are on with the sources that
+/// stay in the user's accounts (contacts, directory), and every source that asks the internet is
+/// off (BIMI, Gravatar, the website's icon and its icon hosted elsewhere): the user's choice of
+/// 2026-12-10. A settings file that has the switches keeps them; a switch it lacks reads as at a
+/// new install (`website_elsewhere`, newer than the others: off).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SenderPictures {
@@ -114,11 +117,23 @@ pub struct SenderPictures {
     pub gravatar: bool,
     /// The icon of the sender's own website (that site sees the user's IP address).
     pub website: bool,
+    /// With `website`: the icon the sender's site declares on its home page on another domain (a
+    /// CDN); that host sees the user's IP address and which site's icon is asked. Only an address
+    /// the sender's home page names, never one from a message (the user's choice of 2026-12-10).
+    pub website_elsewhere: bool,
 }
 
 impl Default for SenderPictures {
     fn default() -> Self {
-        Self { on: true, contacts: true, directory: true, bimi: true, gravatar: true, website: true }
+        Self { on: true, contacts: true, directory: true, bimi: false, gravatar: false, website: false, website_elsewhere: false }
+    }
+}
+
+impl SenderPictures {
+    /// Every switch on: what the tests of the sources that ask the internet look up with.
+    #[cfg(test)]
+    pub(crate) fn all_on() -> Self {
+        Self { on: true, contacts: true, directory: true, bimi: true, gravatar: true, website: true, website_elsewhere: true }
     }
 }
 
@@ -457,15 +472,26 @@ mod tests {
         assert_eq!((old.theme, old.language), (ThemeChoice::Dark, Language::English));
     }
 
-    /// The sender pictures' sources are on by default; a file written before them, even with the
-    /// pictures off, reads with them on.
+    /// At a new install, the sender pictures are on with the sources that stay in the user's
+    /// accounts, and those that ask the internet are off; a file that has the switches keeps
+    /// them, the icon hosted elsewhere, newer, reading as off; one that lacks a switch reads it as
+    /// at a new install.
     #[test]
-    fn the_sender_picture_sources_are_on_by_default() {
-        let all = SenderPictures::default();
-        assert!(all.on && all.contacts && all.directory && all.bimi && all.gravatar && all.website);
-        let old: Settings = serde_json::from_str(r#"{"accounts":[],"next_id":1,"sender_pictures":{"on":false}}"#).expect("old file");
-        assert_eq!(old.sender_pictures, SenderPictures { on: false, ..SenderPictures::default() });
-        let some = SenderPictures { gravatar: false, website: false, ..SenderPictures::default() };
+    fn the_sender_picture_sources_that_ask_the_internet_are_off_at_a_new_install() {
+        let new = SenderPictures::default();
+        assert!(new.on && new.contacts && new.directory);
+        assert!(!new.bimi && !new.gravatar && !new.website && !new.website_elsewhere);
+        let all = SenderPictures::all_on();
+        assert!(all.on && all.contacts && all.directory && all.bimi && all.gravatar && all.website && all.website_elsewhere);
+        // A file written before the icon hosted elsewhere, every source on: kept, that one off.
+        let before = r#"{"accounts":[],"next_id":1,"sender_pictures":{"on":true,"contacts":true,"directory":true,"bimi":true,"gravatar":true,"website":true}}"#;
+        let old: Settings = serde_json::from_str(before).expect("old file");
+        assert_eq!(old.sender_pictures, SenderPictures { website_elsewhere: false, ..SenderPictures::all_on() });
+        let off: Settings = serde_json::from_str(r#"{"accounts":[],"next_id":1,"sender_pictures":{"on":false}}"#).expect("old file");
+        assert_eq!(off.sender_pictures, SenderPictures { on: false, ..SenderPictures::default() });
+        let none: Settings = serde_json::from_str(r#"{"accounts":[],"next_id":1}"#).expect("old file");
+        assert_eq!(none.sender_pictures, SenderPictures::default());
+        let some = SenderPictures { gravatar: false, website_elsewhere: true, ..SenderPictures::all_on() };
         let back: SenderPictures = serde_json::from_slice(&serde_json::to_vec(&some).expect("written")).expect("read");
         assert_eq!(back, some);
     }

@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/http.rs. MIT OR Apache-2.0.
-// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on (written whole and not idempotent); a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused (MailALM's own); a deadline for each request, its connection and its whole answer, and a host a message chose reached only at an address on the internet, on port 443 (MailALM's own).
+// Changed: https only (plain http to this computer in tests alone); no redirects followed, no event streams, no downloads into files, no "internet only" connections; one kept connection opened again once when the server had closed it, never for a request that may have been acted on (written whole and not idempotent); a percent-encoder of our own; interim (1xx) answers skipped; RFC 8058's one-click unsubscription (MailALM's own, phase 8); the sender pictures' Gravatar and website icons, which follow a redirect within the same site only, and the start of a website's home page, cut at a cap rather than refused, and an icon that home page declares on another domain, fetched with no redirect at all (MailALM's own); a deadline for each request, its connection and its whole answer, and a host a message chose reached only at an address on the internet, on port 443 (MailALM's own).
 
 //! A small blocking HTTP/1.1 client (RFC 9112) for the web services MailALM talks to: Microsoft's
 //! and Google's sign-in services (OAuth), Microsoft Graph and the Gmail API.
@@ -8,7 +8,8 @@
 //! `http://` exists only in tests, to a server on this computer. `Content-Length` and `chunked`
 //! bodies; no redirect is followed (a 3xx is an answer like any other), but for the sender
 //! pictures' Gravatar and website icons (and the home page that declares one), which follow one
-//! within the same site only. Answers are hostile input: the head and the body are capped, every
+//! within the same site only (an icon the home page declares on another domain follows none).
+//! Answers are hostile input: the head and the body are capped, every
 //! number is checked, and each request has a deadline for the whole of it (its connection when
 //! it opens one, the TLS handshake, the request and its answer), checked before every read and
 //! write, so a server sending a byte now and then can't hold it: [`API_TIME`] for the providers'
@@ -725,6 +726,58 @@ pub const MAX_SITE_PAGE: usize = 512 << 10;
 pub fn fetch_site_page(site: &str, host: &str) -> Result<Option<Vec<u8>>> {
     let (site, host) = site_and_host(site, host).ok_or_else(|| NetError::Invalid("not a website MailALM reads for its icon".into()))?;
     follow_within(&format!("https://{host}/"), &site, MAX_SITE_PAGE, "text/html", true)
+}
+
+/// `host` as MailALM asks it for an icon a sender's home page declares on another domain
+/// ([`fetch_icon_elsewhere`]): a plain DNS name (labels of letters, digits, `-` and `_`, at
+/// least two, the last not all digits: never an IP address, a port, credentials or anything else
+/// in it), not this computer or its network, in lower case without a final dot. `None` for
+/// anything else.
+fn elsewhere_host(host: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    (crate::dns::name_ok(&host) && !local_host(&host)).then_some(host)
+}
+
+/// An icon a sender's website declares on its home page ([`fetch_site_page`]) on another domain
+/// (a content delivery network: `<link rel="icon" href="https://cdn.example.net/f.ico">`), for
+/// the sender pictures, only when the user turned that on (Settings, Security; off at a new
+/// install: the user's choice of 2026-12-10), and only an address that home page names, never
+/// one that comes from a message: the caller reads the page itself and takes `host` and `path`
+/// from it. `host` is a plain DNS name ([`elsewhere_host`]: no IP address, no port, no
+/// credentials), not this computer or its network; `path` as [`fetch_site_icon_on`] takes it
+/// (printable ASCII, from `/`, at most 512 characters). A `GET` of `https://<host><path>` on port
+/// 443, reached only at an address on the internet whatever the name resolves to, with the usual
+/// headers only (no cookie, no `Referer`, no credentials, a connection of its own), within 15 s,
+/// at most [`MAX_SENDER_PICTURE`] bytes; **no redirect at all**, not even within that host (a 3xx
+/// is [`NetError::Invalid`]: what it points to is an address the page didn't name). `Ok(None)`:
+/// nothing there (a 4xx). That host sees the user's IP address and which site's icon is asked.
+/// What comes back is hostile: the caller checks its type from its content and decodes it with
+/// limits.
+pub fn fetch_icon_elsewhere(host: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let host = elsewhere_host(host)
+        .filter(|_| icon_path_ok(path))
+        .ok_or_else(|| NetError::Invalid("not an icon host MailALM asks".into()))?;
+    fetch_once(&format!("https://{host}{path}"), MAX_SENDER_PICTURE, ICON_TYPES)
+}
+
+/// A `GET` of `url`, no redirect followed: `https://` on port 443, not this computer or its
+/// network (plain http to this computer only in tests), with only the usual headers and
+/// `Accept`, within [`PICTURE_TIME`]. A `200` gives its body, at most `max` bytes; a redirect is
+/// [`NetError::Invalid`] (never followed); a 4xx but 408 and 429 gives `Ok(None)` (nothing
+/// there); anything else is an error, tried again later.
+fn fetch_once(url: &str, max: usize, accept: &str) -> Result<Option<Vec<u8>>> {
+    let u = Url::parse(url)?;
+    if !cfg!(test) && !(u.https && u.port == 443 && !local_host(&u.host)) {
+        return Err(NetError::Invalid("an icon hosted elsewhere is asked over https, on port 443, of a host on the internet only".into()));
+    }
+    let resp = send(&Request { time: PICTURE_TIME, public: true, ..Request::get(url, max) }.header("Accept", accept))?;
+    match resp.status {
+        200 => Ok(Some(resp.body)),
+        300..=399 => Err(NetError::Invalid(format!("a redirect (HTTP {}), which MailALM doesn't follow for an icon hosted elsewhere", resp.status))),
+        408 | 429 => Err(NetError::Server(format!("the server answered HTTP {}", resp.status))),
+        400..=499 => Ok(None),
+        s => Err(NetError::Server(format!("the server answered HTTP {s}"))),
+    }
 }
 
 /// Whether an address may be fetched for `site`: `https://` (plain http only in tests), on the

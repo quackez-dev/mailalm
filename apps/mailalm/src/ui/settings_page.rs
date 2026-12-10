@@ -484,7 +484,7 @@ impl MailApp {
                 let asks = (tr("Asks the internet"), t::warn(), t::warn_bg());
                 source_row(
                     ui,
-                    1,
+                    "1",
                     &mut p.contacts,
                     tr("Your contacts"),
                     tr("Photos from your contacts. Gmail: Contacts and Other contacts (people you wrote to). Outlook: your contacts."),
@@ -494,7 +494,7 @@ impl MailApp {
                 controls::row_line(ui);
                 source_row(
                     ui,
-                    2,
+                    "2",
                     &mut p.directory,
                     tr("Your organization's directory"),
                     tr("Profile photos of your colleagues in your Google Workspace directory. Work accounts only."),
@@ -504,7 +504,7 @@ impl MailApp {
                 controls::row_line(ui);
                 source_row(
                     ui,
-                    3,
+                    "3",
                     &mut p.bimi,
                     tr("Company logo (BIMI)"),
                     tr("The logo the sender's domain publishes, only when its mail passed DMARC. Read from the message list: no need to open a message first."),
@@ -514,7 +514,7 @@ impl MailApp {
                 controls::row_line(ui);
                 source_row(
                     ui,
-                    4,
+                    "4",
                     &mut p.gravatar,
                     tr("Gravatar"),
                     tr("The photo a person put on Gravatar."),
@@ -524,13 +524,34 @@ impl MailApp {
                 controls::row_line(ui);
                 source_row(
                     ui,
-                    5,
+                    "5",
                     &mut p.website,
                     tr("Website icon"),
                     tr("The icon of the sender's own website, asked of that site only. Never for public mail services (gmail.com, outlook.com, hotmail.com, yahoo.com, icloud.com, videotron.ca, bell.net…): those keep initials."),
                     asks,
                     Some(tr("The sender's website sees your IP address ask for its icon.")),
                 );
+                // The icon the website declares on another domain (a CDN): a part of source 5,
+                // indented under it, that only means something while it is on (the user's choice
+                // of 2026-12-10, off at a new install).
+                controls::row_line(ui);
+                let website = p.website;
+                ui.horizontal_top(|ui| {
+                    ui.add_space(SUB_SOURCE_INDENT);
+                    ui.vertical(|ui| {
+                        ui.add_enabled_ui(website, |ui| {
+                            source_row(
+                                ui,
+                                "5b",
+                                &mut p.website_elsewhere,
+                                tr("Icon hosted elsewhere (CDN)"),
+                                tr("When the sender's website declares its icon on another site (a content delivery network), that icon is asked of it. Only an icon the website itself names, never an address from a message."),
+                                asks,
+                                Some(tr("That other site sees your IP address and which website's icon is asked.")),
+                            );
+                        });
+                    });
+                });
             });
             controls::inset(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -543,7 +564,7 @@ impl MailApp {
                     tr("Nothing is looked up for a message in Junk, or one whose sender failed DMARC (the red alert): it shows initials, never a borrowed face."),
                     tr("HTTPS only, no cookies, no redirect to another site; at most 1 MB a picture."),
                     tr("PNG, JPEG, GIF and ICO decoded with size limits; SVG logos drawn by MailALM's own reader; nothing else is taken."),
-                    tr("Each picture is kept 7 days on this PC (a failed lookup: tried again after a day)."),
+                    tr("Each picture is kept 7 days on this PC (a failed lookup: tried again after 10 minutes, then an hour, then a day)."),
                 ] {
                     ui.label(RichText::new(format!("• {line}")).size(12.0).color(t::muted()));
                 }
@@ -570,10 +591,14 @@ impl MailApp {
     }
 }
 
-/// One source of the sender pictures: its number in the order they are tried, its name and
-/// whether it asks the internet (a chip in `tag`'s colours), what it gives, what it tells whom
-/// (in the warning's colour), its switch on the right.
-fn source_row(ui: &mut Ui, n: u32, on: &mut bool, name: &str, what: &str, tag: (&str, Color32, Color32), warning: Option<&str>) {
+/// How far a part of a sender pictures' source (the website's icon hosted elsewhere, "5b") is
+/// set in under it: its number's circle and the space after it.
+const SUB_SOURCE_INDENT: f32 = 30.0;
+
+/// One source of the sender pictures: its number in the order they are tried ("5b" for a part
+/// of the fifth), its name and whether it asks the internet (a chip in `tag`'s colours), what
+/// it gives, what it tells whom (in the warning's colour), its switch on the right.
+fn source_row(ui: &mut Ui, n: &str, on: &mut bool, name: &str, what: &str, tag: (&str, Color32, Color32), warning: Option<&str>) {
     ui.horizontal_top(|ui| {
         let (circle, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
         ui.painter().circle_filled(circle.center(), 11.0, t::raised());

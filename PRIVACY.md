@@ -22,8 +22,9 @@ block or allow a sender.
   searching. Sign-in tokens and passwords are kept in the Windows Credential Manager, never in MailALM's files.
 - **MailALM connects only to your account's provider**: Google for Gmail, Microsoft for Outlook.com, your mail
   provider's servers for IMAP. The full list of addresses is in `docs/domaines.md`.
-- **Sender pictures** (on by default; off, or source by source, in Settings, Security): instead of a sender's
-  initials, MailALM shows the first picture it finds, in this order:
+- **Sender pictures** (in Settings, Security, as a whole or source by source; at a new install, on with your
+  contacts' and directory's photos only: every source that asks the internet below is off until you turn it
+  on): instead of a sender's initials, MailALM shows the first picture it finds, in this order:
   - your contacts' photos, fetched from your own account (on Gmail, also your "Other contacts", the people you
     wrote to, and your organization's directory, read only); these stay between MailALM and your provider;
   - then, only for a message that passed DMARC and is not in Junk:
@@ -34,13 +35,16 @@ block or allow a sender.
       the address itself; Gravatar can still learn who writes to you;
     - the icon of the sender's own website (never for public mail services such as gmail.com): MailALM asks for
       its usual icon files and, when there are none, reads the start of its home page only to find the icon it
-      declares, on that same website (never another company's server); that website sees your computer's IP
-      address ask for them.
+      declares, on that same website; that website sees your computer's IP address ask for them;
+    - only if you also turn on "Icon hosted elsewhere (CDN)": the icon that home page declares on another
+      company's server (a content delivery network), never an address from a message; that server sees your
+      computer's IP address and which website's icon is asked.
 - **Nothing is sent to the authors of MailALM or to anyone else**, apart from the sender pictures' lookups above.
   There is no telemetry, no analytics, no advertising, no automatic update and no crash reporting.
 - Your data is not sold, used for advertising, or used to train AI models. It is not shared or transferred to third
   parties, except the sender pictures' lookups above (a sender's address fingerprint to Gravatar, your IP address
-  to a sender's domain), which you can turn off.
+  to a sender's domain or to the server hosting its website's icon), which are off at a new install and which
+  you can turn off.
 
 ## Google user data
 

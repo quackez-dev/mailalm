@@ -566,3 +566,53 @@ fn a_redirect_from_www_to_another_site_is_refused() {
     assert!(on("https://www.maker.example/favicon") && on("https://maker.example/"));
     assert!(!on("https://evil.com/") && !on("https://notmaker.example/") && !on("https://www.maker.example.evil.com/"));
 }
+
+/// An icon a home page declares on another domain (a CDN) is asked of a plain DNS name only: no
+/// IP address, no port, no credentials, nothing of the local network; its path as for a site's
+/// icon. Nothing is sent otherwise.
+#[test]
+fn an_icon_elsewhere_is_asked_of_a_plain_name_only() {
+    assert_eq!(elsewhere_host("cdn.example.net").as_deref(), Some("cdn.example.net"));
+    assert_eq!(elsewhere_host(" Static.CDN.example.NET. ").as_deref(), Some("static.cdn.example.net"));
+    assert_eq!(elsewhere_host("irp_cdn.example-host.net").as_deref(), Some("irp_cdn.example-host.net"));
+    let refused =
+        ["", "net", "127.0.0.1", "203.0.113.7", "::1", "[::1]", "cdn.example.net:8443", "user@cdn.example.net", "localhost", "printer.local", "nas.lan", "cdn.example.net/x", "cdn example.net"];
+    for host in refused {
+        assert_eq!(elsewhere_host(host), None, "{host:?}");
+        assert!(matches!(fetch_icon_elsewhere(host, "/favicon.ico"), Err(NetError::Invalid(_))), "{host:?}");
+    }
+    for path in ["favicon.ico", "", "/a b", "/x\r\nHost: evil.com"] {
+        assert!(matches!(fetch_icon_elsewhere("cdn.example.net", path), Err(NetError::Invalid(_))), "{path:?}");
+    }
+}
+
+/// An icon hosted elsewhere: one GET, nothing of the user's in it, asked as an icon; a `200`
+/// taken, a 4xx is nothing there, a redirect is never followed (not even on the same host), a busy
+/// server is an error, the size capped.
+#[test]
+fn an_icon_elsewhere_follows_no_redirect() {
+    let (base, h) = serve(vec![
+        b"HTTP/1.1 200 OK\r\nSet-Cookie: id=1\r\nContent-Type: image/x-icon\r\nContent-Length: 4\r\n\r\nICO!".to_vec(),
+        b"HTTP/1.1 301 Moved Permanently\r\nLocation: /other.ico\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example/x.ico\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789".to_vec(),
+    ]);
+    assert_eq!(fetch_once(&format!("{base}/site_favicon_16.ico"), 100, ICON_TYPES).unwrap().as_deref(), Some(&b"ICO!"[..]));
+    assert!(matches!(fetch_once(&format!("{base}/f.ico"), 100, ICON_TYPES), Err(NetError::Invalid(m)) if m.contains("redirect")), "the same host");
+    assert!(matches!(fetch_once(&format!("{base}/f.ico"), 100, ICON_TYPES), Err(NetError::Invalid(m)) if m.contains("redirect")), "another host");
+    assert_eq!(fetch_once(&format!("{base}/f.ico"), 100, ICON_TYPES).unwrap(), None, "nothing there");
+    assert!(matches!(fetch_once(&format!("{base}/f.ico"), 100, ICON_TYPES), Err(NetError::Server(_))));
+    assert!(matches!(fetch_once(&format!("{base}/big.ico"), 5, ICON_TYPES), Err(NetError::TooLarge(_))));
+    let seen = h.join().unwrap();
+    assert_eq!(seen.len(), 6, "each asked once, no redirect followed");
+    assert!(seen[0].starts_with("GET /site_favicon_16.ico HTTP/1.1\r\n"), "{}", seen[0]);
+    for req in &seen {
+        let lower = req.to_ascii_lowercase();
+        assert!(lower.contains("accept: image/png,image/x-icon"), "{req}");
+        for word in ["cookie", "referer", "authorization", "origin"] {
+            assert!(!lower.contains(word), "{word} in {req}");
+        }
+    }
+}
