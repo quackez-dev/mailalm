@@ -185,8 +185,10 @@ fn kind_choice(ui: &mut Ui, kind: Kind, selected: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, kind.name()));
     let p = ui.painter();
+    // Chosen: outlined in the accent on the selected folder's grey (the blue is the selected
+    // message's).
     let fill = if selected {
-        t::sel()
+        t::folder_sel()
     } else if response.hovered() {
         t::raised()
     } else {

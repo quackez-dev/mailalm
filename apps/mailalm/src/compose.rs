@@ -1032,7 +1032,7 @@ impl Compose {
                     font: fonts::semibold(13.0),
                     text: t::on_accent(),
                     fill: t::accent(),
-                    hover: t::accent_text(),
+                    hover: t::accent_hover(),
                     radius: CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 },
                     pad: vec2(14.0, 8.0),
                     line: 2.0,
@@ -1578,7 +1578,7 @@ impl Compose {
                             icons::paint(ui.painter(), r, Icon::Clip, t::muted());
                             ui.label(RichText::new(&a.name).font(fonts::medium(13.0)).color(t::text()));
                             ui.label(RichText::new(size_text(a.bytes.len())).font(fonts::regular(12.0)).color(t::faint()));
-                            if icons::button(ui, Icon::Close, Vec2::splat(20.0), t::muted(), t::sel(), tr("Remove this attachment")).clicked() {
+                            if icons::button(ui, Icon::Close, Vec2::splat(20.0), t::muted(), t::folder_sel(), tr("Remove this attachment")).clicked() {
                                 remove = Some(n);
                             }
                         });
@@ -1693,7 +1693,9 @@ impl ButtonLook {
             font: fonts::regular(13.0),
             text: t::text(),
             fill: Color32::TRANSPARENT,
-            hover: t::sel(),
+            // As the main window's command bar: raised under the pointer (the blue is the
+            // selection's).
+            hover: t::raised(),
             stroke: Stroke::NONE,
             radius: CornerRadius::same(6),
             pad: vec2(9.0, 7.0),
@@ -1780,8 +1782,9 @@ fn menu_item(ui: &mut Ui, text: &str, right: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(MENU_WIDTH - 12.0, 32.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
+        // The menu is raised: a step above it under the pointer.
         if response.hovered() {
-            painter.rect_filled(rect, 6.0, t::sel());
+            painter.rect_filled(rect, 6.0, t::folder_sel());
         }
         painter.text(pos2(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, text, fonts::regular(13.0), t::text());
         if !right.is_empty() {
@@ -1826,7 +1829,7 @@ fn account_chip(ui: &mut Ui, account: Option<&AccountChoice>, from: &Person) -> 
     let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let fill = if response.hovered() { t::sel() } else { t::raised() };
+        let fill = if response.hovered() { t::folder_sel() } else { t::raised() };
         painter.rect(rect, 8.0, fill, Stroke::new(1.0, t::line()), StrokeKind::Inside);
         let y = rect.center().y;
         let mut x = rect.left() + 8.0;
@@ -1899,7 +1902,7 @@ fn card(ui: &mut Ui, name: &str, preview: &str, dot: Color32) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 10.0 + name_h + 3.0 + preview_h + 10.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let fill = if response.hovered() { t::sel() } else { t::raised() };
+        let fill = if response.hovered() { t::folder_sel() } else { t::raised() };
         painter.rect(rect, 8.0, fill, Stroke::new(1.0, t::line()), StrokeKind::Inside);
         let x = rect.left() + 12.0;
         let y = rect.top() + 10.0;

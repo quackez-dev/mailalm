@@ -23,15 +23,36 @@ pub fn icon() -> Arc<IconData> {
     Arc::clone(icon)
 }
 
-/// The largest PNG picture of an .ico file (its directory: a 6-byte header, then 16 bytes per
-/// picture: width, height, …, size and offset of its data).
+/// The picture of the icon for `side` pixels, decoded: the smallest at least that wide (the
+/// largest when none is). The title bar's mark: at 100 % the 16-pixel picture, drawn for that size,
+/// rather than the 256-pixel one blurred down.
+pub fn picture(side: u32) -> Option<IconData> {
+    let pngs = pngs(ICO)?;
+    let fitting = pngs.iter().filter(|(w, _)| *w >= side).min_by_key(|(w, _)| *w);
+    let (_, png) = fitting.or_else(|| pngs.iter().max_by_key(|(w, _)| *w))?;
+    eframe::icon_data::from_png_bytes(png).ok()
+}
+
+/// The largest PNG picture of an .ico file.
 fn largest_png(ico: &[u8]) -> Option<&[u8]> {
+    let mut best: Option<(u32, &[u8])> = None;
+    for (width, bytes) in pngs(ico)? {
+        if best.is_none_or(|(w, _)| width > w) {
+            best = Some((width, bytes));
+        }
+    }
+    best.map(|(_, bytes)| bytes)
+}
+
+/// The PNG pictures of an .ico file and their widths (its directory: a 6-byte header, then 16
+/// bytes per picture: width, height, …, size and offset of its data). None if it is no icon.
+fn pngs(ico: &[u8]) -> Option<Vec<(u32, &[u8])>> {
     let u16_at = |at: usize| ico.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |at: usize| ico.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     if u16_at(0)? != 0 || u16_at(2)? != 1 {
         return None;
     }
-    let mut best: Option<(u32, &[u8])> = None;
+    let mut out = Vec::new();
     for n in 0..usize::from(u16_at(4)?) {
         let entry = 6 + 16 * n;
         // A width of 0 means 256.
@@ -42,11 +63,11 @@ fn largest_png(ico: &[u8]) -> Option<&[u8]> {
         let size = usize::try_from(u32_at(entry + 8)?).ok()?;
         let offset = usize::try_from(u32_at(entry + 12)?).ok()?;
         let Some(bytes) = ico.get(offset..offset.checked_add(size)?) else { continue };
-        if bytes.starts_with(PNG) && best.is_none_or(|(w, _)| width > w) {
-            best = Some((width, bytes));
+        if bytes.starts_with(PNG) {
+            out.push((width, bytes));
         }
     }
-    best.map(|(_, bytes)| bytes)
+    Some(out)
 }
 
 #[cfg(test)]
@@ -61,6 +82,18 @@ mod tests {
         assert_eq!((side(16), side(20)), (256, 256));
         let icon = eframe::icon_data::from_png_bytes(png).expect("decoded");
         assert_eq!((icon.width, icon.height, icon.rgba.len()), (256, 256, 256 * 256 * 4));
+    }
+
+    #[test]
+    fn the_title_bar_gets_the_picture_made_for_its_size() {
+        let side = |n: u32| picture(n).map(|icon| (icon.width, icon.height));
+        assert_eq!(side(16), Some((16, 16)));
+        // 125 %: the 20-pixel picture; 150 %: the 24-pixel one.
+        assert_eq!(side(20), Some((20, 20)));
+        assert_eq!(side(24), Some((24, 24)));
+        // Between two sizes, the larger; past the largest, the largest.
+        assert_eq!(side(33), Some((40, 40)));
+        assert_eq!(side(300), Some((256, 256)));
     }
 
     #[test]

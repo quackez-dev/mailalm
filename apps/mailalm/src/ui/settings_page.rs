@@ -154,12 +154,13 @@ fn back_button(ui: &mut Ui) -> Response {
     response
 }
 
-/// One entry of the column: its icon and name; the one shown in the selection's colour.
+/// One entry of the column: its icon and name; the one shown in the accent, on the selected
+/// folder's grey (as the folder pane).
 fn nav_row(ui: &mut Ui, icon: Icon, label: &str, current: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 35.0), Sense::click());
     let p = ui.painter();
     if current {
-        p.rect_filled(rect, 6.0, t::sel());
+        p.rect_filled(rect, 6.0, t::folder_sel());
     } else if response.hovered() {
         p.rect_filled(rect, 6.0, t::panel2());
     }

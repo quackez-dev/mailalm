@@ -221,8 +221,10 @@ fn chip(ui: &mut Ui, a: &AttachmentInfo, selected: bool, reviewed: bool, danger:
     let (rect, response) = ui.allocate_exact_size(vec2(width.ceil(), 28.0), Sense::click_and_drag());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
+        // Selected: outlined in the accent on the selected folder's grey; the name, size and
+        // badges keep their colours.
         let (fill, border) = if selected {
-            (t::sel(), t::accent())
+            (t::folder_sel(), t::accent())
         } else if response.hovered() {
             (t::raised(), t::line())
         } else {
@@ -639,7 +641,7 @@ impl MailApp {
                     }
                     if safe > 0 && dangerous > 0 {
                         let label = if safe == 1 { tr("Save only the safe one").to_owned() } else { trf!("Save only the {count} safe ones", count = safe) };
-                        let only = Button::new(RichText::new(label).font(fonts::semibold(13.0)).color(t::accent_text())).fill(t::sel()).stroke(Stroke::new(1.0, t::accent())).corner_radius(8);
+                        let only = Button::new(RichText::new(label).font(fonts::semibold(13.0)).color(t::accent_text())).fill(t::folder_sel()).stroke(Stroke::new(1.0, t::accent())).corner_radius(8);
                         if look::add(ui, true, vec2(14.0, 8.0), only).clicked() {
                             answer = Some(Answer::SafeOnly);
                         }

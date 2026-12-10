@@ -320,13 +320,14 @@ impl Pim {
     }
 }
 
-/// A line of the list pane: an icon, a name, a count; the selection colour when chosen.
+/// A line of the list pane: an icon, a name, a count; the selected folder's grey when chosen (as
+/// the mail's folder pane).
 fn nav_row(ui: &mut Ui, icon: Icon, name: &str, count: usize, on: bool, indent: f32) -> egui::Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
     let p = ui.painter();
     if on {
-        p.rect_filled(rect, 6.0, t::sel());
+        p.rect_filled(rect, 6.0, t::folder_sel());
     } else if response.hovered() {
         p.rect_filled(rect, 6.0, t::raised());
     }
@@ -355,7 +356,9 @@ fn task_row(ui: &mut Ui, cx: &Ctx<'_>, row: &Row, selected: bool, today: i64) ->
     let task = &row.task;
     let mut action = RowAction::None;
     let width = ui.available_width();
-    let inner = Frame::new().fill(if selected { t::sel() } else { egui::Color32::TRANSPARENT }).inner_margin(Margin::symmetric(18, 10)).show(ui, |ui| {
+    // The task open beside the list on the selected folder's grey: its accent, greys and red
+    // chip read on it (they would not on the selection's blue).
+    let inner = Frame::new().fill(if selected { t::folder_sel() } else { egui::Color32::TRANSPARENT }).inner_margin(Margin::symmetric(18, 10)).show(ui, |ui| {
         ui.set_width(width - 36.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;

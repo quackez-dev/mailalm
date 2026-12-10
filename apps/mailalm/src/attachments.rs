@@ -382,8 +382,10 @@ fn action_cards(ui: &mut Ui, cards: &[Card]) -> Vec<egui::Response> {
         let r = Rect::from_min_size(pos2(rect.left() + i as f32 * (w + gap), rect.top()), vec2(w, h));
         let mut response = ui.interact(r, ui.scope_id().with(("mailalm-review-card", i)), if c.enabled { Sense::click() } else { Sense::hover() });
         let fade = |col: Color32| if c.enabled { col } else { col.gamma_multiply(0.55) };
-        let (bg, border, fg) = if c.primary && c.enabled { (t::sel(), t::accent(), t::accent_text()) } else { (t::raised(), t::line(), t::text()) };
-        let bg = if c.enabled && response.hovered() && !c.primary { t::sel() } else { bg };
+        // The card advised outlined in the accent, on the selected folder's grey; the others
+        // raised, that grey under the pointer.
+        let (bg, border, fg) = if c.primary && c.enabled { (t::folder_sel(), t::accent(), t::accent_text()) } else { (t::raised(), t::line(), t::text()) };
+        let bg = if c.enabled && response.hovered() && !c.primary { t::folder_sel() } else { bg };
         let p = ui.painter();
         p.rect(r, 10.0, fade(bg), Stroke::new(1.0, fade(border)), StrokeKind::Inside);
         icons::paint(p, Rect::from_min_size(pos2(r.left() + 12.0, r.top() + 13.0), Vec2::splat(16.0)), c.icon, fade(fg));

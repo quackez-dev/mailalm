@@ -93,13 +93,14 @@ impl MailApp {
         let mut clear = false;
         let mut keep = false;
         let mut run = false;
-        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(8).show(ui, |ui| {
+        // 28 points high with its outline, as the command bar's buttons (the redesign's).
+        Frame::new().fill(t::panel2()).stroke(Stroke::new(1.0, t::line())).corner_radius(4).show(ui, |ui| {
             ui.set_width(width - 2.0);
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 self.scope_menu(ui);
                 // The line between the scope and the text.
-                let (line, _) = ui.allocate_exact_size(vec2(1.0, 30.0), Sense::hover());
+                let (line, _) = ui.allocate_exact_size(vec2(1.0, 26.0), Sense::hover());
                 ui.painter().rect_filled(line, 0.0, t::line());
                 ui.add_space(10.0);
                 let (glass, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
@@ -108,7 +109,7 @@ impl MailApp {
                 let extras = if showing { 28.0 } else { 0.0 } + if can_keep { 56.0 } else { 0.0 };
                 let edit = TextEdit::singleline(&mut self.search)
                     .hint_text(RichText::new(tr("Search — from:, subject:, has:attachment")).color(t::faint()))
-                    .frame(Frame::NONE.inner_margin(Margin::symmetric(10, 7)))
+                    .frame(Frame::NONE.inner_margin(Margin::symmetric(10, 5)))
                     .desired_width((ui.available_width() - extras - 20.0).max(60.0));
                 let edit = ui.add(edit).on_hover_text(tr(OPERATORS));
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -150,7 +151,7 @@ impl MailApp {
                 ui.painter().circle_filled(pos2(args.rect.left() + 3.0 + 8.0 * n as f32, args.rect.center().y), 3.0, *c);
             }
         });
-        let button = Button::new((dots_atom, RichText::new(label).size(12.0).color(t::text()), icons::atom(Icon::ChevronDown))).frame_when_inactive(false).gap(6.0).min_size(vec2(0.0, 30.0));
+        let button = Button::new((dots_atom, RichText::new(label).size(12.0).color(t::text()), icons::atom(Icon::ChevronDown))).frame_when_inactive(false).gap(6.0).min_size(vec2(0.0, 26.0));
         let _ = egui::menu::MenuButton::from_button(button).ui(ui, |ui| {
             ui.label(RichText::new(tr("ACCOUNTS")).size(11.0).strong().color(t::faint()));
             ui.radio_value(&mut scope.accounts, AccountsChoice::Current, tr("The current account"));
