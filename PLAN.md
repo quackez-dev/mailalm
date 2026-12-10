@@ -424,7 +424,10 @@ clic.
 - Bandeau d'alerte pour un expéditeur qui échoue à DMARC.
 - **Images des expéditeurs** (décisions du 2026-12-07 et du 2026-12-08) : à la place des initiales (liste,
   volet de lecture, popup), la première image trouvée, dans cet ordre, chaque source avec son interrupteur
-  (Réglages, Sécurité, activées par défaut) :
+  (Réglages, Sécurité). À une nouvelle installation, les images sont activées avec les sources qui restent dans
+  les comptes (contacts, annuaire) ; celles qui interrogent Internet (BIMI, Gravatar, icône du site, icône
+  hébergée ailleurs) sont désactivées (décision du 2026-12-10). Un fichier de réglages existant garde ses
+  interrupteurs ; l'icône hébergée ailleurs, plus récente, y est désactivée :
   L'ordre est celui d'eM Client (décision du 2026-12-08) : 1, 2, 4, 3, 5, puis les « Autres contacts ».
 
   1. la photo d'un contact : les contacts de l'utilisateur ; ses « Autres contacts » Gmail (portée
@@ -439,7 +442,12 @@ clic.
   4. l'image Gravatar : `https://gravatar.com/avatar/<SHA-256 de l'adresse>?s=96&d=404` ;
   5. l'icône du site de l'expéditeur (domaine organisationnel, puis `www.`) : `/apple-touch-icon.png`,
      `/favicon.ico`, puis les icônes que sa page d'accueil déclare (`<link rel="icon">`, 512 Ko lus au plus), sur
-     le même site seulement.
+     le même site ; puis (5b), derrière un interrupteur à part, désactivé par défaut (décision du 2026-12-10),
+     au plus 2 icônes que cette page déclare sur un autre domaine (un CDN), après toutes celles du site :
+     seulement une adresse que la page d'accueil de l'expéditeur nomme elle-même, jamais une adresse venue d'un
+     message ; un nom DNS simple (ni adresse IP, ni port, ni identifiant), `https://` sur le port 443, adresse
+     publique d'Internet, **aucune redirection**, sans cookie ni `Referer`, 1 Mo et 15 s au plus, dans le délai
+     de 90 s du nom dont la page la déclare. Cet hôte voit l'adresse IP et de quel site l'icône est demandée.
      Jamais pour un service de courriel public (gmail.com, outlook.com, hotmail, yahoo, icloud.com, videotron.ca,
      bell.net…).
 
@@ -450,7 +458,8 @@ clic.
   - Les sources 3 à 5 interrogent Internet : **seulement pour un message qui a réussi DMARC** pour le domaine de
     son `From` ou son domaine organisationnel, ou qui, sans résultat DMARC, a un SPF ou un DKIM réussi et aligné, selon l'en-tête `Authentication-Results` du fournisseur, lu à l'ouverture du message ou déjà dans
     la liste des messages (`Summary::dmarc` ; pour Outlook, seulement un message déjà téléchargé en entier).
-    Gravatar et l'icône : `https://`, 1 Mo au plus, redirections suivies seulement sur le même site, PNG, JPEG,
+    Gravatar et l'icône : `https://`, 1 Mo au plus, redirections suivies seulement sur le même site (aucune pour
+    une icône hébergée ailleurs), PNG, JPEG,
     GIF ou ICO décodés avec limites ; une icône de site en SVG est lue par le lecteur SVG des logos BIMI.
   - **Toute image, photo de contact comprise, exige un expéditeur vérifié** (décision du 2026-12-09) et un message
     hors des Indésirables ; sinon, les initiales.
@@ -463,14 +472,18 @@ clic.
   - Délais : 15 s par téléchargement (redirections comprises, vérifié à chaque lecture et écriture), 90 s par
     nom demandé (le site, puis `www.` ; le domaine d'un logo), et non plus 40 s pour toute la recherche ; deux
     files, 3 recherches Internet et 2 lectures locales (photos de contacts) à la fois. Couper une source
-    abandonne ses recherches en attente ; « Oublier » et l'interrupteur général empêchent une recherche en cours
-    d'écrire.
+    abandonne ses recherches en attente ; basculer l'icône hébergée ailleurs abandonne les recherches de site
+    faites dans l'autre mode, et chaque site est cherché de nouveau (étiquette de cache `5` ou `5+elsewhere`) ;
+    « Oublier » et l'interrupteur général empêchent une recherche en cours d'écrire.
   - **Recherche de personnes** (destinataires tapés) : seulement les images déjà dans le cache ; rien n'est demandé
     à Internet pendant la frappe (décision du 2026-12-09).
   - Cache sur le PC : 7 jours ; après un échec, 10 minutes, puis 1 heure, puis 1 jour (échecs de suite gardés
-    dans l'entrée) ; une icône de site d'une seule couleur qui remplit son carré compte pour aucune ; les
+    dans l'entrée) ; une icône de site dont le disque ne montre qu'une seule couleur (un carré blanc, entier ou
+    aux coins arrondis) compte pour aucune, mais un carré d'une seule couleur au motif découpé (transparent) est
+    une image ; les
     fichiers de plus de 30 jours, datés dans le futur ou illisibles sont effacés au démarrage. « Oublier toutes
-    les images » l'efface. Désactivable dans Réglages, Sécurité (activé par défaut) : rien n'est alors cherché,
+    les images » l'efface. Désactivable dans Réglages, Sécurité (activé par défaut, avec les seules sources
+    locales) : rien n'est alors cherché,
     affiché ni écrit.
 - **Désabonnement en un clic** (S4) : par `List-Unsubscribe-Post` (RFC 8058) ou par courriel, après
   confirmation. Un lien de désabonnement web n'est jamais suivi automatiquement : il s'ouvre dans le navigateur,

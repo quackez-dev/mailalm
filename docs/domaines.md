@@ -148,7 +148,7 @@ Aucun nouveau domaine.
 - **Messages HTML** : convertis en mise en page interne par MailALM (pas de moteur web) ; ni script, ni
   formulaire, ni CSS distant, ni cadre. Les images jointes au message (`cid:`) s'affichent sans réseau.
 
-## Images des expéditeurs (décisions du 2026-12-07 et du 2026-12-08)
+## Images des expéditeurs (décisions du 2026-12-07, du 2026-12-08 et du 2026-12-10)
 
 Cherchées dans l'ordre d'eM Client (décision du 2026-12-08), la première trouvée affichée : vos contacts,
 l'annuaire de l'organisation (Google Workspace), l'image Gravatar, le logo BIMI du domaine, l'icône du site de
@@ -161,10 +161,14 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
 | `graph.microsoft.com` (déjà listé) | 443 (TLS) | HTTPS, `GET /me/contacts/{id}/photo/$value` | Compte Outlook : l'expéditeur affiché est un de vos contacts ; une fois par contact, puis après 7 jours |
 | `*.googleusercontent.com` (en général `lh3.googleusercontent.com`) | 443 (TLS) | HTTPS, une requête `GET` **sans jeton** | Compte Gmail : l'expéditeur affiché est un de vos contacts, un de vos « Autres contacts » ou une personne de l'annuaire, qui a sa propre photo (adresse donnée par l'API People, champ `photos`, déjà sur `people.googleapis.com`) ; une fois par contact, puis après 7 jours |
 | `gravatar.com` (et, par redirection seulement, un nom sous `gravatar.com`) | 443 (TLS) | HTTPS, une requête `GET /avatar/<SHA-256 de l'adresse>?s=96&d=404` | Un expéditeur s'affiche, **le message a réussi DMARC**, hors Indésirables, et ni vos contacts ni l'annuaire n'ont d'image : 1 Mo au plus. Une fois par adresse, puis après 7 jours (après un échec : 10 minutes, puis 1 heure, puis 1 jour) |
-| **domaine organisationnel de l'expéditeur**, puis `www.` + ce domaine (et, par redirection seulement, un nom sous ce domaine) | 443 (TLS) | HTTPS, `GET /apple-touch-icon.png`, `GET /favicon.ico`, puis `GET /` (la page d'accueil, 512 Ko au plus, seulement lue pour y trouver `<link rel="icon">`, jamais affichée ni exécutée) et au plus 3 icônes qu'elle déclare **sur le même site** (jamais un autre domaine, ni un CDN : décision du 2026-12-08) | Mêmes conditions, aucune source précédente n'a d'image, et le domaine n'est **pas un service de courriel public** (gmail.com, outlook.com, hotmail.*, yahoo.*, icloud.com, videotron.ca, bell.net…) : 1 Mo au plus. Une fois par domaine, puis après 7 jours (après un échec : 10 minutes, puis 1 heure, puis 1 jour) |
+| **domaine organisationnel de l'expéditeur**, puis `www.` + ce domaine (et, par redirection seulement, un nom sous ce domaine) | 443 (TLS) | HTTPS, `GET /apple-touch-icon.png`, `GET /favicon.ico`, puis `GET /` (la page d'accueil, 512 Ko au plus, seulement lue pour y trouver `<link rel="icon">`, jamais affichée ni exécutée) et au plus 3 icônes qu'elle déclare **sur le même site** | Mêmes conditions, aucune source précédente n'a d'image, et le domaine n'est **pas un service de courriel public** (gmail.com, outlook.com, hotmail.*, yahoo.*, icloud.com, videotron.ca, bell.net…) : 1 Mo au plus. Une fois par domaine, puis après 7 jours (après un échec : 10 minutes, puis 1 heure, puis 1 jour) |
+| **domaine choisi par le site de l'expéditeur** (un CDN, nommé par un `<link rel="icon">` de sa page d'accueil) | 443 (TLS) | HTTPS, une requête `GET` de l'adresse de l'icône, **aucune redirection** | **Seulement si « Icône hébergée ailleurs (CDN) » est activé** (Réglages, Sécurité ; désactivé par défaut, décision du 2026-12-10, qui lève celle du 2026-12-08), avec l'icône du site : mêmes conditions, après toutes les icônes du site lui-même, au plus 2 par page d'accueil. Seulement une adresse que la page d'accueil de l'expéditeur nomme, jamais une adresse venue d'un message ; un nom DNS simple (ni adresse IP, ni port, ni identifiant) ; 1 Mo au plus |
 
-- **Activé par défaut**, chaque source aussi ; désactivable en bloc ou source par source dans Réglages, Sécurité.
-  Tout désactivé : rien n'est cherché, affiché ni écrit.
+- **À une nouvelle installation** (décision du 2026-12-10) : les images sont activées avec les sources qui
+  restent dans vos comptes (contacts, annuaire) ; celles qui interrogent Internet (logo BIMI, Gravatar, icône du
+  site, icône hébergée ailleurs) sont **désactivées**. Un fichier de réglages existant garde ses interrupteurs ;
+  l'icône hébergée ailleurs, plus récente, y est désactivée. Désactivable en bloc ou source par source dans
+  Réglages, Sécurité. Tout désactivé : rien n'est cherché, affiché ni écrit.
 - **DMARC d'abord** : BIMI, Gravatar et l'icône du site ne sont cherchés que pour un message **qui a réussi
   DMARC** pour le domaine de son adresse `From` ou son domaine organisationnel (alignement souple : Gmail écrit
   `header.from=shop.example` pour `news.shop.example`), ou qui, sans résultat DMARC, a un SPF ou un DKIM
@@ -210,18 +214,23 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
   image donne une erreur 404, jamais une image générée.
 - **Icône du site** : demandée au site de l'expéditeur seulement (son domaine organisationnel, puis son nom
   `www.`) : ses fichiers d'icône habituels, puis le début de sa page d'accueil (512 Ko au plus), lu seulement
-  pour y trouver les icônes qu'elle déclare sur le même site, jamais affiché ni exécuté. Ce site voit l'adresse
-  IP du PC demander son icône. PNG, JPEG, GIF ou ICO reconnus par leur contenu, décodés avec limites, ou SVG lu
+  pour y trouver les icônes qu'elle déclare, jamais affiché ni exécuté. Ce site voit l'adresse IP du PC demander
+  son icône. Les icônes déclarées sur le même site sont demandées d'abord ; celles déclarées sur un autre
+  domaine (un CDN, comme ceux des créateurs de sites ou des boutiques en ligne) seulement si « Icône hébergée
+  ailleurs (CDN) » est activé, après, au plus 2 par page : cet autre hôte voit l'adresse IP du PC et de quel
+  site l'icône est demandée. Changer cet interrupteur fait chercher chaque site de nouveau. PNG, JPEG, GIF ou ICO reconnus par leur contenu, décodés avec limites, ou SVG lu
   par le lecteur SVG plafonné de MailALM, comme un logo BIMI (choix de l'utilisateur du 2026-12-08 : ni script,
   ni texte, ni image, ni référence externe). Dessinée dans un disque, sur fond transparent : la ligne de la liste
-  paraît à travers, comme dans eM Client (choix de l'utilisateur du 2026-12-09). Une icône d'une seule couleur
-  qui remplit son carré (un carré blanc : 98 % de ses pixels opaques à moins de 24 niveaux d'une même couleur, et
-  couvrant au moins 90 % du carré) ne compte pas : la suivante est essayée, sinon les initiales (décision du
-  2026-12-09). Un dessin d'une seule couleur sur fond transparent (un logo monochrome, une lettre) reste une
-  icône.
+  paraît à travers, comme dans eM Client (choix de l'utilisateur du 2026-12-09). Une icône dont le disque ne
+  montre qu'une seule couleur (un carré blanc, entier ou aux coins arrondis : au moins 98 % des pixels du disque
+  inscrit dans l'icône sont opaques et à moins de 24 niveaux d'une même couleur) ne compte pas : la suivante est
+  essayée, sinon les initiales (décision du 2026-12-09). Un pixel transparent dans le disque compte comme un
+  dessin : un carré d'une seule couleur dont le motif est découpé (transparent), un dessin d'une seule couleur
+  sur fond transparent (un logo monochrome, une lettre) restent des icônes.
 - **Gravatar et icône** : `https://` seulement, en TLS vérifié, sans cookie, `Referer` ni identifiant ; une adresse
   IP, `localhost` ou un nom du réseau local est refusé ; trois redirections au plus, chacune sur le même site
-  (`gravatar.com`, ou le domaine de l'expéditeur et ses sous-domaines), jamais vers un autre ; 1 Mo au plus.
+  (`gravatar.com`, ou le domaine de l'expéditeur et ses sous-domaines), jamais vers un autre ; aucune redirection
+  pour une icône hébergée ailleurs ; 1 Mo au plus.
 - **Cache** : les images, réduites, dans `cache\senders\logos\`, `cache\senders\gravatar\`,
   `cache\senders\sites\` et `cache\<compte>\photos\` (effacées avec le compte). « Oublier toutes les images »
   (Réglages, Sécurité) les efface toutes ; la liste des domaines qui ont réussi DMARC reste.
