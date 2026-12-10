@@ -43,6 +43,8 @@ pub struct Ready {
     proposal_start: String,
     proposal_end: String,
     confirm: bool,
+    /// The answer buttons opened again, for an invitation already answered.
+    changing: bool,
     /// What is wrong with the time proposed.
     problem: Option<String>,
     /// What was done (the panel then only says so).
@@ -86,6 +88,7 @@ impl InvitationState {
                     proposal_start: start,
                     proposal_end: end,
                     confirm: false,
+                    changing: false,
                     problem: None,
                     done: None,
                     seen: None,
@@ -360,9 +363,19 @@ impl Pim {
                         ui.label(RichText::new(tr("You organize this meeting.")).color(t::muted()));
                     }
                     Method::Request => {
-                        if let Some(m) = mine.filter(|m| *m != Response::NeedsAction) {
-                            ui.label(RichText::new(trf!("Your answer so far: {response}", response = response_label(m))).size(12.5).color(t::muted()));
-                            ui.add_space(4.0);
+                        // Already answered: the answer, in a band; the buttons only on asking.
+                        let answered = mine.filter(|m| *m != Response::NeedsAction);
+                        if let Some(m) = answered {
+                            let (icon, color, fill) = match m {
+                                Response::Accepted => (Icon::CheckCircle, t::ok(), t::ok_bg()),
+                                Response::Tentative => (Icon::Help, t::warn(), t::warn_bg()),
+                                _ => (Icon::CrossCircle, t::muted(), t::raised()),
+                            };
+                            Frame::new().fill(fill).corner_radius(8).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                notice_line(ui, icon, answered_text(m), color, true);
+                            });
+                            ui.add_space(8.0);
                         }
                         if existing.is_some() && matches!(provider, Some(Provider::Imap(_))) {
                             if look::outline(ui, allowed, Some(Icon::Refresh), tr("Apply the update to my calendar")).clicked() {
@@ -372,6 +385,12 @@ impl Pim {
                         } else if existing.is_some() {
                             ui.label(RichText::new(tr("The provider has updated the calendar already.")).size(12.0).color(t::faint()));
                             ui.add_space(4.0);
+                        }
+                        if answered.is_some() && !r.changing {
+                            if look::outline(ui, may_answer, Some(Icon::ChevronDown), tr("Change my answer")).clicked() {
+                                r.changing = true;
+                            }
+                            return;
                         }
                         // Accept, Tentative, Decline, Propose a new time.
                         ui.horizontal_wrapped(|ui| {
@@ -511,6 +530,16 @@ impl Pim {
         if let Some(Err(e)) = opened {
             self.warn(e);
         }
+    }
+}
+
+/// What the user answered to an invitation, said to them.
+fn answered_text(r: Response) -> &'static str {
+    match r {
+        Response::Accepted => tr("You accepted this meeting."),
+        Response::Tentative => tr("You answered tentatively."),
+        Response::Declined => tr("You declined this meeting."),
+        Response::NeedsAction => tr("not answered"),
     }
 }
 
