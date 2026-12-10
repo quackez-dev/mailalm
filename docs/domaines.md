@@ -214,11 +214,12 @@ l'expéditeur, puis les « Autres contacts » de Gmail ; sinon les initiales. Ch
   IP du PC demander son icône. PNG, JPEG, GIF ou ICO reconnus par leur contenu, décodés avec limites, ou SVG lu
   par le lecteur SVG plafonné de MailALM, comme un logo BIMI (choix de l'utilisateur du 2026-12-08 : ni script,
   ni texte, ni image, ni référence externe). Dessinée dans un disque, sur fond transparent : la ligne de la liste
-  paraît à travers, comme dans eM Client (choix de l'utilisateur du 2026-12-09). Une icône d'une seule couleur
-  qui remplit son carré (un carré blanc : 98 % de ses pixels opaques à moins de 24 niveaux d'une même couleur, et
-  couvrant au moins 90 % du carré) ne compte pas : la suivante est essayée, sinon les initiales (décision du
-  2026-12-09). Un dessin d'une seule couleur sur fond transparent (un logo monochrome, une lettre) reste une
-  icône.
+  paraît à travers, comme dans eM Client (choix de l'utilisateur du 2026-12-09). Une icône dont le disque ne
+  montre qu'une seule couleur (un carré blanc, entier ou aux coins arrondis : au moins 98 % des pixels du disque
+  inscrit dans l'icône sont opaques et à moins de 24 niveaux d'une même couleur) ne compte pas : la suivante est
+  essayée, sinon les initiales (décision du 2026-12-09). Un pixel transparent dans le disque compte comme un
+  dessin : un carré d'une seule couleur dont le motif est découpé (transparent), un dessin d'une seule couleur
+  sur fond transparent (un logo monochrome, une lettre) restent des icônes.
 - **Gravatar et icône** : `https://` seulement, en TLS vérifié, sans cookie, `Referer` ni identifiant ; une adresse
   IP, `localhost` ou un nom du réseau local est refusé ; trois redirections au plus, chacune sur le même site
   (`gravatar.com`, ou le domaine de l'expéditeur et ses sous-domaines), jamais vers un autre ; 1 Mo au plus.

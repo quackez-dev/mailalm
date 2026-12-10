@@ -19,8 +19,9 @@
 //!    (`<link rel="icon">`, read from the page's first 512 KB, never shown nor run), only on the
 //!    same site, never on another domain; PNG, JPEG, GIF or ICO, or an SVG read and drawn by the
 //!    same capped reader as a BIMI logo (the user's choice of 2026-12-08), on a transparent
-//!    background; an icon of a single colour filling its square (a white square: [`plain`])
-//!    counts as none, and the next is tried (the user's choice of 2026-12-09);
+//!    background; an icon whose disc shows a single colour (a white square, whole or with its
+//!    corners rounded: [`plain`]) counts as none, and the next is tried (the user's choice of
+//!    2026-12-09), while a square of one colour with its mark cut out (transparent) is a picture;
 //!    never for a public mail service (gmail.com, outlook.com, videotron.ca…), whose senders keep
 //!    their initials;
 //! 5. the photo of the sender in Gmail's "Other contacts" (people the user wrote to), asked as 1.
@@ -121,20 +122,19 @@ const MIN_ICON: u32 = 8;
 /// What is asked of a sender's website, in this order (then the icons its home page declares).
 const SITE_ICONS: [&str; 2] = ["/apple-touch-icon.png", "/favicon.ico"];
 /// The tag of a website's icon in the cache: a lookup made before `www.`, the home page's
-/// icons and SVG icons were tried, or before an icon of one colour was passed over ([`plain`]),
-/// (no tag, or an older one) is made again.
-const SITE_LOOKUP: &str = "4";
-/// An icon is of one colour ([`plain`]) when at least this share of its solid pixels, in
-/// percent, are within [`PLAIN_NEAR`] of its main colour (a mark of a few pixels doesn't make it
-/// an icon)…
+/// icons and SVG icons were tried, before an icon of one colour was passed over ([`plain`]), or
+/// before an icon whose mark is cut out of a square of one colour (transparent) counted as a
+/// picture rather than a plain square (no tag, or an older one) is made again: a "none" kept
+/// from then may hide an icon now taken.
+const SITE_LOOKUP: &str = "5";
+/// An icon is of one colour ([`plain`]) when at least this share, in percent, of the pixels its
+/// disc shows (the disc inscribed in its own rectangle) are solid and within [`PLAIN_NEAR`] of
+/// its main colour: a mark of a few pixels doesn't make it an icon; a mark of another colour, or
+/// one cut out of it (transparent: the line behind shows through), on more than the rest does…
 const PLAIN_SHARE: usize = 98;
 /// …each of red, green and blue at most this far from it (a JPEG's noise, a gradient too faint
-/// to see)…
+/// to see).
 const PLAIN_NEAR: u8 = 24;
-/// …and those solid pixels cover at least this share of its square, in percent: a shape of one
-/// colour on transparency (a monochrome logo, a letter) is an icon; a square of one colour,
-/// whole or with its corners rounded, isn't.
-const PLAIN_COVER: usize = 90;
 /// How often the pictures kept on disk are counted again while Settings shows them.
 const KEPT_EVERY: Duration = Duration::from_secs(5);
 
@@ -1120,14 +1120,15 @@ pub(crate) fn photo_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
 /// A raster one of [`SIDE`] pixels or more (an `apple-touch-icon`, made to fill a rounded square) fills the disc, its middle square scaled
 /// down; a smaller one (a `favicon.ico`, often 16 or 32 pixels) is drawn at most twice its size,
 /// in the middle, within [`INNER`] pixels (the square the disc holds whole), rather than blown up
-/// into a blur. Smaller than [`MIN_ICON`] pixels: none. Of a single colour filling its square
-/// ([`plain`], what is shown of it: a white square, a 32-pixel favicon of one colour): none, so
-/// that the next candidate is tried (the user's choice of 2026-12-09; a Gravatar picture, a
-/// contact's photo and a BIMI logo are never judged so).
+/// into a blur. Smaller than [`MIN_ICON`] pixels: none. Of a single colour in its disc
+/// ([`plain`], judged on what is shown of it: a white square, a 32-pixel favicon of one colour,
+/// a square of one colour with its corners rounded): none, so that the next candidate is tried
+/// (the user's choice of 2026-12-09; a Gravatar picture, a contact's photo and a BIMI logo are
+/// never judged so). A square of one colour with its mark cut out (transparent) is a picture.
 pub(crate) fn icon_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
     let formats = [image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::Gif, image::ImageFormat::Ico];
     let Some(icon) = decoded(bytes, &formats) else {
-        return drawn_svg(bytes).filter(|drawn| !plain(drawn)).map(disc);
+        return drawn_svg(bytes).filter(|drawn| !plain(drawn, SIDE, SIDE)).map(disc);
     };
     let (w, h) = (icon.width(), icon.height());
     if w.min(h) < MIN_ICON {
@@ -1143,7 +1144,7 @@ pub(crate) fn icon_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
         let (nw, nh) = ((w * target / long).max(1), (h * target / long).max(1));
         (scaled(&icon, nw, nh), i64::from((SIDE - nw) / 2), i64::from((SIDE - nh) / 2))
     };
-    if plain(shown.as_raw()) {
+    if plain(shown.as_raw(), shown.width(), shown.height()) {
         return None;
     }
     // Transparent around it, and where it is transparent itself: the line behind shows.
@@ -1153,39 +1154,54 @@ pub(crate) fn icon_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
     (pixels.len() == (SIDE * SIDE * 4) as usize).then(|| disc(pixels))
 }
 
-/// Whether an icon (`rgba`: its pixels as shown, before the disc, RGBA with straight alpha) is a
-/// plain square rather than a picture: nothing solid in it (no pixel at least half opaque), or
-/// solid pixels covering at least [`PLAIN_COVER`] % of it of which at least [`PLAIN_SHARE`] % are
-/// within [`PLAIN_NEAR`] of its main colour (the most common one, by 16 levels a channel, then
-/// those pixels' mean). A shape of one colour on transparency (a monochrome logo, a letter)
-/// covers less: it is a picture; so is a square with a mark of another colour on it.
-pub(crate) fn plain(rgba: &[u8]) -> bool {
-    let solid = |p: &&[u8]| p[3] >= 128;
-    let bin = |p: &[u8]| (usize::from(p[0] >> 4) << 8) | (usize::from(p[1] >> 4) << 4) | usize::from(p[2] >> 4);
-    let area = rgba.len() / 4;
-    let mut bins = vec![0usize; 1 << 12];
-    let mut count = 0usize;
-    for p in rgba.chunks_exact(4).filter(solid) {
-        bins[bin(p)] += 1;
-        count += 1;
-    }
-    if count == 0 {
+/// Whether an icon (`rgba`: its pixels as shown, `width` × `height`, before the disc, RGBA with
+/// straight alpha) is a plain square rather than a picture, judged on what its disc shows: the
+/// pixels inside the disc inscribed in its own rectangle (the ellipse, for one that isn't
+/// square), a pixel's width within its edge, so that the smoothed edge of a round icon isn't
+/// taken for a mark. Plain when nothing solid is in it (no pixel at least half opaque), or when at
+/// least [`PLAIN_SHARE`] % of those pixels are solid and within [`PLAIN_NEAR`] of its main colour
+/// (the most common one among its solid pixels, by 16 levels a channel, then those pixels'
+/// mean). A transparent pixel inside the disc counts as a mark: a square of one colour with its
+/// mark cut out (a swoosh, a letter: the line behind shows through) is a picture, as is a shape
+/// of one colour on transparency (a monochrome logo, a letter) or a square with a mark of another
+/// colour on it. The corners left transparent by a rounded square lie outside the disc: a
+/// rounded square of one colour is plain, as a whole one is.
+pub(crate) fn plain(rgba: &[u8], width: u32, height: u32) -> bool {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 {
         return true;
     }
-    if count * 100 < area * PLAIN_COVER {
-        return false;
+    let solid = |p: &[u8]| p[3] >= 128;
+    let bin = |p: &[u8]| (usize::from(p[0] >> 4) << 8) | (usize::from(p[1] >> 4) << 4) | usize::from(p[2] >> 4);
+    // The ellipse inscribed in the rectangle, a pixel within its edge; a pixel is in it when its
+    // centre is.
+    let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0);
+    let (rx, ry) = ((cx - 1.0).max(0.5), (cy - 1.0).max(0.5));
+    let inside = |i: usize| {
+        let (x, y) = (((i % w) as f32 + 0.5 - cx) / rx, ((i / w) as f32 + 0.5 - cy) / ry);
+        x * x + y * y <= 1.0
+    };
+    let shown: Vec<&[u8]> = rgba.chunks_exact(4).take(w * h).enumerate().filter(|(i, _)| inside(*i)).map(|(_, p)| p).collect();
+    let mut bins = vec![0usize; 1 << 12];
+    let mut solids = 0usize;
+    for p in shown.iter().copied().filter(|p| solid(p)) {
+        bins[bin(p)] += 1;
+        solids += 1;
+    }
+    if solids == 0 {
+        return true;
     }
     let main = bins.iter().enumerate().max_by_key(|(_, n)| **n).map_or(0, |(i, _)| i);
     let (mut sum, mut n) = ([0usize; 3], 0usize);
-    for p in rgba.chunks_exact(4).filter(solid).filter(|p| bin(*p) == main) {
+    for p in shown.iter().copied().filter(|p| solid(p) && bin(p) == main) {
         for (s, c) in sum.iter_mut().zip(p) {
             *s += usize::from(*c);
         }
         n += 1;
     }
     let mean = sum.map(|s| (s / n.max(1)) as u8);
-    let near = rgba.chunks_exact(4).filter(solid).filter(|p| p.iter().zip(mean).all(|(c, m)| c.abs_diff(m) <= PLAIN_NEAR)).count();
-    near * 100 >= count * PLAIN_SHARE
+    let near = shown.iter().copied().filter(|p| solid(p) && p.iter().zip(mean).all(|(c, m)| c.abs_diff(m) <= PLAIN_NEAR)).count();
+    near * 100 >= shown.len() * PLAIN_SHARE
 }
 
 /// Pixels ([`SIDE`]², RGBA) cut to the disc that fills them, its edge smoothed.

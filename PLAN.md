@@ -468,7 +468,9 @@ clic.
   - **Recherche de personnes** (destinataires tapés) : seulement les images déjà dans le cache ; rien n'est demandé
     à Internet pendant la frappe (décision du 2026-12-09).
   - Cache sur le PC : 7 jours ; après un échec, 10 minutes, puis 1 heure, puis 1 jour (échecs de suite gardés
-    dans l'entrée) ; une icône de site d'une seule couleur qui remplit son carré compte pour aucune ; les
+    dans l'entrée) ; une icône de site dont le disque ne montre qu'une seule couleur (un carré blanc, entier ou
+    aux coins arrondis) compte pour aucune, mais un carré d'une seule couleur au motif découpé (transparent) est
+    une image ; les
     fichiers de plus de 30 jours, datés dans le futur ou illisibles sont effacés au démarrage. « Oublier toutes
     les images » l'efface. Désactivable dans Réglages, Sécurité (activé par défaut) : rien n'est alors cherché,
     affiché ni écrit.
