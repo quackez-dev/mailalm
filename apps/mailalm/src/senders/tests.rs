@@ -1154,7 +1154,7 @@ fn the_people_search_shows_known_pictures_only() {
 /// stays. Drawing a sender marks the slots read for it.
 #[test]
 fn pictures_not_drawn_for_a_while_are_let_go() {
-    let dir = scratch("forget");
+    let dir = scratch("let-go");
     let mut s = Senders::new(dir.clone(), SenderPictures::all_on());
     let now = crate::time::now();
     let slot = |shown: i64, busy: bool| Slot { done: !busy, busy, again_at: i64::MAX, shown: AtomicI64::new(shown), ..Slot::default() };
