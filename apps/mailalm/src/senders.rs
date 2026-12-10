@@ -85,6 +85,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -157,6 +158,13 @@ const PLAIN_SHARE: usize = 98;
 const PLAIN_NEAR: u8 = 24;
 /// How often the pictures kept on disk are counted again while Settings shows them.
 const KEPT_EVERY: Duration = Duration::from_secs(5);
+/// A sender's picture not drawn for this long, in seconds, is let go: its texture (96 × 96, on
+/// the GPU) and its slot. Without it every sender ever shown kept a texture for the whole
+/// session (a large mailbox scrolled for hours: thousands). Drawn again, it is read back from the
+/// disk (the lookup is kept there), never asked of the internet before it is due.
+const FORGET_AFTER: i64 = 15 * 60;
+/// How often, in seconds, the pictures not drawn for [`FORGET_AFTER`] are looked for.
+const FORGET_EVERY: i64 = 60;
 
 /// Public mail services, by organizational domain: their senders are people, not the website's
 /// owner, so no website icon is asked for them.
@@ -220,6 +228,21 @@ struct Slot {
     done: bool,
     /// When to look again (seconds since 1970).
     again_at: i64,
+    /// When it was last read to draw a sender (seconds since 1970): one not drawn for
+    /// [`FORGET_AFTER`] is let go. Atomic: it is set while drawing, through a shared reference.
+    shown: AtomicI64,
+}
+
+impl Slot {
+    /// A lookup's end: what it found (`texture`), shown from now.
+    fn found(texture: Option<TextureHandle>, again_at: i64, now: i64) -> Slot {
+        Slot { texture, busy: false, done: true, again_at, shown: AtomicI64::new(now) }
+    }
+
+    /// Read to draw a sender.
+    fn mark_shown(&self, now: i64) {
+        self.shown.store(now, Ordering::Relaxed);
+    }
 }
 
 /// The From address's domain, and what the message's DMARC result says of it: the reading
@@ -376,6 +399,8 @@ pub(crate) struct Senders {
     kept: Option<(Kept, Instant)>,
     /// The entries no longer looked up were deleted in this session ([`cache::purge`]).
     purged: bool,
+    /// When the pictures not drawn for a while are next let go ([`FORGET_EVERY`]).
+    next_forget: i64,
 }
 
 impl Senders {
@@ -401,6 +426,7 @@ impl Senders {
             next_texture: 0,
             kept: None,
             purged: false,
+            next_forget: 0,
         }
     }
 
@@ -491,8 +517,13 @@ impl Senders {
             return None;
         }
         let address = address.trim().to_ascii_lowercase();
-        for (source, _) in self.sources(&address, true, crate::time::now()) {
-            match self.slots.get(&source) {
+        let now = crate::time::now();
+        for (source, _) in self.sources(&address, true, now) {
+            let slot = self.slots.get(&source);
+            if let Some(s) = slot {
+                s.mark_shown(now);
+            }
+            match slot {
                 Some(s) if s.texture.is_some() => return s.texture.as_ref().map(TextureHandle::id),
                 // Found to have none: the next source.
                 Some(s) if s.done => {}
@@ -541,7 +572,11 @@ impl Senders {
         let address = address.trim().to_ascii_lowercase();
         let now = crate::time::now();
         for (source, _) in self.sources(&address, self.person_internet(&address, now), now) {
-            match self.slots.get(&source) {
+            let slot = self.slots.get(&source);
+            if let Some(s) = slot {
+                s.mark_shown(now);
+            }
+            match slot {
                 Some(s) if s.texture.is_some() => return s.texture.as_ref().map(TextureHandle::id),
                 Some(s) if s.done => {}
                 // From the internet and not found yet: none, for a person typed.
@@ -698,12 +733,10 @@ impl Senders {
                     self.next_texture += 1;
                     let image = ColorImage::from_rgba_unmultiplied([SIDE as usize, SIDE as usize], &pixels);
                     let texture = ctx.load_texture(format!("mailalm-sender-{}", self.next_texture), image, TextureOptions::LINEAR);
-                    let slot = self.slots.entry(key).or_default();
-                    *slot = Slot { texture: Some(texture), busy: false, done: true, again_at };
+                    self.slots.insert(key, Slot::found(Some(texture), again_at, crate::time::now()));
                 }
                 Got::Nothing(again_at) => {
-                    let slot = self.slots.entry(key).or_default();
-                    *slot = Slot { texture: None, busy: false, done: true, again_at };
+                    self.slots.insert(key, Slot::found(None, again_at, crate::time::now()));
                 }
                 Got::Ask => {
                     if let Key::Contact(account, id) = &key
@@ -750,13 +783,30 @@ impl Senders {
                     slot.busy = false;
                     slot.done = true;
                     slot.again_at = crate::time::now() + cache::RETRY;
+                    slot.mark_shown(crate::time::now());
                 }
             }
+        }
+        let now = crate::time::now();
+        if now >= self.next_forget {
+            self.next_forget = now + FORGET_EVERY;
+            self.forget_unseen(now);
         }
         if !self.choice.on {
             return Vec::new();
         }
         std::mem::take(&mut self.asks)
+    }
+
+    /// The slots of the session and, among them, the pictures found (textures): for the log.
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.slots.len(), self.slots.values().filter(|s| s.texture.is_some()).count())
+    }
+
+    /// The pictures not drawn for [`FORGET_AFTER`] let go, their textures freed (a lookup under
+    /// way keeps its slot). Drawn again, each is looked up again, from the disk first.
+    fn forget_unseen(&mut self, now: i64) {
+        self.slots.retain(|_, s| s.busy || now.saturating_sub(s.shown.load(Ordering::Relaxed)) < FORGET_AFTER);
     }
 
     /// The worker could not be asked for a contact's photo (its account is stopped): not looked

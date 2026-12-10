@@ -407,7 +407,7 @@ fn a_contacts_photo_needs_a_sender_that_passed() {
     );
     s.want("zoe@example.com", None, Dmarc::Unknown, false);
     assert!(s.jobs.is_empty(), "unknown: nothing, not even the contact's photo");
-    s.slots.insert(Key::Contact(AccountId(1), "c1".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    s.slots.insert(Key::Contact(AccountId(1), "c1".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX, ..Slot::default() });
     assert_eq!(s.picture("zoe@example.com", None, Dmarc::Unknown, false), None);
     s.slots.clear();
     s.want("zoe@example.com", None, Dmarc::Passed, false);
@@ -457,7 +457,7 @@ fn the_internet_is_asked_only_for_a_message_that_passed() {
     s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 1, "under way: not asked twice");
     // No Gravatar picture: the next source, the domain's logo.
-    s.slots.insert(Key::Gravatar("zoe@example.com".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    s.slots.insert(Key::Gravatar("zoe@example.com".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX, ..Slot::default() });
     s.want("zoe@example.com", Some(&key(2)), Dmarc::Unknown, false);
     assert_eq!(s.jobs.len(), 2);
     assert_eq!(s.jobs[1].key(), &Key::Domain("example.com".to_owned()));
@@ -550,7 +550,7 @@ fn forgetting_all_pictures_deletes_them_only() {
     let k = s.kept();
     assert_eq!(k.pictures, 3, "the entry saying there is none is not a picture");
     assert!(k.bytes >= 3 * u64::from(SIDE * SIDE * 4));
-    s.slots.insert(Key::Domain("example.com".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    s.slots.insert(Key::Domain("example.com".to_owned()), Slot { texture: None, busy: false, done: true, again_at: i64::MAX, ..Slot::default() });
     s.forget_all().expect("forgotten");
     assert!(s.slots.is_empty() && s.jobs.is_empty());
     assert_eq!(s.epoch, 1, "what a lookup under way brings is dropped");
@@ -608,7 +608,7 @@ fn moving_the_icons_elsewhere_switch_looks_again() {
     assert_eq!(waiting(&s), [without.clone()]);
     // On again, though the lookup without them had found none: looked up again with them.
     s.jobs.clear();
-    s.slots.insert(without.clone(), Slot { texture: None, busy: false, done: true, again_at: i64::MAX });
+    s.slots.insert(without.clone(), Slot { texture: None, busy: false, done: true, again_at: i64::MAX, ..Slot::default() });
     s.set_choice(only_site);
     s.want("zoe@example.com", None, Dmarc::Passed, false);
     assert_eq!(waiting(&s), [with.clone()]);
@@ -1148,4 +1148,33 @@ fn the_people_search_shows_known_pictures_only() {
     s.want_person("jo@example.com");
     assert!(s.person_picture("jo@example.com").is_none());
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A picture not drawn for a while is let go (its texture freed); one drawn, or being looked up,
+/// stays. Drawing a sender marks the slots read for it.
+#[test]
+fn pictures_not_drawn_for_a_while_are_let_go() {
+    let dir = scratch("forget");
+    let mut s = Senders::new(dir.clone(), SenderPictures::all_on());
+    let now = crate::time::now();
+    let slot = |shown: i64, busy: bool| Slot { done: !busy, busy, again_at: i64::MAX, shown: AtomicI64::new(shown), ..Slot::default() };
+    let old = Key::Gravatar("old@example.com".to_owned());
+    let recent = Key::Gravatar("recent@example.com".to_owned());
+    let busy = Key::Gravatar("busy@example.com".to_owned());
+    let drawn = Key::Gravatar("zoe@example.com".to_owned());
+    s.slots.insert(old.clone(), slot(now - FORGET_AFTER, false));
+    s.slots.insert(recent.clone(), slot(now - FORGET_AFTER + 60, false));
+    s.slots.insert(busy.clone(), slot(0, true));
+    s.slots.insert(drawn.clone(), slot(0, false));
+    // Zoe's sender is drawn: her Gravatar slot (found to have none) is read, so marked.
+    assert_eq!(s.picture("zoe@example.com", None, Dmarc::Passed, false), None);
+    s.forget_unseen(now);
+    assert!(!s.slots.contains_key(&old), "not drawn for FORGET_AFTER: let go");
+    assert!(s.slots.contains_key(&recent));
+    assert!(s.slots.contains_key(&busy), "a lookup under way keeps its slot");
+    assert!(s.slots.contains_key(&drawn), "drawn just now");
+    // Let go, it is looked up again when it is wanted (from the disk first).
+    s.want("old@example.com", None, Dmarc::Passed, false);
+    assert!(s.jobs.iter().any(|j| j.key() == &old));
+    let _ = std::fs::remove_dir_all(&dir);
 }

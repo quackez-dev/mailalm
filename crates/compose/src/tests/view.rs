@@ -7,7 +7,7 @@ use egui::{Vec2, vec2};
 use super::*;
 use crate::css::{self, HAlign, Rgba};
 use crate::html_layout::{Laid, Measure, PlacedText, layout};
-use crate::html_reader::word_bounds;
+use crate::html_reader::{drawn_size, word_bounds};
 use crate::html_view::{Doc, Inline, MAX_COLUMNS, MAX_PIECES, Node, Para, Table, TextPiece, build};
 
 /// Text measured without fonts: each character half its size wide, words wrapped at spaces.
@@ -455,4 +455,40 @@ fn words_for_a_double_click() {
     assert_eq!(word_bounds("Hello, world", 5), (0, 5), "just after a word: that word");
     assert_eq!(word_bounds("a  b", 2), (2, 3));
     assert_eq!(word_bounds("", 0), (0, 0));
+}
+
+/// The text sizes drawn come from a short list: each new one fills egui's font atlas with its
+/// glyphs again, and a message's sizes may be any number.
+#[test]
+fn text_sizes_are_drawn_from_a_short_list() {
+    assert_eq!(drawn_size(14.0), 14.0);
+    assert_eq!(drawn_size(11.0 * 4.0 / 3.0), 14.5, "11pt");
+    assert_eq!(drawn_size(16.8), 17.0);
+    assert_eq!(drawn_size(14.0 / 1.2), 11.5);
+    let mut drawn: Vec<u32> = (0..=4000).map(|i| drawn_size(css::MIN_FONT + (css::MAX_FONT - css::MIN_FONT) * i as f32 / 4000.0).to_bits()).collect();
+    drawn.sort_unstable();
+    drawn.dedup();
+    assert_eq!(drawn.len(), 81, "half a point apart, from 8 to 48");
+    // Never further than a quarter of a point from the message's own size.
+    for i in 0..=4000 {
+        let size = css::MIN_FONT + (css::MAX_FONT - css::MIN_FONT) * i as f32 / 4000.0;
+        assert!((drawn_size(size) - size).abs() <= 0.25 + 1e-4, "{size}");
+    }
+}
+
+/// A message built again as its web pictures arrive keeps the pictures already decoded (and on
+/// the GPU) that it still shows; those it no longer shows go.
+#[test]
+fn pictures_decoded_before_are_kept_when_the_message_is_built_again() {
+    let a = InlineImage::with_content_id(png(4, 4), "a@x").unwrap();
+    let b = InlineImage::with_content_id(png(4, 4), "b@x").unwrap();
+    let mut old = MessageHtml::new("<img src=\"cid:a@x\"><img src=\"cid:b@x\">", &[a.clone(), b], &[]);
+    for id in ["a@x", "b@x", "gone@x"] {
+        old.state.textures.insert(id.to_owned(), None);
+    }
+    let mut new = MessageHtml::new("<img src=\"cid:a@x\">", &[a], &[]);
+    new.keep_pictures_of(old);
+    let mut kept: Vec<&str> = new.state.textures.keys().map(String::as_str).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, ["a@x"]);
 }

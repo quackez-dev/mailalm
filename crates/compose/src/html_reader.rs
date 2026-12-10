@@ -34,6 +34,20 @@ use crate::widget::{LinkHit, galley_len, texture};
 /// The narrowest width laid out.
 const MIN_WIDTH: f32 = 80.0;
 
+/// The step the message's text sizes are drawn at, in points. egui's font atlas keeps the glyphs
+/// of every size it has drawn (one texture, as wide as the GPU allows, 8192 pixels here, and as
+/// high as it needs) until it is 80 % full: up to 8192 × 8192 pixels, 256 MB in memory and as
+/// much on the GPU, uploaded again whole each time it doubles. A message's sizes may be any
+/// number (`11pt` is 14.666…, `1.17em`, `90%`…): each new one drew its glyphs again, and the
+/// atlas grew as the user read mail for hours. Drawn rounded to half a point, there are at most
+/// 81 sizes between [`css::MIN_FONT`] and [`css::MAX_FONT`], and the difference is not seen.
+const SIZE_STEP: f32 = 0.5;
+
+/// A message's text size as drawn: rounded to [`SIZE_STEP`].
+pub(crate) fn drawn_size(size: f32) -> f32 {
+    (size / SIZE_STEP).round() * SIZE_STEP
+}
+
 /// A place in the text: a placed piece (its index in the layout) and a character in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Spot {
@@ -58,7 +72,7 @@ struct Cached {
 pub(crate) struct ReaderState {
     cache: Option<Cached>,
     /// The pictures' textures, by content id (`None`: it could not be decoded).
-    textures: HashMap<String, Option<TextureHandle>>,
+    pub(crate) textures: HashMap<String, Option<TextureHandle>>,
     anchor: Spot,
     head: Spot,
     /// The link under the pointer in the last frame.
@@ -77,6 +91,18 @@ impl MessageHtml {
     /// (and asks).
     pub fn take_clicked_link(&mut self) -> Option<LinkHit> {
         self.state.clicked.take()
+    }
+
+    /// Takes over the pictures `old` (the same message, laid out before more of its web pictures
+    /// came) has already decoded, by content id: the window builds the message again each time
+    /// some arrive, and each picture was decoded and uploaded to the GPU again then (a message of
+    /// 30 pictures arriving one by one: hundreds of textures made and freed). Those `old` had and
+    /// this one no longer shows are freed with it.
+    pub fn keep_pictures_of(&mut self, old: MessageHtml) {
+        let shown: std::collections::HashSet<&str> = self.doc.images.iter().map(|i| i.content_id.as_str()).collect();
+        let mut textures = old.state.textures;
+        textures.retain(|id, _| shown.contains(id.as_str()));
+        self.state.textures = textures;
     }
 }
 
@@ -120,7 +146,7 @@ impl Look {
         let color = color32(if self.dark { css::dark_text(run.color, painted) } else { run.color });
         let line = Stroke::new((run.size / 14.0).clamp(1.0, 2.0), color);
         TextFormat {
-            font_id: FontId::new(run.size, family),
+            font_id: FontId::new(drawn_size(run.size), family),
             color,
             background: run.background.map_or(Color32::TRANSPARENT, |c| color32(self.background(c))),
             italics: run.italic,
@@ -141,7 +167,7 @@ impl Look {
             job.append(&run.text, 0.0, self.format(&run.style, p.under));
         }
         if p.runs.is_empty() {
-            let format = TextFormat { font_id: FontId::proportional(p.size.max(css::MIN_FONT)), ..TextFormat::default() };
+            let format = TextFormat { font_id: FontId::proportional(drawn_size(p.size.max(css::MIN_FONT))), ..TextFormat::default() };
             job.append("", 0.0, format);
         }
         job
