@@ -27,6 +27,7 @@ mod fonts;
 mod i18n;
 mod icons;
 mod instance;
+mod journal;
 mod invitation;
 mod later;
 mod links;
@@ -57,6 +58,8 @@ fn main() -> eframe::Result {
     // Started by Windows as the user signs in (Settings, Notifications): in the notification
     // area, without the window (`tray.rs`).
     let in_tray = std::env::args_os().skip(1).any(|a| a == tray::TRAY_ARG);
+    // The journal on this PC (`journal.rs`): starts, ends, warnings, errors and panics.
+    journal::start(in_tray);
     // One MailALM at a time: one started while another runs brings that one to the front, unless
     // it was started in the notification area.
     let instance = match instance::start(!in_tray) {
@@ -76,19 +79,42 @@ fn main() -> eframe::Result {
     // in that same pass (`ui/tray.rs`). Not active, it does not take the focus meanwhile (winit
     // shows it with SW_SHOWNOACTIVATE the first time).
     let viewport = if in_tray { viewport.with_active(false) } else { viewport };
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let options = eframe::NativeOptions { viewport, wgpu_options: wgpu_options(), ..Default::default() };
     // The rich-text editor's toolbar draws the app's icons.
     mailalm_compose::set_toolbar_look(compose::toolbar_look());
     // The search's `before:` and `after:` days start at midnight here, not in UTC.
     mailalm_model::query::set_local_zone(Box::new(zones::TzRules));
     // The theme chosen in the settings is applied by the app as it starts.
     // The lock is held until `run_native` returns, as MailALM ends.
-    eframe::run_native(
+    let result = eframe::run_native(
         "MailALM",
         options,
         Box::new(|cc| {
+            if let Some(render) = &cc.wgpu_render_state {
+                let info = render.adapter.get_info();
+                log::info!("drawing with {:?} on {} ({} {})", info.backend, info.name, info.driver, info.driver_info);
+            }
             instance.watch(&cc.egui_ctx);
             Ok(Box::new(ui::MailApp::new(&cc.egui_ctx, in_tray)))
         }),
-    )
+    );
+    journal::end(&result);
+    result
+}
+
+/// How MailALM draws: on Windows, Direct3D 12 only.
+///
+/// egui-wgpu's default also allows OpenGL, and on the user's PC (AMD graphics) wgpu drew with
+/// AMD's OpenGL driver: MailALM crashed twice on 2026-12-09 inside it (`atio6axx.dll`, the driver
+/// ending the process, after hours of running). Direct3D 12 is on every Windows 10 and 11 (with
+/// Microsoft's software adapter when no graphics card offers it). `WGPU_BACKEND` (e.g. `gl`) still
+/// chooses another one, for a test.
+fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if cfg!(windows)
+        && let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup
+    {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+    }
+    options
 }

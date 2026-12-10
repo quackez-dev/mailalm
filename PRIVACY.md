@@ -20,6 +20,9 @@ block or allow a sender.
 
 - **It stays on your computer.** Messages are cached in your Windows user profile, for reading offline and
   searching. Sign-in tokens and passwords are kept in the Windows Credential Manager, never in MailALM's files.
+- **A journal stays on your computer too** (`%LOCALAPPDATA%\MailALM\logs\mailalm.log`): when MailALM starts and
+  ends, the graphics card it draws with, warnings, errors and crashes, so that a problem can be found. It names
+  accounts and servers at most, never what a message says, and is never sent anywhere.
 - **MailALM connects only to your account's provider**: Google for Gmail, Microsoft for Outlook.com, your mail
   provider's servers for IMAP. The full list of addresses is in `docs/domaines.md`.
 - **Sender pictures** (in Settings, Security, as a whole or source by source; at a new install, on with your
