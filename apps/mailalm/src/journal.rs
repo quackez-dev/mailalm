@@ -128,6 +128,8 @@ impl log::Log for Journal {
 
 #[cfg(test)]
 mod tests {
+    use log::Log as _;
+
     use super::*;
 
     #[test]
