@@ -258,8 +258,10 @@ impl MailApp {
         }
     }
 
-    /// Brings MailALM's window back in front.
+    /// Brings MailALM's window back in front: shown again if it was hidden in the notification
+    /// area (`ui/tray.rs`), restored if it was minimized.
     pub(super) fn show_main_window(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
     }

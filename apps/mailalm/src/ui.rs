@@ -60,6 +60,8 @@ mod selection;
 mod sending;
 mod settings_page;
 mod strip;
+// The notification area's icon, as the main window sees it (`tray.rs`).
+mod tray;
 mod writing;
 
 /// Starting widths of the folder pane and the message list. The splitters between the three
@@ -242,10 +244,15 @@ pub struct MailApp {
     senders: crate::senders::Senders,
     /// CraftTools: D-1. Closing MailALM while mail has not left yet (`ui/quit.rs`).
     quit: quit::QuitState,
+    /// MailALM's icon in the notification area (`tray.rs`); `None` where there is none.
+    tray: Option<crate::tray::Tray>,
+    /// Started in the notification area (`--tray`): the window is hidden at the first pass.
+    start_in_tray: bool,
 }
 
 impl MailApp {
-    pub fn new(ctx: &egui::Context) -> Self {
+    /// `in_tray`: started in the notification area, as Windows starts it at sign-in.
+    pub fn new(ctx: &egui::Context, in_tray: bool) -> Self {
         let (settings, problem) = Settings::load();
         let (sending, schedule_problem) = sending::Sending::load();
         let problem = problem.or(schedule_problem);
@@ -268,6 +275,9 @@ impl MailApp {
         };
         let mcp_on = settings.mcp_enabled;
         let senders = crate::senders::Senders::new(Settings::cache_dir(), settings.sender_pictures);
+        let tray = crate::tray::Tray::start(ctx);
+        // Without the icon, a hidden window could not be brought back: shown as usual.
+        let start_in_tray = in_tray && tray.is_some();
         let mut app = Self {
             settings,
             ws,
@@ -320,6 +330,8 @@ impl MailApp {
             window_removed: Vec::new(),
             senders,
             quit: quit::QuitState::default(),
+            tray,
+            start_in_tray,
         };
         app.pim.calendar.set_hidden(&app.settings.hidden_calendars);
         // MCP access left on when MailALM was last closed listens again.
@@ -952,7 +964,21 @@ impl eframe::App for MailApp {
     /// wake-up asks for one pass of it, without painting the hidden window. Without this the popup
     /// never showed while MailALM was minimized: the mail was taken in only once the window came
     /// back, in front, when the popup is not shown.
+    ///
+    /// Hidden in the notification area (`ViewportCommand::Visible(false)`, `ui/tray.rs`), the
+    /// window is not minimized, and eframe 0.37 treats it as shown: egui's
+    /// `ViewportInfo::visible()` knows only minimized and occluded, and winit never reports
+    /// occlusion on Windows, so `run_ui_and_paint` (eframe's wgpu_integration.rs) runs `logic`
+    /// and `ui` and paints the hidden window at each wake-up. Windows sends no WM_PAINT to a hidden
+    /// window: eframe's loop (run.rs, `check_redraw_requests`) runs those passes itself, repaints
+    /// asked for spaced by 100 ms at least (`INVISIBLE_WINDOW_REPAINT_INTERVAL`). The popup, the
+    /// reminders and the compose and message windows (drawn from `ui`) and the MCP calls thus go
+    /// on there with nothing more to do; `hidden` below is true only for a window minimized too
+    /// (minimized, then closed from the taskbar), which this then wakes as any minimized one.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // What was asked through the notification area's icon, and its tooltip (`ui/tray.rs`):
+        // here, so that it works while the window is hidden or minimized.
+        self.tray_tick(ctx);
         // CraftTools: D-1. A close asked for is held while mail has not left (`ui/quit.rs`); here,
         // so that it is held while the window is minimized too.
         self.quit_requested(ctx);
@@ -1667,6 +1693,12 @@ fn link_color(link: Link) -> Color32 {
 }
 
 impl MailApp {
+    /// The unread messages of every account's Inbox: the unified inbox's count, in the folder pane
+    /// and in the notification area's tooltip.
+    fn unified_unread(&self) -> u32 {
+        self.ws.accounts().iter().filter_map(|a| self.boxes.account(a.id)).map(|s| s.unread_inbox()).sum()
+    }
+
     fn folder_pane(&mut self, ui: &mut Ui) {
         // Resizable: the line on its right edge is a splitter.
         egui::Panel::left("folders")
@@ -1737,7 +1769,7 @@ impl MailApp {
         }
         if self.ws.unified_available() {
             section(ui, tr("FAVORITES"));
-            let unread: u32 = self.ws.accounts().iter().filter_map(|a| self.boxes.account(a.id)).map(|s| s.unread_inbox()).sum();
+            let unread = self.unified_unread();
             let dots: Vec<Color32> = self.ws.accounts().iter().map(|a| t::account(a.color)).collect();
             let unified = FolderLine {
                 selected: self.view == View::Unified,
