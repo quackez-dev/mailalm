@@ -946,7 +946,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 [[package]]
 name = "ecolor"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 dependencies = [
  "bytemuck",
  "emath",
@@ -955,7 +955,7 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -990,7 +990,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 dependencies = [
  "accesskit",
  "ahash",
@@ -1009,7 +1009,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1028,7 +1028,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -1053,7 +1053,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 dependencies = [
  "bytemuck",
  "egui",
@@ -1078,7 +1078,7 @@ checksum = "e079f19b08ca6239f47f8ba8509c11cf3ea30095831f7fed61441475edd8c449"
 [[package]]
 name = "emath"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 dependencies = [
  "bytemuck",
 ]
@@ -1137,7 +1137,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1163,7 +1163,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.37.0"
-source = "git+https://github.com/storytold/egui.git?rev=6d518fc799681571963842f95b55a6b68431b15a#6d518fc799681571963842f95b55a6b68431b15a"
+source = "git+https://github.com/storytold/egui.git?rev=841908fb745c563bdf3fd4295cac43bbe37d7e8f#841908fb745c563bdf3fd4295cac43bbe37d7e8f"
 
 [[package]]
 name = "equivalent"

@@ -98,14 +98,17 @@ lto = "thin"
 
 # egui and winit: storytold's forks, at the revisions CraftTools already audited (MailCraft v0.41.0,
 # WordCraft, PhotoCraft). The build fetches them from the quackez-dev mirrors, never from storytold.
+# egui: storytold's 6d518fc with one commit of ours, 841908f (tag pin-841908f on the mirror): emilk/egui
+# 9bb68fc5 (#8832), so a window opened while MailALM's own is hidden in the notification area or
+# minimized no longer panics ("the user callback was never called"). It exists on the mirror only.
 [patch.crates-io]
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "841908fb745c563bdf3fd4295cac43bbe37d7e8f" }
 winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
