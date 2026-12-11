@@ -3,7 +3,7 @@
 A mail and calendar client for Windows, written in Rust with egui: Outlook.com/Hotmail, Gmail and
 classic IMAP accounts side by side, each kept clearly apart.
 
-**Version 1.0.0** (2026-12-10), the first release: every phase of the plan is in, the interface is in English and in French ([CHANGELOG.md](CHANGELOG.md)). IMAP accounts (Vidéotron, Bell and others), Hotmail/Outlook.com accounts
+**Version 1.0.1** (2026-12-11); 1.0.0 (2026-12-10) was the first release: every phase of the plan is in, the interface is in English and in French ([CHANGELOG.md](CHANGELOG.md)). IMAP accounts (Vidéotron, Bell and others), Hotmail/Outlook.com accounts
 (Microsoft Graph) and Gmail accounts (Gmail API), the last two signed in on the provider's page in
 the browser: reading, sending, folders and labels, moving, flags, a local cache,
 search in the cache, and changes made while offline. Outlook accounts report junk to Outlook.com;

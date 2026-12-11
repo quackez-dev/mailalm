@@ -32,7 +32,7 @@
 
     <SummaryInformation Description="!(loc.Description)" />
 
-    <!-- The builds between two releases share the last release's version number (1.0.0): an MSI of
+    <!-- The builds between two releases share the last release's version number (1.0.1): an MSI of
          the same version replaces the one installed too, instead of being installed beside it.
          IgnoreLanguage: without it, an MSI only replaced one of its own language, so the fr-FR MSI was
          installed beside an en-US one (and the reverse). The two shared mailalm.exe, which Windows

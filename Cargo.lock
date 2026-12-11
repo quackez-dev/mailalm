@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -2168,7 +2168,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm-antidote"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "log",
  "ring",
@@ -2180,7 +2180,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm-compose"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "egui",
  "html5ever",
@@ -2190,7 +2190,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm-control"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "dirs",
  "log",
@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm-engine"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "keyring",
  "log",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "mailalm-control",
  "serde_json",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm-mime"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "html2text",
  "mail-builder",
@@ -2234,14 +2234,14 @@ dependencies = [
 
 [[package]]
 name = "mailalm-model"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "mailalm-net"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "imap-proto",
  "lettre",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm-porting"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "epaint_default_fonts",
  "mail-builder",
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "mailalm-print"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "epaint_default_fonts",
  "miniz_oxide 0.9.1",
@@ -2283,18 +2283,18 @@ dependencies = [
 
 [[package]]
 name = "mailalm-pst"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "mailalm-safety"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "mailalm-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "mailalm-model",
  "serde",

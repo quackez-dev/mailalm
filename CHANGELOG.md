@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.1 (2026-12-11)
+
+### Fixed
+
+- MailALM no longer stops when a window opens (a new-mail alert, a reminder) while its own window
+  is in the notification area, minimized, or not redrawn by Windows (covered by a fullscreen
+  window, on another desktop, session locked, screen off). It stopped with "egui backend is
+  implemented incorrectly - the user callback was never called". egui now carries emilk/egui's own
+  fix (9bb68fc5, #8832), taken on the audited revision.
+
 ## 1.0.0 (2026-12-10)
 
 The first release of MailALM, a mail and calendar client for Windows: every phase of [PLAN.md](PLAN.md)
