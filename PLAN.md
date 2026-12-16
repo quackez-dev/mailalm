@@ -397,6 +397,12 @@ clic.
 - Images distantes bloquées par défaut. Chargement par message ou par expéditeur approuvé. Pixels de suivi jamais
   chargés. « Toujours charger les images de cet expéditeur » ne s'applique, et n'est proposé, que pour un message
   hors des Indésirables dont l'expéditeur est vérifié.
+- Images affichées dans le texte (`cid:`, ou d'Internet une fois chargées ; demande du 2026-12-16) : un clic en
+  sélectionne une (cadre), Ctrl+C la copie ; le clic droit offre « Copier l'image » et « Enregistrer l'image sous… ».
+  - La copie est l'image décodée, à sa taille d'origine : rien d'autre du courriel ne va au presse-papiers.
+  - Le fichier enregistré est l'image telle que reçue, avec le Mark-of-the-Web. Son nom vient du courriel (ou de
+    l'adresse web), son extension du contenu réel (PNG, JPEG ou GIF).
+  - Une image qui est un lien : le clic ouvre la confirmation du lien ; le clic droit la copie ou l'enregistre.
 - Liens :
   - le vrai domaine est affiché au survol ;
   - avertissement si le texte du lien annonce un autre domaine : le texte comparé est **tout le texte visible du

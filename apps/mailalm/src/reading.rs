@@ -9,6 +9,7 @@
 //!   browser or a new message.
 //! - Pictures from the internet are blocked: a banner offers to load them for this message, or
 //!   always for this sender; even then only some are fetched (`pictures`).
+//! - A picture shown can be copied, or saved where the user chooses ([`ViewAction::SavePicture`]).
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -31,6 +32,8 @@ pub enum ViewAction {
     Write { to: String, subject: String, body: String },
     /// Load this sender's pictures from now on.
     ApproveSender,
+    /// Save a picture of the message where the user chooses; `name` is the one it has, if any.
+    SavePicture { name: String, image: InlineImage },
 }
 
 /// A message's text as the reading pane shows it.
@@ -187,11 +190,12 @@ impl MessageView {
         action
     }
 
-    /// The text: formatted, with its links checked, or plain.
-    pub fn body(&mut self, ui: &mut egui::Ui, text: &str) {
+    /// The text: formatted, with its links checked, or plain. A picture the user asked to save is
+    /// returned.
+    pub fn body(&mut self, ui: &mut egui::Ui, text: &str) -> Option<ViewAction> {
         let Some(page) = &mut self.page else {
             ui.add(egui::Label::new(RichText::new(text).size(14.0)).selectable(true).wrap());
-            return;
+            return None;
         };
         let bold = crate::fonts::bold(14.0).family;
         let response = HtmlReader::new(page).id(Id::unique(("mailalm-reading", &self.key))).bold_family(bold).background(t::panel()).show(ui);
@@ -210,6 +214,16 @@ impl MessageView {
             let check = links::check(hit.link.as_str(), &hit.text);
             self.confirm = Some((hit.link.as_str().to_owned(), check));
         }
+        let image = page.take_picture_to_save()?;
+        Some(ViewAction::SavePicture { name: self.picture_name(&image.content_id), image })
+    }
+
+    /// The name of a picture shown: the file name the message gives it, or the end of its web
+    /// address; empty without one.
+    fn picture_name(&self, content_id: &str) -> String {
+        let carried = self.html.as_ref().and_then(|h| h.images.iter().find(|i| i.content_id == content_id)).map(|i| i.name.clone());
+        let web = || self.loaded.iter().find(|(_, i)| i.content_id == content_id).map(|(url, _)| pictures::name_in_address(url).to_owned());
+        carried.or_else(web).unwrap_or_default()
     }
 
     /// The confirmation a clicked link asks for.

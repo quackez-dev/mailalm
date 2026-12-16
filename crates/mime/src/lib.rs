@@ -528,7 +528,8 @@ pub fn related_images(raw: &[u8]) -> Vec<InlineImage> {
         if out.iter().any(|i| i.content_id == content_id) {
             continue;
         }
-        let image = InlineImage { content_id, content_type, bytes: part.decoded().into_owned() };
+        let name = part.attachment_name().map(clean_file_name).unwrap_or_default();
+        let image = InlineImage { content_id, content_type, bytes: part.decoded().into_owned(), name };
         if image.bytes.len() <= MAX_RELATED_SIZE {
             out.push(image);
         }
@@ -545,7 +546,7 @@ fn picture_id(part: &MessagePart<'_>) -> Option<(String, String)> {
         return None;
     }
     // The check looks at the id and the type only: no content is needed for it.
-    let probe = InlineImage { content_id, content_type, bytes: Vec::new() };
+    let probe = InlineImage { content_id, content_type, ..InlineImage::default() };
     probe.is_valid().then_some((probe.content_id, probe.content_type))
 }
 
@@ -604,6 +605,9 @@ pub struct InlineImage {
     /// `image/...`.
     pub content_type: String,
     pub bytes: Vec<u8>,
+    /// The file name a received message gives it (cleaned), offered when the user saves it; empty
+    /// without one. Not written in a message sent.
+    pub name: String,
 }
 
 impl fmt::Debug for InlineImage {

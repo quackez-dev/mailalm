@@ -17,7 +17,8 @@
 //!   sizes, widths and centring, borders, links drawn as buttons, pictures, from inline styles
 //!   and HTML attributes only; nothing run, nothing fetched (its web pictures are listed, as
 //!   [`RemoteImage`]s). In the dark theme its colours' lightness is inverted, text keeping its
-//!   contrast. Its links are reported as the editor's are ([`LinkHit`]).
+//!   contrast. Its links are reported as the editor's are ([`LinkHit`]); its pictures can be
+//!   copied, and the one to save is reported to the window.
 //! - What is sent: [`to_html`] (a small, safe HTML), [`plain_text`] (its alternative) and
 //!   [`html_body`] (both, with the pictures, for `mailalm_mime::Outgoing::html`; a draft's), or
 //!   [`html_body_to_send`] (the pictures made smaller resampled to the size chosen).

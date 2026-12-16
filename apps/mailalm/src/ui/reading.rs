@@ -754,7 +754,11 @@ impl MailApp {
                     let cx = Ctx { ws: &self.ws, engine: &self.engine };
                     pim.invitation_panel(ui, &cx, &r.key, parsed);
                     match &mut view {
-                        Some(v) if v.key == r.key => v.body(ui, &parsed.text),
+                        Some(v) if v.key == r.key => {
+                            if let Some(a) = v.body(ui, &parsed.text) {
+                                view_action = Some(a);
+                            }
+                        }
                         _ => {
                             ui.add(egui::Label::new(RichText::new(&parsed.text).size(14.0)).selectable(true).wrap());
                         }
@@ -822,6 +826,11 @@ impl MailApp {
                     Err(e) => self.warn(e),
                 }
             }
+            ViewAction::SavePicture { name, image } => match attachments::save_picture(&name, image.content_type, &image.bytes) {
+                Some((text, true)) => self.warn(text),
+                Some((text, false)) => self.say(text),
+                None => {}
+            },
         }
     }
 

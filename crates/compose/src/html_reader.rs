@@ -13,6 +13,10 @@
 //!   the message declares, with its alternative text.
 //! - Text: selected with the mouse (a double click takes a word, a triple click a paragraph),
 //!   copied with Ctrl+C or the context menu; Ctrl+A selects all of it.
+//! - Pictures shown: a click selects one (a frame around it), Ctrl+C then copies it at its own
+//!   size; a right-click offers Copy picture and Save picture as…, also on one that is a link (a
+//!   click on that one follows the link). Saving is the window's
+//!   ([`MessageHtml::take_picture_to_save`]): nothing is written here.
 //! - Wider than the pane (a table's narrowest columns): it scrolls sideways.
 
 use std::collections::HashMap;
@@ -28,6 +32,7 @@ use egui::{
 use crate::css::{self, HAlign, Rgba};
 use crate::html_layout::{self, Laid, Measure};
 use crate::html_view::{Doc, MessageHtml, RunStyle, TextPiece};
+use crate::picture::InlineImage;
 use crate::tr;
 use crate::widget::{LinkHit, galley_len, texture};
 
@@ -79,6 +84,12 @@ pub(crate) struct ReaderState {
     hovered: Option<LinkHit>,
     /// The link clicked, until the window takes it.
     clicked: Option<LinkHit>,
+    /// The picture selected, by its index in the document's pictures (never with text selected).
+    pub(crate) picture: Option<usize>,
+    /// The picture the context menu was opened on.
+    pub(crate) menu: Option<usize>,
+    /// The picture to save, until the window takes it.
+    to_save: Option<InlineImage>,
 }
 
 impl MessageHtml {
@@ -93,12 +104,23 @@ impl MessageHtml {
         self.state.clicked.take()
     }
 
+    /// The picture the user asked to save since the last call, if any. Nothing is written here:
+    /// the window asks where.
+    pub fn take_picture_to_save(&mut self) -> Option<InlineImage> {
+        self.state.to_save.take()
+    }
+
     /// Takes over the pictures `old` (the same message, laid out before more of its web pictures
     /// came) has already decoded, by content id: the window builds the message again each time
     /// some arrive, and each picture was decoded and uploaded to the GPU again then (a message of
     /// 30 pictures arriving one by one: hundreds of textures made and freed). Those `old` had and
-    /// this one no longer shows are freed with it.
+    /// this one no longer shows are freed with it. The picture selected stays selected.
     pub fn keep_pictures_of(&mut self, old: MessageHtml) {
+        // The same HTML names the same pictures, in the same order, loaded or not.
+        if self.doc.pictures.len() == old.doc.pictures.len() {
+            self.state.picture = old.state.picture;
+            self.state.menu = old.state.menu;
+        }
         let shown: std::collections::HashSet<&str> = self.doc.images.iter().map(|i| i.content_id.as_str()).collect();
         let mut textures = old.state.textures;
         textures.retain(|id, _| shown.contains(id.as_str()));
@@ -411,6 +433,19 @@ fn link_at(doc: &Doc, c: &Cached, p: Pos2) -> Option<LinkHit> {
     })
 }
 
+/// The picture placed at `p` (from the layout's top left), by its index in the document's
+/// pictures: one that is shown, not the box of a picture blocked or missing.
+pub(crate) fn picture_at(doc: &Doc, laid: &Laid, p: Pos2) -> Option<usize> {
+    let shown = |picture: usize| doc.pictures.get(picture).is_some_and(|pic| pic.shown.is_some());
+    laid.pictures.iter().rev().find(|placed| placed.rect.contains(p) && shown(placed.picture)).map(|placed| placed.picture)
+}
+
+/// The image of picture `picture`, once it is drawn (one that could not be decoded is a box).
+fn drawn<'d>(doc: &'d Doc, textures: &HashMap<String, Option<TextureHandle>>, picture: usize) -> Option<&'d InlineImage> {
+    let image = doc.images.get(doc.pictures.get(picture)?.shown?)?;
+    textures.get(&image.content_id)?.is_some().then_some(image)
+}
+
 /// The word around character `ch` of `text`: its start and end, in characters.
 pub(crate) fn word_bounds(text: &str, ch: usize) -> (usize, usize) {
     let chars: Vec<char> = text.chars().collect();
@@ -439,34 +474,61 @@ fn interact(ui: &mut Ui, doc: &Doc, state: &mut ReaderState, id: Id, look: &Look
     let origin = rect.min;
     let last = cache.laid.texts.len().checked_sub(1).map(|i| Spot { text: i, ch: cache.laid.texts.get(i).and_then(|t| doc.pieces.get(t.piece)).map_or(0, |p| p.chars) });
 
-    // The pointer: links, then the selection.
-    let hovered = response.hover_pos().and_then(|p| link_at(doc, cache, pos2(p.x - origin.x, p.y - origin.y)));
+    // The pointer: links and pictures, then the selection.
+    let local = |p: Pos2| pos2(p.x - origin.x, p.y - origin.y);
+    let hovered = response.hover_pos().and_then(|p| link_at(doc, cache, local(p)));
     if response.hovered() {
-        ui.set_cursor_icon(if hovered.is_some() { CursorIcon::PointingHand } else { CursorIcon::Text });
+        let on_picture = || !response.dragged() && response.hover_pos().is_some_and(|p| picture_at(doc, &cache.laid, local(p)).is_some());
+        ui.set_cursor_icon(if hovered.is_some() {
+            CursorIcon::PointingHand
+        } else if on_picture() {
+            CursorIcon::Default
+        } else {
+            CursorIcon::Text
+        });
     }
     if response.clicked() && hovered.is_some() {
         state.clicked = hovered.clone();
     }
+    let on_link = hovered.is_some();
     state.hovered = hovered;
-    if let Some(pointer) = response.interact_pointer_pos()
-        && let Some(spot) = spot_at(cache, pos2(pointer.x - origin.x, pointer.y - origin.y))
-    {
-        let shift = ui.input(|i| i.modifiers.shift);
+    let pointer = response.interact_pointer_pos().map(local);
+    // The picture under the pointer, when it presses, clicks or drags.
+    let pointed = pointer.and_then(|p| picture_at(doc, &cache.laid, p)).filter(|i| drawn(doc, &state.textures, *i).is_some());
+    let shift = ui.input(|i| i.modifiers.shift);
+    let pressed = response.hovered() && ui.input(|i| i.pointer.primary_pressed());
+    if pressed && pointer.is_some() {
+        // A picture that is a link is not selected by a click, which follows the link.
+        state.picture = pointed.filter(|_| !shift && !on_link);
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    if response.secondary_clicked() {
+        state.menu = pointed;
+        // Selected too, unless text is: the menu then offers to copy either.
+        if pointed.is_some() && state.anchor == state.head {
+            state.picture = pointed;
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+    }
+    // A drag that stays within the picture selected selects no text.
+    let within = pointed.is_some() && pointed == state.picture;
+    if let Some(spot) = pointer.and_then(|p| spot_at(cache, p)) {
         let piece = cache.laid.texts.get(spot.text).and_then(|t| doc.pieces.get(t.piece));
-        if response.triple_clicked() && !shift {
+        if pointed.is_some() && (response.double_clicked() || response.triple_clicked()) {
+            // No word nor paragraph to take on a picture.
+        } else if response.triple_clicked() && !shift {
             state.anchor = Spot { text: spot.text, ch: 0 };
             state.head = Spot { text: spot.text, ch: piece.map_or(0, |p| p.chars) };
         } else if response.double_clicked() && !shift {
             let (a, b) = word_bounds(&piece.map(TextPiece::text).unwrap_or_default(), spot.ch);
             state.anchor = Spot { text: spot.text, ch: a };
             state.head = Spot { text: spot.text, ch: b };
-        } else if response.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+        } else if pressed {
             state.head = spot;
             if !shift {
                 state.anchor = spot;
             }
-            ui.memory_mut(|m| m.request_focus(id));
-        } else if ui.is_being_dragged(id) {
+        } else if ui.is_being_dragged(id) && !within {
             state.head = spot;
         }
     }
@@ -474,7 +536,14 @@ fn interact(ui: &mut Ui, doc: &Doc, state: &mut ReaderState, id: Id, look: &Look
     // The keyboard: copying and selecting all.
     let (from, to) = ordered(state);
     let selected = from != to;
+    if selected {
+        state.picture = None;
+    }
+    let picture = state.picture.filter(|i| drawn(doc, &state.textures, *i).is_some());
+    let menu = state.menu.filter(|i| drawn(doc, &state.textures, *i).is_some());
     let mut copy = false;
+    let mut copy_picture = None;
+    let mut save_picture = None;
     let mut select_all = false;
     if ui.memory(|m| m.has_focus(id)) {
         for event in ui.input(|i| i.filtered_events(&EventFilter::default())) {
@@ -486,7 +555,19 @@ fn interact(ui: &mut Ui, doc: &Doc, state: &mut ReaderState, id: Id, look: &Look
         }
     }
     let _ = response.context_menu(|ui| {
-        if ui.add_enabled(selected, Button::new(tr("Copy"))).clicked() {
+        if menu.is_some() {
+            if ui.button(tr("Copy picture")).clicked() {
+                copy_picture = menu;
+                ui.close();
+            }
+            if ui.button(tr("Save picture as…")).clicked() {
+                save_picture = menu;
+                ui.close();
+            }
+            ui.separator();
+        }
+        // What Ctrl+C does; on a picture, only for the text selected.
+        if (selected || menu.is_none()) && ui.add_enabled(selected || picture.is_some(), Button::new(tr("Copy"))).clicked() {
             copy = true;
             ui.close();
         }
@@ -497,15 +578,30 @@ fn interact(ui: &mut Ui, doc: &Doc, state: &mut ReaderState, id: Id, look: &Look
     });
     if copy && selected {
         ui.ctx().copy_text(selected_text(doc, cache, from, to));
+    } else if copy {
+        copy_picture = picture;
+    }
+    // At its own size, whatever the size it is shown at.
+    if let Some(pixels) = copy_picture.and_then(|i| drawn(doc, &state.textures, i)).and_then(InlineImage::pixels) {
+        ui.ctx().copy_image(pixels);
+    }
+    if let Some(image) = save_picture.and_then(|i| drawn(doc, &state.textures, i)) {
+        state.to_save = Some(image.clone());
     }
     if select_all && let Some(end) = last {
         state.anchor = Spot::default();
         state.head = end;
+        state.picture = None;
         ui.memory_mut(|m| m.request_focus(id));
     }
 
     let (from, to) = ordered(state);
     paint(ui, doc, cache, &mut state.textures, look, origin, (from != to).then_some((from, to)));
+    if let Some(placed) = state.picture.and_then(|i| cache.laid.pictures.iter().find(|p| p.picture == i)) {
+        // Selected: framed as the editor frames one.
+        let frame = placed.rect.translate(origin.to_vec2()).expand(1.0);
+        ui.painter().rect_stroke(frame, 3.0, Stroke::new(2.0, ui.visuals().selection.stroke.color), StrokeKind::Outside);
+    }
     response
 }
 

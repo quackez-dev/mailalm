@@ -59,6 +59,13 @@ fn host_of(url: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// The last part of a web address's path (a picture's file name, usually); empty without one.
+pub fn name_in_address(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    path.split_once('/').and_then(|(_, p)| p.rsplit('/').next()).unwrap_or("")
+}
+
 /// Whether a web picture is a tracking one, never fetched: declared 2 pixels or less on a side
 /// (or hidden), or at a known tracker's address.
 pub fn is_tracker(r: &RemoteImage) -> bool {
@@ -160,6 +167,15 @@ mod tests {
         assert!(!is_tracker(&r("https://cdn.shop.example/banner.jpg", Some(600), Some(200))));
         assert!(!is_tracker(&r("https://cdn.shop.example/logo.png", None, None)));
         assert!(!is_tracker(&r("https://sendgrid.net.example/logo.png", None, None)), "not under the tracker's name");
+    }
+
+    #[test]
+    fn a_pictures_name_is_the_end_of_its_address() {
+        assert_eq!(name_in_address("https://cdn.example/2026/chalet.jpg?w=600#top"), "chalet.jpg");
+        assert_eq!(name_in_address("https://cdn.example/chalet.jpg"), "chalet.jpg");
+        assert_eq!(name_in_address("https://cdn.example/photos/"), "");
+        assert_eq!(name_in_address("https://cdn.example"), "");
+        assert_eq!(name_in_address("https://cdn.example?file=/a.png"), "");
     }
 
     #[test]

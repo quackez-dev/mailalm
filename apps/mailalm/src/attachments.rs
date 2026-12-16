@@ -565,14 +565,56 @@ fn show_preview(ui: &mut Ui, p: &PreviewState) {
 /// was done.
 fn save_as(name: &str, bytes: &[u8]) -> Option<(String, bool)> {
     let path = rfd::FileDialog::new().set_title(tr("Save attachment")).set_file_name(folder_name(name)).save_file()?;
-    Some(match save_marked(&path, bytes) {
+    Some(write_marked(&path, bytes))
+}
+
+/// Asks where to save a picture shown in a message's text, and writes it there as it was received,
+/// marked as coming from the internet. The note to show, if anything was done.
+pub fn save_picture(name: &str, content_type: &str, bytes: &[u8]) -> Option<(String, bool)> {
+    let path = rfd::FileDialog::new()
+        .set_title(tr("Save picture"))
+        .set_file_name(picture_file_name(name, content_type))
+        .add_filter(tr("Pictures"), picture_extensions(content_type))
+        .save_file()?;
+    Some(write_marked(&path, bytes))
+}
+
+/// The extensions of a picture's type (found from its content), the usual one first.
+fn picture_extensions(content_type: &str) -> &'static [&'static str] {
+    match content_type {
+        "image/jpeg" => &["jpg", "jpeg", "jpe", "jfif"],
+        "image/gif" => &["gif"],
+        _ => &["png"],
+    }
+}
+
+/// The file name offered for a picture: `name` (the message's, not trusted) with the extension
+/// of what the picture is. Another picture type's extension is replaced; any other stays inside
+/// the name (`a.exe` is offered as `a.exe.png`).
+fn picture_file_name(name: &str, content_type: &str) -> String {
+    const PICTURES: [&str; 10] = ["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "tif", "tiff"];
+    let extensions = picture_extensions(content_type);
+    let name = name.trim();
+    let (stem, given) = match name.rsplit_once('.') {
+        Some((stem, ext)) if PICTURES.iter().any(|p| ext.eq_ignore_ascii_case(p)) => (stem, ext),
+        _ => (name, ""),
+    };
+    let stem = if stem.chars().all(|c| c == '.' || c.is_whitespace()) { tr("picture") } else { stem };
+    let ext = extensions.iter().find(|e| given.eq_ignore_ascii_case(e)).or(extensions.first()).copied().unwrap_or("png");
+    folder_name(&format!("{stem}.{ext}"))
+}
+
+/// Writes `bytes` to `path` with the Mark-of-the-Web: what to say of it, and whether it is a
+/// warning.
+fn write_marked(path: &Path, bytes: &[u8]) -> (String, bool) {
+    match save_marked(path, bytes) {
         Ok(Mark::Written) => (trf!("Saved as {path}, marked as coming from the internet.", path = path.display()), false),
         Ok(Mark::NotWritten) => (
             trf!("Saved as {path}, but that drive cannot keep the \"from the internet\" mark: be careful when you open it.", path = path.display()),
             true,
         ),
         Err(e) => (trf!("It could not be saved: {error}", error = e), true),
-    })
+    }
 }
 
 /// Hands a file to Windows, which opens it with the program set for its extension. rundll32
@@ -607,6 +649,20 @@ mod tests {
     fn auth(spf: Verdict, dkim: Verdict, dmarc: Verdict) -> Authentication {
         let c = |v: Verdict| Check { verdict: v, word: "x".to_owned() };
         Authentication { found: true, checked_by: None, trust: Trust::Provider, spf: c(spf), dkim: c(dkim), dmarc: c(dmarc), dmarc_domain: Some("example.com".to_owned()), ..Authentication::default() }
+    }
+
+    /// A picture is saved under its own name, with the extension of what it is.
+    #[test]
+    fn a_pictures_name_has_the_extension_of_its_content() {
+        assert_eq!(picture_file_name("image001.png", "image/png"), "image001.png");
+        assert_eq!(picture_file_name("Chalet.JPEG", "image/jpeg"), "Chalet.jpeg");
+        assert_eq!(picture_file_name("chalet.png", "image/jpeg"), "chalet.jpg", "not the type it says");
+        assert_eq!(picture_file_name("Relevé 2026.12", "image/gif"), "Relevé 2026.12.gif");
+        assert_eq!(picture_file_name("a.exe", "image/png"), "a.exe.png");
+        assert_eq!(picture_file_name("..\\..\\a.png", "image/png"), "a.png", "no folder");
+        for nothing in ["", "  ", ".png", "..png"] {
+            assert_eq!(picture_file_name(nothing, "image/png"), "picture.png", "{nothing:?}");
+        }
     }
 
     /// Results the account's provider didn't write show none of theirs (R-1).

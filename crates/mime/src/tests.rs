@@ -441,7 +441,7 @@ fn rich(attachments: Vec<OutgoingAttachment>, content_id: &str) -> Outgoing {
         text: "Hello you\n- one".into(),
         html: Some(HtmlBody {
             html: format!("<html><body><p>Hello <b>you</b></p><ul><li>one</li></ul><p><img src=\"cid:{content_id}\"></p></body></html>"),
-            images: vec![InlineImage { content_id: content_id.into(), content_type: "image/png".into(), bytes: PNG.to_vec() }],
+            images: vec![InlineImage { content_id: content_id.into(), content_type: "image/png".into(), bytes: PNG.to_vec(), ..InlineImage::default() }],
         }),
         attachments,
         ..Outgoing::default()
@@ -474,6 +474,19 @@ fn an_html_message_with_a_picture_round_trips() {
     assert_eq!(images[0].content_type, "image/png");
     assert_eq!(images[0].bytes, PNG);
     assert!(format!("{:?}", images[0]).len() < 200, "Debug leaves the content out");
+}
+
+/// A picture of the text keeps the file name the message gives it, cleaned, for when it is saved.
+#[test]
+fn a_picture_of_the_text_has_its_file_name() {
+    let part = |id: &str, headers: &str| format!("--b\r\nContent-Type: image/png{headers}\r\nContent-ID: <{id}>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n");
+    let raw = format!(
+        "From: a@example.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:a@x\"><img src=\"cid:b@x\">\r\n{}{}--b--\r\n",
+        part("a@x", "; name=\"../chalet.png\""),
+        part("b@x", "")
+    );
+    let names: Vec<(String, String)> = related_images(raw.as_bytes()).into_iter().map(|i| (i.content_id, i.name)).collect();
+    assert_eq!(names, [("a@x".to_owned(), "chalet.png".to_owned()), ("b@x".to_owned(), String::new())]);
 }
 
 #[test]

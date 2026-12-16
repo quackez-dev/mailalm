@@ -159,7 +159,7 @@ impl Stored {
                 let images = self
                     .images
                     .iter()
-                    .map(|p| Some(InlineImage { content_id: p.name.clone(), content_type: p.content_type.clone(), bytes: base64_decode(&p.base64)? }))
+                    .map(|p| Some(InlineImage { content_id: p.name.clone(), content_type: p.content_type.clone(), bytes: base64_decode(&p.base64)?, name: String::new() }))
                     .collect::<Option<Vec<_>>>()?;
                 Some(HtmlBody { html: html.clone(), images })
             }
@@ -448,7 +448,7 @@ mod tests {
             attachments: vec![OutgoingAttachment::new("plan.pdf", b"%PDF-1.7 \x00\xff\x10".to_vec())],
             html: Some(HtmlBody {
                 html: "<p>See the <b>plan</b>.</p>".into(),
-                images: vec![InlineImage { content_id: "p@x".into(), content_type: "image/png".into(), bytes: vec![137, 80, 78, 71, 0, 1, 2] }],
+                images: vec![InlineImage { content_id: "p@x".into(), content_type: "image/png".into(), bytes: vec![137, 80, 78, 71, 0, 1, 2], name: String::new() }],
             }),
             ..Outgoing::default()
         }

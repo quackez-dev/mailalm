@@ -1,13 +1,14 @@
 //! The reading pane's HTML view: the tree built from a message, its layout (measured by a
 //! stand-in for egui's fonts: every character half its size wide, rows 1.2 sizes high), and the
-//! dark theme's colours. The widget itself (egui) is not run here.
+//! dark theme's colours. The widget itself is run without a window, for its pictures only (a
+//! click, a right-click, Ctrl+C).
 
-use egui::{Vec2, vec2};
+use egui::{Context, Event, Id, Modifiers, OutputCommand, PointerButton, Pos2, RawInput, Rect, Vec2, pos2, vec2};
 
 use super::*;
 use crate::css::{self, HAlign, Rgba};
 use crate::html_layout::{Laid, Measure, PlacedText, layout};
-use crate::html_reader::{drawn_size, word_bounds};
+use crate::html_reader::{drawn_size, picture_at, word_bounds};
 use crate::html_view::{Doc, Inline, MAX_COLUMNS, MAX_PIECES, Node, Para, Table, TextPiece, build};
 
 /// Text measured without fonts: each character half its size wide, words wrapped at spaces.
@@ -491,4 +492,92 @@ fn pictures_decoded_before_are_kept_when_the_message_is_built_again() {
     let mut kept: Vec<&str> = new.state.textures.keys().map(String::as_str).collect();
     kept.sort_unstable();
     assert_eq!(kept, ["a@x"]);
+}
+
+/// The message built again as web pictures arrive keeps the picture selected; another message
+/// does not.
+#[test]
+fn the_picture_selected_stays_when_the_message_is_built_again() {
+    let html = "<img src=\"cid:a@x\"><img src=\"https://cdn.example/b.png\">";
+    let a = InlineImage::with_content_id(png(40, 20), "a@x").unwrap();
+    let b = InlineImage::with_content_id(png(40, 20), "web1-0.mailalm").unwrap();
+    let selected = || {
+        let mut old = MessageHtml::new(html, std::slice::from_ref(&a), &[]);
+        old.state.picture = Some(0);
+        old
+    };
+    let mut new = MessageHtml::new(html, std::slice::from_ref(&a), &[("https://cdn.example/b.png".to_owned(), b)]);
+    new.keep_pictures_of(selected());
+    assert_eq!(new.state.picture, Some(0));
+    let mut other = MessageHtml::new("<img src=\"cid:a@x\">", std::slice::from_ref(&a), &[]);
+    other.keep_pictures_of(selected());
+    assert_eq!(other.state.picture, None);
+}
+
+/// The picture pointed at is one that is shown, not the box of one that is blocked.
+#[test]
+fn only_a_picture_shown_is_pointed_at() {
+    let a = InlineImage::with_content_id(png(40, 20), "a@x").unwrap();
+    let doc = build("<div><img src=\"cid:a@x\"></div><div><img src=\"https://cdn.example/b.png\" width=\"40\" height=\"20\"></div>", &[a], &[]);
+    let l = laid(&doc, 400.0);
+    assert_eq!(l.pictures.len(), 2);
+    let at = |i: usize| picture_at(&doc, &l, l.pictures[i].rect.center());
+    assert_eq!((at(0), at(1)), (Some(0), None));
+    assert_eq!(picture_at(&doc, &l, pos2(300.0, 10.0)), None, "beside them");
+}
+
+/// One frame of the reader, 400 points wide, with what the mouse and the keyboard did; the
+/// pictures copied, by their size.
+fn frame(ctx: &Context, html: &mut MessageHtml, events: Vec<Event>) -> Vec<[usize; 2]> {
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), events, ..RawInput::default() };
+    let output = ctx.run_ui(input, |ui| {
+        HtmlReader::new(html).id(Id::unique("mailalm-test-reader")).show(ui);
+    });
+    let copied = output.platform_output.commands.iter().filter_map(|c| match c {
+        OutputCommand::CopyImage(image) => Some(image.size),
+        _ => None,
+    });
+    let copied = copied.collect();
+    output.drop_without_applying_deltas();
+    copied
+}
+
+/// The mouse moved to `pos`, its button pressed, then let go, each in a frame of its own.
+fn click(ctx: &Context, html: &mut MessageHtml, pos: Pos2, button: PointerButton) {
+    frame(ctx, html, vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(ctx, html, vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+    }
+}
+
+/// A picture clicked is selected, and Ctrl+C copies it at its own size, not the one it is shown
+/// at; a click beside it selects none; a right-click selects it and opens the menu on it, also
+/// when it is a link (which a click only follows).
+#[test]
+fn a_picture_is_selected_and_copied() {
+    let image = InlineImage::from_pixels(40, 20, &[200; 40 * 20 * 4]).unwrap();
+    let ctx = Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let (on, beside) = (pos2(10.0, 5.0), pos2(200.0, 5.0));
+
+    let mut html = MessageHtml::new(&format!("<img src=\"cid:{}\" width=\"20\">", image.content_id), std::slice::from_ref(&image), &[]);
+    assert!(frame(&ctx, &mut html, Vec::new()).is_empty());
+    click(&ctx, &mut html, on, PointerButton::Primary);
+    assert_eq!(html.state.picture, Some(0));
+    assert_eq!(frame(&ctx, &mut html, vec![Event::Copy]), [[40, 20]]);
+    click(&ctx, &mut html, beside, PointerButton::Primary);
+    assert_eq!(html.state.picture, None);
+    assert!(frame(&ctx, &mut html, vec![Event::Copy]).is_empty());
+
+    let ctx = Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut html = MessageHtml::new(&format!("<a href=\"https://shop.example/\"><img src=\"cid:{}\"></a>", image.content_id), &[image], &[]);
+    frame(&ctx, &mut html, Vec::new());
+    click(&ctx, &mut html, on, PointerButton::Primary);
+    assert_eq!(html.state.picture, None);
+    assert!(html.take_clicked_link().is_some());
+    click(&ctx, &mut html, on, PointerButton::Secondary);
+    assert_eq!((html.state.menu, html.state.picture), (Some(0), Some(0)));
+    assert!(html.take_clicked_link().is_none());
+    assert!(html.take_picture_to_save().is_none(), "only when the menu asks it");
 }

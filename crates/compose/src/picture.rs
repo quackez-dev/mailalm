@@ -149,7 +149,15 @@ impl InlineImage {
 
     /// The part the MIME builder writes.
     pub fn to_mime(&self) -> mailalm_mime::InlineImage {
-        mailalm_mime::InlineImage { content_id: self.content_id.clone(), content_type: self.content_type.to_owned(), bytes: self.bytes.to_vec() }
+        mailalm_mime::InlineImage { content_id: self.content_id.clone(), content_type: self.content_type.to_owned(), bytes: self.bytes.to_vec(), ..Default::default() }
+    }
+
+    /// Its pixels at its own size, for the clipboard (the first one of an animated GIF), decoded
+    /// with the same limits as for showing it; `None` if it cannot be decoded.
+    pub(crate) fn pixels(&self) -> Option<egui::ColorImage> {
+        // No side is longer than [`MAX_IMAGE_SIDE`]: nothing is made smaller.
+        let (size, rgba) = decode(self, MAX_IMAGE_SIDE)?;
+        Some(egui::ColorImage::from_rgba_unmultiplied(size, &rgba))
     }
 
     /// The width it is kept at when `wanted` pixels are asked for: never wider than itself

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A picture shown in a received message can be copied (click it, then Ctrl+C, or right-click, Copy
+  picture) at its own size, and saved (right-click, Save picture as…) as it was received, with
+  Windows' "from the internet" mark.
+
 ## 1.0.1 (2026-12-11)
 
 ### Fixed
