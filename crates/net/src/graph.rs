@@ -1,5 +1,5 @@
 // Adapted from MailCraft (https://github.com/ZIDAN44/mailcraft), commit c3510d13, crates/net/src/exchange/graph.rs. MIT OR Apache-2.0.
-// Changed: MailALM's API (folders with their paths, delta pages, MIME, marks, moves, deletions, junk reports, sending); changes by delta query instead of listings; Graph's own links only; one kept connection; batch entries judged one by one; 410 and expired sync states as a resync; calendars, To Do and contacts in graph/pim.rs (Graph recurrences adapted from MailCraft's graph_pim.rs, the rest MailALM's own); no automatic replies, folder changes or imports; the inbox rules, `$search` and making a folder in graph/rules.rs (MailALM's own, phase 8); conversation ids and categories asked for in the delta query.
+// Changed: MailALM's API (folders with their paths, delta pages, MIME, marks, moves, deletions, junk reports, sending); changes by delta query instead of listings; Graph's own links only; one kept connection; batch entries judged one by one; 410 and expired sync states as a resync; calendars, To Do and contacts in graph/pim.rs (Graph recurrences adapted from MailCraft's graph_pim.rs, the rest MailALM's own); no automatic replies, folder changes or imports; the inbox rules, `$search` and making a folder in graph/rules.rs (MailALM's own, phase 8); messages too large for one request, through Drafts and upload sessions, in graph/upload.rs (MailALM's own); conversation ids and categories asked for in the delta query.
 
 //! Outlook.com mail through Microsoft Graph (v1.0), over HTTPS with an OAuth bearer token
 //! ([`crate::oauth`]): the signed-in user, the mail folders, a folder's changes by delta query,
@@ -23,8 +23,10 @@ use crate::{NetError, Result, clip};
 mod convert;
 mod pim;
 mod rules;
+mod upload;
 
 pub use rules::Found;
+pub use upload::{ONE_REQUEST, Part, UPLOAD_URL};
 
 #[cfg(test)]
 mod tests;
@@ -33,8 +35,8 @@ mod tests;
 pub const GRAPH_URL: &str = "https://graph.microsoft.com/v1.0";
 /// Largest JSON answer accepted.
 const MAX_JSON: usize = 32 << 20;
-/// Largest message source downloaded, or sent.
-const MAX_MIME: usize = 32 << 20;
+/// Largest message source downloaded: 25 MB of attachments are 35 MB of base64.
+const MAX_MIME: usize = 40 << 20;
 /// Requests per `$batch` (Graph's own limit).
 const BATCH: usize = 20;
 /// Attempts per request (or batch entry) while Graph answers that it is busy.
@@ -200,6 +202,8 @@ struct Call {
 /// A Graph session: the access token, and one connection kept open. Its `Debug` shows no token.
 pub struct GraphClient {
     base: String,
+    /// Where large attachments may be uploaded ([`UPLOAD_URL`]).
+    uploads: String,
     token: String,
     agent: Agent,
 }
@@ -213,17 +217,18 @@ impl std::fmt::Debug for GraphClient {
 impl GraphClient {
     /// A session with this access token. Nothing is sent yet.
     pub fn new(access_token: &str) -> GraphClient {
-        GraphClient::at(GRAPH_URL, access_token)
+        GraphClient::at(GRAPH_URL, UPLOAD_URL, access_token)
     }
 
-    /// A session with a test server for Graph (plain http to this computer is let through in tests).
+    /// A session with a test server for Graph (plain http to this computer is let through in
+    /// tests), which takes the uploads too.
     #[cfg(test)]
     pub(crate) fn with_base(base: &str, access_token: &str) -> GraphClient {
-        GraphClient::at(base, access_token)
+        GraphClient::at(base, base, access_token)
     }
 
-    fn at(base: &str, access_token: &str) -> GraphClient {
-        GraphClient { base: base.trim_end_matches('/').to_string(), token: access_token.to_string(), agent: Agent::default() }
+    fn at(base: &str, uploads: &str, access_token: &str) -> GraphClient {
+        GraphClient { base: base.trim_end_matches('/').to_string(), uploads: uploads.to_string(), token: access_token.to_string(), agent: Agent::default() }
     }
 
     /// Carry a new access token from now on (the old one ran out).
@@ -442,7 +447,8 @@ impl GraphClient {
         })
     }
 
-    /// Send a MIME message (`POST /me/sendMail`, its source in base64 as `text/plain`). Graph
+    /// Send a MIME message (`POST /me/sendMail`, its source in base64 as `text/plain`), at most
+    /// [`ONE_REQUEST`] (a larger one goes through Drafts: [`GraphClient::send_draft`]). Graph
     /// keeps the copy in Sent Items itself. Sent on a connection of its own and never sent again
     /// once it went out: an answer that doesn't come, or a time-out, is
     /// [`NetError::Unconfirmed`] (it may have been sent).
@@ -450,11 +456,16 @@ impl GraphClient {
         if raw.is_empty() {
             return Err(NetError::Invalid("an empty message".into()));
         }
-        if raw.len() > MAX_MIME {
-            return Err(NetError::TooLarge(format!("the message is larger than {} MB", MAX_MIME >> 20)));
+        if raw.len() > ONE_REQUEST {
+            return Err(NetError::TooLarge(format!("the message is larger than {} MB, the most one request carries", ONE_REQUEST / 1_000_000)));
         }
+        self.send_once(Request::post(&format!("{}/me/sendMail", self.base), "text/plain", crate::base64::encode(raw).into_bytes(), MAX_JSON))
+    }
+
+    /// A request that sends a message: on a connection of its own, and never again once it went
+    /// out.
+    fn send_once(&mut self, req: Request) -> Result<()> {
         self.agent.close();
-        let req = Request::post(&format!("{}/me/sendMail", self.base), "text/plain", crate::base64::encode(raw).into_bytes(), MAX_JSON);
         // Throttled or unavailable: nothing was done, it can go again. Timed out at the gateway:
         // it may have gone.
         // Failing at the gateway or inside Graph (500, 502) once the whole message went: it may
@@ -468,16 +479,17 @@ impl GraphClient {
         }
     }
 
-    /// Save a MIME message as a draft (`POST /me/messages`, its source in base64 as
-    /// `text/plain`): Graph puts it in Drafts, unsent. Its immutable id is returned, to replace
-    /// it ([`GraphClient::delete`] then a new one) or delete it later. Not sent again on its own
-    /// once it went out: the user saves again.
+    /// Save a MIME message of at most [`ONE_REQUEST`] as a draft (`POST /me/messages`, its source
+    /// in base64 as `text/plain`; the files of a larger one are added after:
+    /// [`GraphClient::attach`]): Graph puts it in Drafts, unsent. Its immutable id is returned,
+    /// to replace it ([`GraphClient::delete`] then a new one) or delete it later. Not sent again
+    /// on its own once it went out: the user saves again.
     pub fn create_draft(&mut self, raw: &[u8]) -> Result<String> {
         if raw.is_empty() {
             return Err(NetError::Invalid("an empty message".into()));
         }
-        if raw.len() > MAX_MIME {
-            return Err(NetError::TooLarge(format!("the message is larger than {} MB", MAX_MIME >> 20)));
+        if raw.len() > ONE_REQUEST {
+            return Err(NetError::TooLarge(format!("the message is larger than {} MB, the most one request carries", ONE_REQUEST / 1_000_000)));
         }
         let req = Request::post(&format!("{}/me/messages", self.base), "text/plain", crate::base64::encode(raw).into_bytes(), MAX_JSON);
         let resp = self.exchange(req, "application/json", PREFER, &[429, 503], false).map_err(|f| self.hide(f.error))?;

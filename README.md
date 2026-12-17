@@ -16,8 +16,8 @@ archive, shortcut, disk image…). MailALM can then preview it itself (pictures 
 there is no PDF preview), save it (with Windows' "from the internet" mark), or, for PDFs, pictures, .txt
 files and Office documents without macros only, open a marked copy with Windows after a second
 confirmation. Messages are sent with attachments (Attach… or dropped on the window), with a
-warning when the text mentions one that is missing; an Outlook account sends at most 3 MB for
-now (no upload session yet).
+warning when the text mentions one that is missing, up to 25 MB for every account; from an Outlook
+account, a message of more than 3 MB is put together in Drafts, then sent from there.
 
 **Phase 6** adds the calendar, reminders, invitations, tasks and contacts, offline too (changes
 wait for the network). Outlook accounts use Microsoft Graph (calendars, Microsoft To Do,

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use egui::{Align2, Frame, Id, Margin, RichText, Sense, Stroke, Ui, Vec2, vec2};
 use mailalm_compose::Document;
-use mailalm_engine::{Command, SizeLimit};
+use mailalm_engine::{ATTACHMENTS_LIMIT, Command};
 use mailalm_mime::Outgoing;
 use mailalm_model::AccountId;
 
@@ -267,7 +267,7 @@ impl MailApp {
             .ws
             .accounts()
             .iter()
-            .map(|a| AccountChoice { id: a.id, name: a.name.clone(), address: a.address.clone(), color: t::account(a.color), limit: SizeLimit::of(a.provider) })
+            .map(|a| AccountChoice { id: a.id, name: a.name.clone(), address: a.address.clone(), color: t::account(a.color), limit: ATTACHMENTS_LIMIT })
             .collect();
         let mut results: Vec<(usize, ComposeAction)> = Vec::new();
         let noted = {

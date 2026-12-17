@@ -74,7 +74,7 @@ impl MailWorker for Fake {
         &self.store
     }
 
-    fn store_draft(&mut self, _raw: &[u8], message_id: &str, replace: Option<&str>) -> Result<String, String> {
+    fn store_draft(&mut self, _message: &mailalm_mime::Outgoing, _raw: &[u8], message_id: &str, replace: Option<&str>) -> Result<String, String> {
         self.drafts.push((message_id.to_owned(), replace.map(str::to_owned)));
         Ok(message_id.to_owned())
     }

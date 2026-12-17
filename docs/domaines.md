@@ -64,9 +64,24 @@ Aucun nouveau domaine.
   ouverte avec Windows se font à partir du message déjà en cache : rien n'est téléchargé.
 - « Ouvrir avec Windows » remet une copie au programme que Windows associe à son extension. Ce que ce programme
   contacte ensuite relève de lui, pas de MailALM.
-- Envoi depuis un compte Outlook : Graph `sendMail` seulement, comme en phase 3, limité à 3 Mo par message. Les
-  sessions de téléversement de Graph (`createUploadSession`), qui renverraient vers une autre adresse, ne sont pas
-  utilisées.
+- Envoi depuis un compte Outlook, courriel de 3 Mo au plus (base64 compris) : Graph `sendMail`, comme en phase 3.
+  Au-delà, voir « Gros courriels d'un compte Outlook » ci-dessous.
+
+## Gros courriels d'un compte Outlook (2026-12-16)
+
+| Domaine | Port | Protocole | Quand |
+|---|---|---|---|
+| `outlook.office.com` | 443 (TLS) | HTTPS, `PUT` seulement | Compte Outlook : envoi, ou enregistrement comme brouillon, d'un courriel de plus de 3 Mo dont une pièce jointe (ou une image du texte) pèse 3 Mo ou plus |
+
+- Le courriel est assemblé dans Brouillons par Graph (`graph.microsoft.com`) : le texte, puis chaque pièce jointe,
+  puis l'envoi. Une pièce de moins de 3 Mo passe par Graph. Une plus grosse demande à Graph une session de
+  téléversement (`createUploadSession`), dont l'adresse est chez `outlook.office.com`.
+- Seule l'adresse exacte `https://outlook.office.com`, port 443, est acceptée : un autre nom, un sous-domaine ou un
+  autre port arrête l'envoi avant que le fichier parte, et l'erreur nomme le serveur demandé.
+- Le jeton de connexion n'y est jamais envoyé. L'adresse porte sa propre permission, de courte durée : elle n'est
+  écrite ni dans une erreur ni dans le journal.
+- Une redirection n'est pas suivie. Si une étape échoue, le brouillon inachevé est supprimé et le courriel revient
+  dans sa fenêtre : il ne part jamais sans une de ses pièces jointes.
 
 ## Phase 6 : agenda, tâches et contacts
 

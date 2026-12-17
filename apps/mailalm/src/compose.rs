@@ -30,7 +30,6 @@ use mailalm_compose::{
     Document, Editor, InlineImage, MAX_IMAGE_BYTES, Paragraph, RichEditor, Run, ToolbarIcon, ToolbarLook, ToolbarRequest, ToolbarState, html_body, html_body_to_send, import_html, plain_text,
     toolbar_with,
 };
-use mailalm_engine::SizeLimit;
 use mailalm_mime::{Outgoing, OutgoingAttachment, format_person, mentions_attachment, parse_recipients};
 use mailalm_model::{AccountId, Person};
 
@@ -86,7 +85,8 @@ pub struct AccountChoice {
     pub name: String,
     pub address: String,
     pub color: Color32,
-    pub limit: SizeLimit,
+    /// What the attachments may weigh together, in bytes.
+    pub limit: usize,
 }
 
 /// What every compose window is shown with.
@@ -544,24 +544,10 @@ impl Compose {
         [&self.to, &self.cc, &self.bcc].iter().flat_map(|f| mailalm_mime::parse_recipients_lenient(f).1).collect()
     }
 
-    /// What counts against the account's limit, and the limit.
-    fn measure(limit: SizeLimit, o: &Outgoing) -> (usize, usize) {
-        match limit {
-            SizeLimit::Attachments(max) => (o.attachments_size(), max),
-            SizeLimit::Message(max) => (o.estimated_size(), max),
-        }
-    }
-
-    /// What is wrong with the message's weight for this account, if anything.
-    fn over_limit(limit: SizeLimit, o: &Outgoing) -> Option<String> {
-        let (used, max) = Self::measure(limit, o);
-        if used <= max {
-            return None;
-        }
-        Some(match limit {
-            SizeLimit::Attachments(_) => trf!("The attachments weigh {used}: this account sends at most {max}. Remove one, or share the file by a link.", used = size_text(used), max = size_text(max)),
-            SizeLimit::Message(_) => trf!("The message would weigh about {used}: MailALM sends at most {max} from an Outlook account for now. Remove or shrink an attachment or a picture, or share the file by a link.", used = size_text(used), max = size_text(max)),
-        })
+    /// What is wrong with the attachments' weight for this account, if anything.
+    fn over_limit(max: usize, o: &Outgoing) -> Option<String> {
+        let used = o.attachments_size();
+        (used > max).then(|| trf!("The attachments weigh {used}: this account sends at most {max}. Remove one, or share the file by a link.", used = size_text(used), max = size_text(max)))
     }
 
     /// The recipients outside the sender's domain.
@@ -1557,13 +1543,9 @@ impl Compose {
         }
         let mut remove: Option<usize> = None;
         let limit = cx.account(self.account).map(|a| a.limit);
-        let size = limit.map(|limit| {
-            let probe = Outgoing { text: self.body.text(), attachments: self.attachments.clone(), ..Outgoing::default() };
-            let (used, max) = Self::measure(limit, &probe);
-            let text = match limit {
-                SizeLimit::Attachments(_) => trf!("Attachments {used} of {max} at most for this account", used = size_text(used), max = size_text(max)),
-                SizeLimit::Message(_) => trf!("Message, about {used} of {max} at most for this account", used = size_text(used), max = size_text(max)),
-            };
+        let size = limit.map(|max| {
+            let used = mailalm_mime::attachments_size(&self.attachments);
+            let text = trf!("Attachments {used} of {max} at most for this account", used = size_text(used), max = size_text(max));
             (text, if used > max { t::danger() } else { t::faint() })
         });
         Frame::new().inner_margin(Margin { left: 20, right: 20, top: 12, bottom: 0 }).show(ui, |ui| {
@@ -2025,8 +2007,8 @@ mod tests {
         c.put_signature(Some(&Writing { signature: "<p>Alex</p>".into(), ..Writing::new(AccountId(1)) }));
         assert!(matches!(&c.body, Body::Plain(s) if s == "Hi\n\n-- \nAlex"));
         let accounts = [
-            AccountChoice { id: AccountId(1), name: "Home".into(), address: "alex@videotron.ca".into(), color: Color32::RED, limit: SizeLimit::Attachments(10) },
-            AccountChoice { id: AccountId(2), name: "Work".into(), address: "alex@work.example".into(), color: Color32::BLUE, limit: SizeLimit::Attachments(10) },
+            AccountChoice { id: AccountId(1), name: "Home".into(), address: "alex@videotron.ca".into(), color: Color32::RED, limit: 10 },
+            AccountChoice { id: AccountId(2), name: "Work".into(), address: "alex@work.example".into(), color: Color32::BLUE, limit: 10 },
         ];
         let writing = [Writing { signature: "<p>Alex at work</p>".into(), ..Writing::new(AccountId(2)) }];
         let suggest = |_: &str| -> Vec<mailalm_engine::agenda::Suggestion> { Vec::new() };

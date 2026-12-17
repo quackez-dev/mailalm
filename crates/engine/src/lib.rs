@@ -35,7 +35,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use mailalm_mime::{AttachmentData, HtmlBody, Outgoing, OutgoingAttachment, Parsed};
+use mailalm_mime::{AttachmentData, HtmlBody, Outgoing, Parsed};
 use mailalm_model::pim::ical::{Invitation, Method};
 use mailalm_model::pim::{Calendar, Contact, Event as CalendarEvent, Response, Task, TaskList, ZoneRules};
 use mailalm_model::later::{FollowUp, Mark, Snoozed};
@@ -353,40 +353,9 @@ pub struct Reviewed {
     pub report: Report,
 }
 
-/// What MailALM lets a message weigh before sending it, by provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SizeLimit {
-    /// The attachments together (what the providers announce: 25 MB for Gmail and most IMAP
-    /// providers).
-    Attachments(usize),
-    /// The whole written message (Outlook: Microsoft Graph's `sendMail` takes about 4 MB per
-    /// request, and the message goes in base64, a third larger).
-    Message(usize),
-}
-
-/// The attachments' limit for Gmail and IMAP accounts: 25 MB.
+/// What a message's attachments may weigh together, whatever the account: 25 MB, which Gmail,
+/// Outlook.com and most IMAP providers announce. The server has the last word.
 pub const ATTACHMENTS_LIMIT: usize = 25 * 1024 * 1024;
-/// The largest written message an Outlook account sends: 3 MB, which Graph receives as 4 MB of
-/// base64. Larger messages need Graph's upload sessions, not done yet: they are refused.
-pub const OUTLOOK_MESSAGE_LIMIT: usize = 3 * 1000 * 1000;
-
-impl SizeLimit {
-    pub fn of(provider: Provider) -> Self {
-        match provider {
-            Provider::Outlook => SizeLimit::Message(OUTLOOK_MESSAGE_LIMIT),
-            Provider::Gmail | Provider::Imap(_) => SizeLimit::Attachments(ATTACHMENTS_LIMIT),
-        }
-    }
-
-    /// What counts against the limit for a message with this text and these attachments
-    /// (estimated for a whole message), and the limit.
-    pub fn measure(self, text: &str, attachments: &[OutgoingAttachment]) -> (usize, usize) {
-        match self {
-            SizeLimit::Attachments(limit) => (mailalm_mime::attachments_size(attachments), limit),
-            SizeLimit::Message(limit) => (mailalm_mime::estimated_size(text, attachments), limit),
-        }
-    }
-}
 
 impl Event {
     pub fn account(&self) -> AccountId {

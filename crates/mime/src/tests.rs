@@ -285,7 +285,6 @@ fn attachments_are_sent_and_read_back() {
     assert_eq!(out.attachments[0].content_type, "application/pdf");
     assert_eq!(out.attachments_size(), pdf.len() + 20);
     let (raw, _) = build(&out).expect("built");
-    assert!(raw.len() <= out.estimated_size(), "{} > {}", raw.len(), out.estimated_size());
     let text = String::from_utf8_lossy(&raw);
     assert!(text.to_ascii_lowercase().contains("multipart/mixed"), "{text}");
 
@@ -452,7 +451,6 @@ fn rich(attachments: Vec<OutgoingAttachment>, content_id: &str) -> Outgoing {
 fn an_html_message_with_a_picture_round_trips() {
     let out = rich(vec![OutgoingAttachment::new("notes.txt", b"n".to_vec())], "pic1.x@mailalm");
     let (raw, _) = build(&out).expect("built");
-    assert!(raw.len() <= out.estimated_size(), "{} > {}", raw.len(), out.estimated_size());
     let text = String::from_utf8_lossy(&raw).to_ascii_lowercase();
     for kind in ["multipart/mixed", "multipart/alternative", "multipart/related", "text/plain", "text/html", "image/png"] {
         assert!(text.contains(kind), "{kind} in {text}");
@@ -517,6 +515,22 @@ fn a_picture_with_an_unsafe_content_id_or_type_is_refused() {
         h.images[0].content_type = "text/html".into();
     }
     assert!(build(&wrong_type).is_err());
+}
+
+/// A message sent in parts: its light version has everything but the files, and the pictures
+/// only when asked.
+#[test]
+fn a_message_without_its_files() {
+    let mut out = rich(vec![OutgoingAttachment::new("plan.pdf", vec![7; 4000])], "pic1.x@mailalm");
+    out.bcc = vec![Person { name: String::new(), address: "boss@example.com".into() }];
+    out.in_reply_to = Some("first@studio.example".into());
+    let light = out.without_files(true);
+    assert_eq!(light, Outgoing { attachments: Vec::new(), ..out.clone() });
+    let lighter = out.without_files(false);
+    assert!(lighter.html.as_ref().is_some_and(|h| h.images.is_empty() && h.html.contains("cid:pic1.x@mailalm")));
+    let (raw, _) = build_for_api(&lighter).expect("built");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("boss@example.com") && text.contains("first@studio.example") && !text.contains("plan.pdf") && !text.contains("image/png"), "{text}");
 }
 
 /// A draft may have no recipient yet, and keeps its Bcc; a message to send needs one.

@@ -17,7 +17,7 @@ use crate::{Command, Event};
 /// Drafts folder is synced after, to show it.
 pub(crate) fn save<W: MailWorker>(w: &mut W, compose: u64, message: &Outgoing, replace: Option<&str>, commands: &Receiver<Command>) {
     let result = match mailalm_mime::build_draft(message) {
-        Ok((raw, message_id)) if w.reach() => w.store_draft(&raw, &message_id, replace),
+        Ok((raw, message_id)) if w.reach() => w.store_draft(message, &raw, &message_id, replace),
         Ok(_) => Err("the server cannot be reached".to_owned()),
         Err(e) => Err(e),
     };

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use mailalm_mime::{Outgoing, Parsed, Verifier};
 use mailalm_model::{Account, AccountId, Change, DMARC_RULES, Folder, FolderRole, Summary};
 use mailalm_net::NetError;
-use mailalm_net::graph::{DeltaNext, GraphClient};
+use mailalm_net::graph::{DeltaNext, GraphClient, ONE_REQUEST};
 use mailalm_net::oauth::{self, Provider, Tokens};
 use mailalm_store::{FolderState, Resume, Store};
 
@@ -27,6 +27,7 @@ use crate::reader::Access;
 use crate::{Command, Downloaded, Event, Link, drafts, Start, Wake, Zones, find, later, rules, secrets, unsubscribe};
 
 mod features;
+mod large;
 mod pim;
 
 /// How often the Inbox and the open folder are checked for new mail. A check with nothing new is
@@ -967,21 +968,13 @@ impl Outlook {
                 return;
             }
         };
-        // Graph's sendMail takes about 4 MB per request, and the message goes in base64. Larger
-        // ones need an upload session, which MailALM does not do yet.
-        if raw.len() > crate::OUTLOOK_MESSAGE_LIMIT {
-            let text = format!(
-                "The message was not sent: it weighs {:.1} MB, and MailALM sends at most {:.0} MB from an Outlook account for now. Remove or shrink an attachment, or share the file by a link.",
-                raw.len() as f64 / 1e6,
-                crate::OUTLOOK_MESSAGE_LIMIT as f64 / 1e6
-            );
-            self.emit(Event::SendFailed { account: self.id, text, message: Box::new(message) });
-            return;
-        }
         self.activity(Some(format!("Sending \"{}\"…", message.subject)));
-        if let Err(e) = self.call(|c| c.send_mime(&raw)) {
+        // Graph's sendMail takes about 4 MB per request, and the message goes in base64: a larger
+        // one is put together in Drafts, then sent from there.
+        let sent = if raw.len() <= ONE_REQUEST { self.call(|c| c.send_mime(&raw)).map_err(|e| describe(&e)) } else { self.send_in_parts(&message, raw.len()) };
+        if let Err(e) = sent {
             self.activity(None);
-            let text = format!("The message was not sent: {}", describe(&e));
+            let text = format!("The message was not sent: {e}");
             self.emit(Event::SendFailed { account: self.id, text, message: Box::new(message) });
             return;
         }

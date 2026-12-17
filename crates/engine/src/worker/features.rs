@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 
+use mailalm_mime::Outgoing;
 use mailalm_model::later::{SNOOZE_LEAF, SNOOZE_PARENT, snooze_folder};
 use mailalm_model::rules::{Host, Rule};
 use mailalm_model::{AccountId, Change, Flags, Folder, FolderRole, Query, Summary};
@@ -38,7 +39,7 @@ impl MailWorker for Worker {
 
     /// `APPEND` to the Drafts folder with `\Draft`; the draft saved before (found by its
     /// Message-ID) is then deleted. The draft is named by its Message-ID.
-    fn store_draft(&mut self, raw: &[u8], message_id: &str, replace: Option<&str>) -> Result<String, String> {
+    fn store_draft(&mut self, _message: &Outgoing, raw: &[u8], message_id: &str, replace: Option<&str>) -> Result<String, String> {
         let drafts = self.folder_with_role(FolderRole::Drafts).ok_or("this account has no Drafts folder on its server")?;
         let appended = match self.connect() {
             Some(s) => s.append(&drafts.wire, &["\\Draft", "\\Seen"], raw),

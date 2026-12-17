@@ -679,28 +679,28 @@ impl Outgoing {
         attachments_size(&self.attachments)
     }
 
-    /// About how large the written message is ([`estimated_size`]), its HTML version and
-    /// pictures included.
-    pub fn estimated_size(&self) -> usize {
-        let html = self.html.as_ref().map_or(0, |h| {
-            let images = h.images.iter().fold(0usize, |n, i| n.saturating_add(i.bytes.len().div_ceil(57).saturating_mul(78)).saturating_add(400));
-            h.html.len().saturating_mul(2).saturating_add(images).saturating_add(400)
-        });
-        estimated_size(&self.text, &self.attachments).saturating_add(html)
+    /// The message without its attachments and, unless `pictures`, without the pictures its HTML
+    /// shows (it still names them): for a provider that takes a large message in parts.
+    pub fn without_files(&self, pictures: bool) -> Outgoing {
+        Outgoing {
+            from: self.from.clone(),
+            to: self.to.clone(),
+            cc: self.cc.clone(),
+            bcc: self.bcc.clone(),
+            subject: self.subject.clone(),
+            text: self.text.clone(),
+            in_reply_to: self.in_reply_to.clone(),
+            references: self.references.clone(),
+            attachments: Vec::new(),
+            calendar: self.calendar.clone(),
+            html: self.html.as_ref().map(|h| HtmlBody { html: h.html.clone(), images: if pictures { h.images.clone() } else { Vec::new() } }),
+        }
     }
 }
 
 /// The attachments' total size, in bytes.
 pub fn attachments_size(attachments: &[OutgoingAttachment]) -> usize {
     attachments.iter().fold(0usize, |n, a| n.saturating_add(a.bytes.len()))
-}
-
-/// About how large a message with this text and these attachments is once written, a little
-/// more rather than less: base64 makes an attachment a third larger (76 characters and a line
-/// end for each 57 bytes), plus each part's header and the message's.
-pub fn estimated_size(text: &str, attachments: &[OutgoingAttachment]) -> usize {
-    let parts = attachments.iter().fold(0usize, |n, a| n.saturating_add(a.bytes.len().div_ceil(57).saturating_mul(78)).saturating_add(400));
-    parts.saturating_add(text.len().saturating_mul(2)).saturating_add(2048)
 }
 
 /// An attachment's name as it is written in the message: no folder, no control or invisible
@@ -838,9 +838,9 @@ fn write(out: &Outgoing, with_bcc: bool, draft: bool) -> Result<(Vec<u8>, String
     Ok((raw, id))
 }
 
-/// An attachment's type and name as they are written. The name goes again through
+/// An attachment's type and name as they are sent. The name goes again through
 /// `outgoing_name`: a message that came back from a failed send keeps what it had.
-fn attachment_type_and_name(a: &OutgoingAttachment) -> (String, String) {
+pub fn attachment_type_and_name(a: &OutgoingAttachment) -> (String, String) {
     let name = outgoing_name(&a.name);
     let content_type = if a.content_type.is_empty() || !a.content_type.bytes().all(|c| c.is_ascii_graphic()) {
         content_type_for(&name).to_owned()

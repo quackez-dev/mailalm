@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 
+use mailalm_mime::Outgoing;
 use mailalm_model::later::{SNOOZE_LEAF, SNOOZE_PARENT, snooze_folder};
 use mailalm_model::rules::{Host, Rule};
 use mailalm_model::{AccountId, Change, Folder, Query, Summary};
 use mailalm_net::NetError;
-use mailalm_net::graph::Found;
+use mailalm_net::graph::{Found, ONE_REQUEST};
 use mailalm_store::Store;
 
 use super::{Outlook, describe};
@@ -28,13 +29,15 @@ impl MailWorker for Outlook {
         &self.store
     }
 
-    /// A Graph message made from the MIME source, which Graph puts in Drafts; the draft saved
-    /// before is then deleted. The draft is named by its immutable id.
-    fn store_draft(&mut self, raw: &[u8], _message_id: &str, replace: Option<&str>) -> Result<String, String> {
-        if raw.len() > crate::OUTLOOK_MESSAGE_LIMIT {
-            return Err(format!("it weighs {:.1} MB, and MailALM saves at most {:.0} MB to Outlook for now", raw.len() as f64 / 1e6, crate::OUTLOOK_MESSAGE_LIMIT as f64 / 1e6));
-        }
-        let id = self.call(|c| c.create_draft(raw)).map_err(|e| describe(&e))?;
+    /// A Graph message made from the MIME source, which Graph puts in Drafts (in parts when it is
+    /// large: `large.rs`); the draft saved before is then deleted. The draft is named by its
+    /// immutable id.
+    fn store_draft(&mut self, message: &Outgoing, raw: &[u8], _message_id: &str, replace: Option<&str>) -> Result<String, String> {
+        let id = if raw.len() <= ONE_REQUEST {
+            self.call(|c| c.create_draft(raw)).map_err(|e| describe(&e))?
+        } else {
+            self.draft_in_parts(message, raw.len(), true)?
+        };
         if let Some(old) = replace.filter(|old| *old != id)
             && let Err(e) = self.drop_draft(old)
         {

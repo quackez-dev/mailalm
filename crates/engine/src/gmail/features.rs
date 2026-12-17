@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 
+use mailalm_mime::Outgoing;
 use mailalm_model::later::{SNOOZE_LEAF, SNOOZE_PARENT, snooze_folder};
 use mailalm_model::rules::{Host, Rule};
 use mailalm_model::{AccountId, Change, Folder, FolderRole, Query, Summary};
@@ -31,7 +32,7 @@ impl MailWorker for Gmail {
 
     /// A Gmail draft (`drafts.create`, or `drafts.update` of the one saved before). The draft is
     /// named by Gmail's draft id.
-    fn store_draft(&mut self, raw: &[u8], _message_id: &str, replace: Option<&str>) -> Result<String, String> {
+    fn store_draft(&mut self, _message: &Outgoing, raw: &[u8], _message_id: &str, replace: Option<&str>) -> Result<String, String> {
         self.call(|c| c.save_draft(raw, replace)).map_err(|e| describe(&e))
     }
 

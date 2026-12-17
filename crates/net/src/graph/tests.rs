@@ -464,3 +464,80 @@ fn a_listing_too_long_is_an_error() {
     assert!(matches!(c.pages(&first, 100, PREFER, 2), Err(NetError::TooLarge(_))));
     assert_eq!(c.pages(&first, 100, PREFER, 2).unwrap().len(), 2, "two pages, the last one");
 }
+
+/// A message put together in Drafts: small files whole, large ones in pieces to the address Graph
+/// gives, without the access token; a file Graph counts as small goes whole; then Bcc and the
+/// sending.
+#[test]
+fn large_files_go_through_an_upload_session() {
+    let (base, seen) = serve_with_links(|base| {
+        let session = json!({"uploadUrl": format!("{base}/api/AttachmentSessions('s1')?authtoken=upload-permission-1"), "expirationDateTime": "2026-12-16T20:00:00Z"});
+        vec![
+            answer("201 Created", "{}"),
+            // An answer that lets the client keep its connection, which the server then closes
+            // during the upload: the next file goes on a new one.
+            String::from_utf8(answer("201 Created", &session.to_string())).unwrap().replace("Connection: close\r\n", "").into_bytes(),
+            answer("200 OK", r#"{"nextExpectedRanges":["3145728"]}"#),
+            answer("201 Created", ""),
+            answer("400 Bad Request", r#"{"error":{"code":"ErrorAttachmentSizeShouldNotBeLessThanMinimumSize","message":"too small"}}"#),
+            answer("201 Created", "{}"),
+            answer("200 OK", "{}"),
+            answer("202 Accepted", ""),
+        ]
+    });
+    let (_, mut c) = client(&base);
+    let small = Part { name: "pic.png", content_type: "image/png", content_id: Some("p1@mailalm"), bytes: b"png" };
+    c.attach("AAMk_1=", &small).unwrap();
+    let bytes = vec![b'x'; 3_500_000];
+    let large = Part { name: "Présentation.pptx", content_type: "application/octet-stream", content_id: None, bytes: &bytes };
+    c.attach("AAMk_1=", &large).unwrap();
+    c.attach("AAMk_1=", &large).unwrap();
+    c.set_bcc("AAMk_1=", &[mailalm_model::Person { name: String::new(), address: "boss@example.com".into() }]).unwrap();
+    c.send_draft("AAMk_1=").unwrap();
+    assert!(matches!(c.attach("not an id", &small), Err(NetError::Invalid(_))));
+
+    let seen = seen.join().unwrap();
+    assert!(seen[0].starts_with("POST /v1.0/me/messages/AAMk_1%3D/attachments HTTP/1.1\r\n"), "{}", seen[0]);
+    assert!(seen[0].contains("\"contentBytes\":\"cG5n\"") && seen[0].contains("\"isInline\":true") && seen[0].contains("\"contentId\":\"p1@mailalm\""), "{}", seen[0]);
+    assert!(seen[1].starts_with("POST /v1.0/me/messages/AAMk_1%3D/attachments/createUploadSession "), "{}", seen[1]);
+    assert!(seen[1].contains("\"size\":3500000") && seen[1].contains("Présentation.pptx") && !seen[1].contains("isInline"), "{}", seen[1]);
+    for (piece, range, len) in [(&seen[2], "bytes 0-3145727/3500000", 3_145_728), (&seen[3], "bytes 3145728-3499999/3500000", 354_272)] {
+        let (head, body) = piece.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("PUT /api/AttachmentSessions('s1')?authtoken=upload-permission-1 HTTP/1.1\r\n"), "{head}");
+        assert!(head.contains(&format!("Content-Range: {range}\r\n")) && head.contains(&format!("Content-Length: {len}")), "{head}");
+        assert!(!head.to_ascii_lowercase().contains("authorization") && !head.contains("tok-secret-xyz"), "{head}");
+        assert_eq!(body.len(), len);
+    }
+    assert!(seen[5].starts_with("POST /v1.0/me/messages/AAMk_1%3D/attachments HTTP/1.1\r\n"));
+    assert!(seen[6].starts_with("PATCH /v1.0/me/messages/AAMk_1%3D ") && seen[6].contains("boss@example.com"), "{}", seen[6]);
+    assert!(seen[7].starts_with("POST /v1.0/me/messages/AAMk_1%3D/send HTTP/1.1\r\n") && seen[7].contains("Content-Length: 0\r\n"), "{}", seen[7]);
+}
+
+/// An upload that can't be done as expected is an error that shows no part of the address's
+/// permission, and never a sign-in refused.
+#[test]
+fn an_upload_gone_wrong_is_an_error() {
+    let (base, seen) = serve_with_links(|base| {
+        let session = json!({"uploadUrl": format!("{base}/up?authtoken=upload-permission-1")}).to_string();
+        vec![
+            answer("201 Created", r#"{"uploadUrl":"https://files.example/up?authtoken=upload-permission-1"}"#),
+            answer("201 Created", &session),
+            answer("401 Unauthorized", r#"{"error":{"code":"InvalidAudience","message":"authtoken=upload-permission-1"}}"#),
+            answer("201 Created", &session),
+            answer("200 OK", r#"{"nextExpectedRanges":["0"]}"#),
+            answer("201 Created", "{}"),
+            answer("500 Internal Server Error", "{}"),
+        ]
+    });
+    let (_, mut c) = client(&base);
+    let bytes = vec![b'x'; 3_000_000];
+    let large = Part { name: "a.bin", content_type: "application/octet-stream", content_id: None, bytes: &bytes };
+    let elsewhere = c.attach("M1", &large).unwrap_err();
+    assert!(matches!(&elsewhere, NetError::Protocol(m) if m.contains("files.example") && !m.contains("permission")), "{elsewhere}");
+    let refused = c.attach("M1", &large).unwrap_err();
+    assert!(matches!(&refused, NetError::Server(m) if m.contains("HTTP 401 InvalidAudience") && !m.contains("permission")), "{refused}");
+    assert!(matches!(c.attach("M1", &large), Err(NetError::Protocol(_))), "not the whole file");
+    assert!(matches!(c.attach("M1", &large), Err(NetError::Protocol(_))), "no address");
+    assert!(matches!(c.send_draft("M1"), Err(NetError::Unconfirmed(_))), "it may have gone");
+    assert_eq!(seen.join().unwrap().len(), 7, "nothing went elsewhere");
+}
