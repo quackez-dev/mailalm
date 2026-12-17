@@ -71,13 +71,14 @@ Aucun nouveau domaine.
 
 | Domaine | Port | Protocole | Quand |
 |---|---|---|---|
-| `outlook.office.com` | 443 (TLS) | HTTPS, `PUT` seulement | Compte Outlook : envoi, ou enregistrement comme brouillon, d'un courriel de plus de 3 Mo dont une pièce jointe (ou une image du texte) pèse 3 Mo ou plus |
+| `outlook.office.com`, `outlook.office365.com` | 443 (TLS) | HTTPS, `PUT` seulement | Compte Outlook : envoi, ou enregistrement comme brouillon, d'un courriel de plus de 3 Mo dont une pièce jointe (ou une image du texte) pèse 3 Mo ou plus |
 
 - Le courriel est assemblé dans Brouillons par Graph (`graph.microsoft.com`) : le texte, puis chaque pièce jointe,
   puis l'envoi. Une pièce de moins de 3 Mo passe par Graph. Une plus grosse demande à Graph une session de
-  téléversement (`createUploadSession`), dont l'adresse est chez `outlook.office.com`.
-- Seule l'adresse exacte `https://outlook.office.com`, port 443, est acceptée : un autre nom, un sous-domaine ou un
-  autre port arrête l'envoi avant que le fichier parte, et l'erreur nomme le serveur demandé.
+  téléversement (`createUploadSession`), dont l'adresse est chez `outlook.office.com` (la documentation
+  de Microsoft) ou `outlook.office365.com` (un compte Hotmail).
+- Seules ces deux adresses exactes, en `https://` sur le port 443, sont acceptées : un autre nom, un sous-domaine ou
+  un autre port arrête l'envoi avant que le fichier parte, et l'erreur nomme le serveur demandé.
 - Le jeton de connexion n'y est jamais envoyé. L'adresse porte sa propre permission, de courte durée : elle n'est
   écrite ni dans une erreur ni dans le journal.
 - Une redirection n'est pas suivie. Si une étape échoue, le brouillon inachevé est supprimé et le courriel revient

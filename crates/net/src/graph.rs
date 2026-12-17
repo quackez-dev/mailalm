@@ -26,7 +26,7 @@ mod rules;
 mod upload;
 
 pub use rules::Found;
-pub use upload::{ONE_REQUEST, Part, UPLOAD_URL};
+pub use upload::{ONE_REQUEST, Part, UPLOAD_URLS};
 
 #[cfg(test)]
 mod tests;
@@ -202,8 +202,8 @@ struct Call {
 /// A Graph session: the access token, and one connection kept open. Its `Debug` shows no token.
 pub struct GraphClient {
     base: String,
-    /// Where large attachments may be uploaded ([`UPLOAD_URL`]).
-    uploads: String,
+    /// Where large attachments may be uploaded ([`UPLOAD_URLS`]).
+    uploads: Vec<String>,
     token: String,
     agent: Agent,
 }
@@ -217,18 +217,18 @@ impl std::fmt::Debug for GraphClient {
 impl GraphClient {
     /// A session with this access token. Nothing is sent yet.
     pub fn new(access_token: &str) -> GraphClient {
-        GraphClient::at(GRAPH_URL, UPLOAD_URL, access_token)
+        GraphClient::at(GRAPH_URL, &UPLOAD_URLS, access_token)
     }
 
     /// A session with a test server for Graph (plain http to this computer is let through in
     /// tests), which takes the uploads too.
     #[cfg(test)]
     pub(crate) fn with_base(base: &str, access_token: &str) -> GraphClient {
-        GraphClient::at(base, base, access_token)
+        GraphClient::at(base, &[base], access_token)
     }
 
-    fn at(base: &str, uploads: &str, access_token: &str) -> GraphClient {
-        GraphClient { base: base.trim_end_matches('/').to_string(), uploads: uploads.to_string(), token: access_token.to_string(), agent: Agent::default() }
+    fn at(base: &str, uploads: &[&str], access_token: &str) -> GraphClient {
+        GraphClient { base: base.trim_end_matches('/').to_string(), uploads: uploads.iter().map(|u| (*u).to_string()).collect(), token: access_token.to_string(), agent: Agent::default() }
     }
 
     /// Carry a new access token from now on (the old one ran out).

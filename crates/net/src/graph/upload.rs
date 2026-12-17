@@ -5,8 +5,8 @@
 //! A file under 3 MB goes whole, in a request to Graph. A larger one needs an upload session:
 //! Graph gives an address, outside of itself, where its bytes are sent piece after piece
 //! (<https://learn.microsoft.com/en-us/graph/outlook-large-attachments>). That address is taken
-//! only at [`UPLOAD_URL`] (the user's choice of 2026-12-16, docs/domaines.md), over https on port
-//! 443; it carries its own short-lived permission, so the access token never goes there, and the
+//! only at one of [`UPLOAD_URLS`] (the user's choices, docs/domaines.md), over https on port 443;
+//! it carries its own short-lived permission, so the access token never goes there, and the
 //! address itself never goes into an error nor a log.
 
 use std::time::Duration;
@@ -18,8 +18,9 @@ use super::{BUSY_ROUNDS, GraphClient, MAX_JSON, MAX_LINK, PREFER, backoff_secs, 
 use crate::http::{Agent, Request, Url};
 use crate::{NetError, Result, clip};
 
-/// The only place Graph may say to upload a file to.
-pub const UPLOAD_URL: &str = "https://outlook.office.com";
+/// The only places Graph may say to upload a file to: the one its documentation shows, and the
+/// one it gives for a personal account (seen on 2026-12-16 with a hotmail.com address).
+pub const UPLOAD_URLS: [&str; 2] = ["https://outlook.office.com", "https://outlook.office365.com"];
 /// The most one request to Graph carries: a message's source, or a file, of 3 MB, which Graph
 /// receives as 4 MB of base64. Anything larger goes in parts.
 pub const ONE_REQUEST: usize = 3 * 1000 * 1000;
@@ -87,7 +88,7 @@ impl GraphClient {
     }
 
     /// Asks Graph where to upload the file (`createUploadSession`): an address checked to be at
-    /// [`UPLOAD_URL`]. `None`: Graph counts the file as small enough to go whole.
+    /// one of [`UPLOAD_URLS`]. `None`: Graph counts the file as small enough to go whole.
     fn upload_session(&mut self, message: &str, part: &Part<'_>) -> Result<Option<String>> {
         let mut item = json!({
             "attachmentType": "file",
@@ -150,22 +151,27 @@ impl GraphClient {
     }
 }
 
-/// Whether `address` is one at `place` (`https://outlook.office.com`: that very host, its scheme
-/// and its port). The error names the host alone: the rest of the address is a permission.
-fn upload_address_ok(address: &str, place: &str) -> Result<()> {
+/// Whether `address` is at one of `places` (`https://outlook.office.com`: that very host, its
+/// scheme and its port). The error names the host alone: the rest of the address is a permission.
+fn upload_address_ok<P: AsRef<str>>(address: &str, places: &[P]) -> Result<()> {
     let unusable = || NetError::Protocol("Microsoft Graph gave an upload address that can't be used".into());
     if address.len() > MAX_LINK || address.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(unusable());
     }
-    let (at, place) = (Url::parse(address).map_err(|_| unusable())?, Url::parse(place)?);
-    if (at.https, &at.host, at.port) != (place.https, &place.host, place.port) {
-        return Err(NetError::Protocol(format!(
-            "Microsoft asked to upload the attachment to {}, where MailALM doesn't send files (only {})",
-            clip(&at.host),
-            place.host
-        )));
+    let at = Url::parse(address).map_err(|_| unusable())?;
+    let mut hosts = Vec::with_capacity(places.len());
+    for place in places {
+        let place = Url::parse(place.as_ref())?;
+        if (at.https, &at.host, at.port) == (place.https, &place.host, place.port) {
+            return Ok(());
+        }
+        hosts.push(place.host);
     }
-    Ok(())
+    Err(NetError::Protocol(format!(
+        "Microsoft asked to upload the attachment to {}, where MailALM doesn't send files (only {})",
+        clip(&at.host),
+        hosts.join(", ")
+    )))
 }
 
 /// Sends a file's bytes to its upload address, in order, a piece at a time, on a connection of
@@ -231,17 +237,21 @@ fn secrets_of(address: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// Files go to `https://outlook.office.com` alone, whatever Graph answers; the error never
-    /// shows the address.
+    /// Files go to [`UPLOAD_URLS`] alone, whatever Graph answers; the error never shows the
+    /// address.
     #[test]
     fn only_outlooks_own_upload_address_is_taken() {
-        assert!(upload_address_ok("https://outlook.office.com/api/v2.0/Users('a@b')/AttachmentSessions('x')?authtoken=eyJ", UPLOAD_URL).is_ok());
-        assert!(upload_address_ok("HTTPS://Outlook.Office.com:443/x?authtoken=eyJ", UPLOAD_URL).is_ok());
+        assert!(upload_address_ok("https://outlook.office.com/api/v2.0/Users('a@b')/AttachmentSessions('x')?authtoken=eyJ", &UPLOAD_URLS).is_ok());
+        assert!(upload_address_ok("https://outlook.office365.com/api/v2.0/Users('a@b')/AttachmentSessions('x')?authtoken=eyJ", &UPLOAD_URLS).is_ok());
+        assert!(upload_address_ok("HTTPS://Outlook.Office.com:443/x?authtoken=eyJ", &UPLOAD_URLS).is_ok());
         let long = format!("https://outlook.office.com/{}", "a".repeat(MAX_LINK));
         for bad in [
             "http://outlook.office.com/x?authtoken=eyJsecret",
             "https://outlook.office.com:8443/x?authtoken=eyJsecret",
+            "http://outlook.office365.com/x?authtoken=eyJsecret",
             "https://outlook.office.com.evil.example/x?authtoken=eyJsecret",
+            "https://outlook.office365.com.evil.example/x?authtoken=eyJsecret",
+            "https://office365.com/x?authtoken=eyJsecret",
             "https://evil.example/outlook.office.com?authtoken=eyJsecret",
             "https://outlook.office.com@evil.example/x?authtoken=eyJsecret",
             "https://sub.outlook.office.com/x?authtoken=eyJsecret",
@@ -252,7 +262,7 @@ mod tests {
             "",
             long.as_str(),
         ] {
-            match upload_address_ok(bad, UPLOAD_URL) {
+            match upload_address_ok(bad, &UPLOAD_URLS) {
                 Err(NetError::Protocol(m)) => assert!(!m.contains("eyJ") && m.len() < 400, "{m}"),
                 other => panic!("{bad}: {other:?}"),
             }
