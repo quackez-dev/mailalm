@@ -1,12 +1,23 @@
 # Changelog
 
-## Unreleased
+## 1.0.2 (2026-12-18)
 
 ### Added
 
 - A picture shown in a received message can be copied (click it, then Ctrl+C, or right-click, Copy
   picture) at its own size, and saved (right-click, Save picture as…) as it was received, with
   Windows' "from the internet" mark.
+
+### Fixed
+
+- An Outlook.com/Hotmail account sends messages of more than 3 MB, as Outlook.com's web site does.
+  Such a message is put together in Drafts (its text, then each file), then sent from there; a large
+  draft is kept the same way. A file of 3 MB or more is uploaded to Microsoft's upload server
+  (`outlook.office.com` or `outlook.office365.com` only), which is never given the account's access
+  token. If a step fails, the unfinished draft is deleted: a message never leaves without one of its
+  files.
+- Attachments may weigh up to 25 MB together for every account (an Outlook account was held to
+  about 3 MB).
 
 ## 1.0.1 (2026-12-11)
 
